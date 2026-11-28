@@ -543,7 +543,7 @@ bool NxTools::CanConvert(const std::string& game_path) {
 }
 
 bool NxTools::IsNxArchive(const std::string& game_path) {
-    return HasExtension(game_path, ".nx");
+    return HasExtension(game_path, ".nx") || HasExtension(game_path, ".nx2");
 }
 
 void NxTools::ExtractNx(const std::string& archive_path) {
@@ -592,7 +592,7 @@ void NxTools::ConvertToNx(const std::string& game_path) {
         suggested.replace_extension(".nx");
     }
     QString chosen = QFileDialog::getSaveFileName(
-        parent_widget, title, ToQString(suggested), tr("NX archive (*.nx)"));
+        parent_widget, title, ToQString(suggested), tr("NX archive (*.nx *.nx2)"));
     if (chosen.isEmpty()) {
         return;
     }

@@ -10,7 +10,8 @@
 
 namespace FrontendCommon::NxArchive {
 
-/// The archive path to write: `path` with ".nx" appended unless it already ends with it.
+/// The archive path to write: `path` with ".nx" appended unless it already ends
+/// with ".nx" or ".nx2" (the same format, named for Switch 2 games).
 std::string WithNxExtension(std::string path);
 
 /// The regular files in `directory`, empty when it cannot be read. Never throws.

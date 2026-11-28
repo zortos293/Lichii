@@ -32,6 +32,7 @@ TEST_CASE("NX tools: saved archives get the .nx extension", "[frontend][nx]") {
     CHECK(WithNxExtension("/games/Game") == "/games/Game.nx");
     CHECK(WithNxExtension("/games/Game.nsp") == "/games/Game.nsp.nx");
     CHECK(WithNxExtension("/games/Game.nx") == "/games/Game.nx");
+    CHECK(WithNxExtension("/games/Game.NX2") == "/games/Game.NX2");
     CHECK(WithNxExtension("/games/Game.NX") == "/games/Game.NX");
     CHECK(WithNxExtension("nx") == "nx.nx");
 }

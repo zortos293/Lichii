@@ -11,13 +11,15 @@
 namespace FrontendCommon::NxArchive {
 
 std::string WithNxExtension(std::string path) {
-    constexpr std::string_view extension = ".nx";
-    const bool has_extension =
-        path.size() >= extension.size() &&
-        std::equal(extension.begin(), extension.end(), path.end() - extension.size(),
-                   [](char a, char b) { return a == std::tolower(static_cast<unsigned char>(b)); });
-    if (!has_extension) {
-        path += extension;
+    const auto ends_with = [&path](std::string_view extension) {
+        return path.size() >= extension.size() &&
+               std::equal(extension.begin(), extension.end(), path.end() - extension.size(),
+                          [](char a, char b) {
+                              return a == std::tolower(static_cast<unsigned char>(b));
+                          });
+    };
+    if (!ends_with(".nx") && !ends_with(".nx2")) {
+        path += ".nx";
     }
     return path;
 }
