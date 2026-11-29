@@ -133,6 +133,10 @@ public:
 
     u64 GetDeviceHeapMemoryBudget() const;
 
+    u64 GetDeviceLocalHeapSize() const;
+
+    bool IsIntegrated() const noexcept;
+
     u64 GetDeviceMemorySlack() const;
 
     bool CanReportMemoryUsage() const;
