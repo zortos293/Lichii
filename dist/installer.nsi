@@ -224,7 +224,18 @@ FunctionEnd
 
 Section "Base"
   Call CheckNotRunning
-  ExecWait '"$INSTDIR\uninst.exe" /S _?=$INSTDIR'
+  ; A reinstall removes the previous install first. Its uninstaller can still fail (Lichii started
+  ; after the check above, or it did not launch): stop then, before any file is written over it.
+  ; Without output variable, ExecWait sets the error flag on a failed launch or a nonzero exit.
+  ${If} ${FileExists} "$INSTDIR\uninst.exe"
+    ClearErrors
+    ExecWait '"$INSTDIR\uninst.exe" /S _?=$INSTDIR'
+    ${If} ${Errors}
+      MessageBox MB_OK|MB_ICONSTOP "$(UninstallFailed)" /SD IDOK
+      SetErrorLevel 2
+      Abort
+    ${EndIf}
+  ${EndIf}
 
   SectionIn RO
 
