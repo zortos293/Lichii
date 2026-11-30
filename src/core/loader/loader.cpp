@@ -243,7 +243,7 @@ FileType GuessFromFilename(const std::string& name) {
         return FileType::NSP;
     else if (extension == "nup")
         return FileType::NUP;
-    else if (extension == "nx")
+    else if (extension == "nx" || extension == "nx2") // .nx2: same format, Switch 2 games
         return FileType::NX;
     else if (extension == "nsz")
         return FileType::NSZ;

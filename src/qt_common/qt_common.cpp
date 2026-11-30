@@ -63,7 +63,8 @@ const QStringList supported_file_extensions = {QStringLiteral("nro"), QStringLit
                                                QStringLiteral("nca"), QStringLiteral("xci"),
                                                QStringLiteral("xcz"), QStringLiteral("nsp"),
                                                QStringLiteral("nsz"), QStringLiteral("nup"),
-                                               QStringLiteral("nx"),  QStringLiteral("kip")};
+                                               QStringLiteral("nx"),  QStringLiteral("nx2"),
+                                               QStringLiteral("kip")};
 
 Core::Frontend::WindowSystemType GetWindowSystemType() {
     // Determine WSI type based on Qt platform.
