@@ -183,6 +183,39 @@ inline void NoteHandlesRead() {
            g_sync_serial.load(std::memory_order_relaxed) == g_handles_sync_serial;
 }
 
+/// FEFW back-thread experiment (EDEN_NX2_FEFW_CROSS_PIPE, EDEN_NX2_FEFW_REPLAY_DESC). Set once by
+/// the rasterizer before the GPU threads draw; read by every break.
+/// g_fefw_serials: whether breaks also bump the two serials below.
+alignas(64) inline std::atomic<bool> g_fefw_serials{};
+/// Bumped by every break except a 3D register in the shader program block (Maxwell3D's
+/// pipelines[], 3D methods 0x800-0x85F): its program address and enable words choose the
+/// programs, which are in the pipeline key, and nothing reads its other words. A pipeline's own
+/// last draw still holds for a later draw that looks the same pipeline up while this serial is
+/// unchanged (EDEN_NX2_FEFW_CROSS_PIPE).
+alignas(64) inline std::atomic<u64> g_fefw_nonkey_serial{1};
+/// Bumped by breaks that can end the life of an image, image view or sampler a kept descriptor
+/// refers to (texture cache invalidations and deletions, unmaps) and by frames.
+inline std::atomic<u64> g_fefw_lifetime_serial{1};
+inline thread_local bool t_fefw_nonkey_bumped{};
+/// The last non-key break's reason and 3D method (diagnostics, as g_last_break).
+inline std::atomic<u32> g_fefw_last_nonkey{};
+inline thread_local bool t_fefw_lifetime_bumped{};
+inline constexpr u32 FefwProgramBlockBegin = 0x800;
+inline constexpr u32 FefwProgramBlockEnd = 0x860;
+/// 3D registers whose changes leave the non-key serial alone: the program block, and with
+/// EDEN_NX2_FEFW_KEYREGS registers only the pipeline key and dynamic state read (blend, color
+/// mask, depth/stencil tests, scissors...), which a cross pipeline draw looks up and records
+/// again. Filled by the rasterizer before the GPU threads draw.
+inline std::array<u64, 0x1000 / 64> g_fefw_neutral{};
+inline void FefwSetNeutral(u32 first, u32 count) {
+    for (u32 method = first; method < first + count && method < 0x1000; ++method) {
+        g_fefw_neutral[method / 64] |= u64{1} << (method % 64);
+    }
+}
+[[nodiscard]] inline bool FefwNeutral(u32 method) {
+    return method < 0x1000 && ((g_fefw_neutral[method / 64] >> (method % 64)) & 1) != 0;
+}
+
 inline void Break(Reason reason, u32 method = 0) {
     // 3D methods that let the CPU synchronise (reports, syncpoints) note it where they reach the
     // rasterizer. Invalidations end image and shader lifetimes, not guest memory writes.
@@ -198,6 +231,23 @@ inline void Break(Reason reason, u32 method = 0) {
         g_serial.fetch_add(1, std::memory_order_relaxed);
         t_serial_bumped = t_reads_serial;
     }
+    if (g_fefw_serials.load(std::memory_order_relaxed)) [[unlikely]] {
+        const bool program_block = reason == Reason::Register && FefwNeutral(method);
+        if (!program_block) {
+            g_fefw_last_nonkey.store(static_cast<u32>(reason) | (method << 8),
+                                     std::memory_order_relaxed);
+            if (!(t_reads_serial && t_fefw_nonkey_bumped)) {
+                g_fefw_nonkey_serial.fetch_add(1, std::memory_order_relaxed);
+                t_fefw_nonkey_bumped = t_reads_serial;
+            }
+        }
+        const bool lifetime =
+            reason == Reason::Invalidation || reason == Reason::Map || reason == Reason::Frame;
+        if (lifetime && !(t_reads_serial && t_fefw_lifetime_bumped)) {
+            g_fefw_lifetime_serial.fetch_add(1, std::memory_order_relaxed);
+            t_fefw_lifetime_bumped = t_reads_serial;
+        }
+    }
 }
 
 /// Unsplit counterparts of commands whose split entries already end draw reuse.
@@ -210,7 +260,31 @@ inline void BreakUnsplit(Reason reason) {
 inline u64 Serial() {
     t_reads_serial = true;
     t_serial_bumped = false;
+    t_fefw_nonkey_bumped = false;
+    t_fefw_lifetime_bumped = false;
     return g_serial.load(std::memory_order_relaxed);
+}
+
+/// A register block whose one break names a program block register (Maxwell3D's
+/// WriteStateRegisters) while other registers in it changed too.
+inline void FefwBumpNonKey(u32 method) {
+    if (!g_fefw_serials.load(std::memory_order_relaxed)) {
+        return;
+    }
+    g_fefw_last_nonkey.store(static_cast<u32>(Reason::Register) | (method << 8),
+                             std::memory_order_relaxed);
+    if (!(t_reads_serial && t_fefw_nonkey_bumped)) {
+        g_fefw_nonkey_serial.fetch_add(1, std::memory_order_relaxed);
+        t_fefw_nonkey_bumped = t_reads_serial;
+    }
+}
+
+/// The thread that draws, right after Serial (EDEN_NX2_FEFW_CROSS_PIPE / REPLAY_DESC).
+inline u64 FefwNonKeySerial() {
+    return g_fefw_nonkey_serial.load(std::memory_order_relaxed);
+}
+inline u64 FefwLifetimeSerial() {
+    return g_fefw_lifetime_serial.load(std::memory_order_relaxed);
 }
 
 /// The device memory a GPU range maps to. A write through another GPU address that maps the

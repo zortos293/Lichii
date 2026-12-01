@@ -21,6 +21,7 @@
 #include "video_core/renderer_vulkan/pipeline_helper.h"
 
 #include "common/bit_field.h"
+#include "core/memory.h"
 #include "common/zstd_compression.h"
 #include "video_core/renderer_vulkan/fast_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
@@ -317,6 +318,8 @@ struct DeltaDescriptorStats {
     u64 pushed{};
     u64 verified{};
     u64 mismatches{};
+    u64 ssbo_ns{};    ///< FEFW diagnostics: ConfigureDelta's storage buffer binds (with the profile)
+    u64 ssbo_binds{};
     std::chrono::steady_clock::time_point next_report{};
 } delta_descriptor_stats;
 
@@ -333,8 +336,9 @@ void ReportDeltaDescriptors() {
     if (stats.next_report != std::chrono::steady_clock::time_point{}) {
         LOG_INFO(Render_Vulkan,
                  "Delta descriptors in 10 s: {} replayed, {} pushed, {} verified, {} verify "
-                 "mismatches",
-                 stats.replayed, stats.pushed, stats.verified, stats.mismatches);
+                 "mismatches | FEFW: storage buffer binds {} in {:.1f} ms",
+                 stats.replayed, stats.pushed, stats.verified, stats.mismatches, stats.ssbo_binds,
+                 static_cast<double>(stats.ssbo_ns) / 1e6);
     }
     stats = {.next_report = now + std::chrono::seconds{10}};
 }
@@ -342,6 +346,20 @@ void ReportDeltaDescriptors() {
 // Texture memo counts, logged every 10 s with EDEN_NX2_GPU_PROFILE or the verify env.
 std::atomic<u64> g_memo_hits{};
 std::atomic<u64> g_memo_misses{};
+/// EDEN_NX2_FEFW_MEMO_SLOTS: hits in the extra slots (counted in g_memo_hits too).
+std::atomic<u64> g_fefw_memo_extra_hits{};
+/// Misses whose handle words matched one of the last misses of the pipeline (an upper bound on
+/// what more slots could hit: the descriptors the handles select are not compared).
+std::atomic<u64> g_fefw_memo_repeats{};
+
+/// EDEN_NX2_FEFW_MEMO_SLOTS=N (1..4, read once): texture memos per pipeline. 1 when unset.
+u32 FefwMemoSlots() {
+    static const u32 slots = [] {
+        const char* const value = std::getenv("EDEN_NX2_FEFW_MEMO_SLOTS");
+        return value == nullptr ? 1U : static_cast<u32>(std::clamp(std::atoi(value), 1, 4));
+    }();
+    return slots;
+}
 std::atomic<u64> g_memo_mismatches{};
 
 // Counters the drawing thread writes: a plain load and store, not a locked add.
@@ -363,12 +381,109 @@ void ReportTextureMemo() {
     next_report = now + std::chrono::seconds{10};
     const u64 hits = g_memo_hits.exchange(0, std::memory_order_relaxed);
     const u64 misses = g_memo_misses.exchange(0, std::memory_order_relaxed);
+    const u64 extra_hits = g_fefw_memo_extra_hits.exchange(0, std::memory_order_relaxed);
+    const u64 repeats = g_fefw_memo_repeats.exchange(0, std::memory_order_relaxed);
     if (!first && (hits != 0 || misses != 0)) {
         LOG_INFO(Render_Vulkan,
                  "Texture memo: {} draws resolved from the memo, {} in full in 10 s; {} verify "
                  "mismatches in total",
                  hits, misses, g_memo_mismatches.load(std::memory_order_relaxed));
+        LOG_INFO(Render_Vulkan,
+                 "FEFW texture memo in 10 s ({} slots): {} hits in the extra slots, {} misses "
+                 "with the handle words of one of the pipeline's last 4 misses",
+                 FefwMemoSlots(), extra_hits, repeats);
     }
+}
+
+/// EDEN_NX2_FEFW_FAST_HANDLES=1 (read once): ConfigureImpl reads texture handle words through one
+/// host pointer per page instead of a translation per word, and reuses the sampler of the
+/// previous texture when the next one names the same sampler index. EDEN_NX2_FEFW_FAST_HANDLES_
+/// VERIFY=1 also reads every word the old way and counts differences.
+bool FefwFastHandles() {
+    static const bool on = [] {
+        const char* const value = std::getenv("EDEN_NX2_FEFW_FAST_HANDLES");
+        return value != nullptr && value[0] == '1';
+    }();
+    return on;
+}
+bool FefwFastHandlesVerify() {
+    static const bool on = [] {
+        const char* const value = std::getenv("EDEN_NX2_FEFW_FAST_HANDLES_VERIFY");
+        return value != nullptr && value[0] == '1';
+    }();
+    return on;
+}
+struct FefwFastHandleStats {
+    u64 words{};
+    u64 host_words{};
+    u64 sampler_reuses{};
+    u64 verified{};
+    u64 mismatches{};
+    std::chrono::steady_clock::time_point next_report{};
+} fefw_fast_handle_stats;
+
+void FefwReportFastHandles() {
+    FefwFastHandleStats& stats = fefw_fast_handle_stats;
+    if (!VideoCommon::Nx2Profile::Enabled() && !FefwFastHandlesVerify()) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now < stats.next_report) {
+        return;
+    }
+    if (stats.next_report != std::chrono::steady_clock::time_point{}) {
+        LOG_INFO(Render_Vulkan,
+                 "FEFW fast handles in 10 s: {} handle words ({} through a cached page), {} "
+                 "sampler lookups reused, {} verified, {} verify mismatches",
+                 stats.words, stats.host_words, stats.sampler_reuses, stats.verified,
+                 stats.mismatches);
+    }
+    stats = {.next_report = now + std::chrono::seconds{10}};
+}
+
+/// EDEN_NX2_FEFW_REPLAY_DESC=1 (read once): a full Configure that resolves the views and samplers
+/// its last capture kept, in the same command buffer, with no image, view or sampler lifetime
+/// ended and no rescale since, pushes the kept image descriptor entries instead of resolving them
+/// again. EDEN_NX2_FEFW_REPLAY_VERIFY=1 pushes them as before and compares.
+bool FefwReplayDesc() {
+    static const bool on = [] {
+        const char* const value = std::getenv("EDEN_NX2_FEFW_REPLAY_DESC");
+        return value != nullptr && value[0] == '1';
+    }();
+    return on;
+}
+bool FefwReplayVerify() {
+    static const bool on = [] {
+        const char* const value = std::getenv("EDEN_NX2_FEFW_REPLAY_VERIFY");
+        return value != nullptr && value[0] == '1';
+    }();
+    return on;
+}
+struct FefwReplayStats {
+    u64 full{};       ///< Full Configures
+    u64 same{};       ///< ...that resolved the kept views and samplers with the entries usable
+    u64 replayed{};
+    u64 verified{};
+    u64 mismatches{};
+    std::chrono::steady_clock::time_point next_report{};
+} fefw_replay_stats;
+
+void FefwReportReplay() {
+    FefwReplayStats& stats = fefw_replay_stats;
+    if ((stats.full & 1023) != 0 || (!VideoCommon::Nx2Profile::Enabled() && !FefwReplayVerify())) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now < stats.next_report) {
+        return;
+    }
+    if (stats.next_report != std::chrono::steady_clock::time_point{}) {
+        LOG_INFO(Render_Vulkan,
+                 "FEFW descriptor replay in 10 s: {} full configures, {} resolved the kept views "
+                 "with usable entries, {} replayed, {} verified, {} verify mismatches",
+                 stats.full, stats.same, stats.replayed, stats.verified, stats.mismatches);
+    }
+    stats = {.next_report = now + std::chrono::seconds{10}};
 }
 } // Anonymous namespace
 
@@ -1025,6 +1140,19 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
         memo_hit = texture_cache.ResolveMemoizedTextures(
             texture_memo, std::span(handle_addresses.data(), handle_addresses.size()),
             std::span(views.data(), views.size()), std::span(samplers.data(), samplers.size()));
+        // EDEN_NX2_FEFW_MEMO_SLOTS: the other memoized sets. A hit moves into texture_memo, which
+        // the verify below checks.
+        for (u32 slot = 0; !memo_hit && slot + 1 < FefwMemoSlots(); ++slot) {
+            if (texture_cache.ResolveMemoizedTextures(
+                    fefw_memos[slot],
+                    std::span(handle_addresses.data(), handle_addresses.size()),
+                    std::span(views.data(), views.size()),
+                    std::span(samplers.data(), samplers.size()))) {
+                memo_hit = true;
+                std::swap(texture_memo, fefw_memos[slot]);
+                Count(g_fefw_memo_extra_hits);
+            }
+        }
         if (verify_memo) {
             texture_cache.LogPrepares(nullptr, false);
         }
@@ -1039,6 +1167,65 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
     }
     const bool resolve_in_full{!memo_hit || verify_memo};
 
+    // EDEN_NX2_FEFW_FAST_HANDLES: one translation per page of handle words, and the last
+    // sampler index's lookup.
+    const bool fast_handles = FefwFastHandles() || FefwFastHandlesVerify();
+    GPUVAddr fast_page = ~GPUVAddr{0};
+    const u8* fast_host = nullptr;
+    // Nothing cached until the first lookup: a null handle's sampler index is ~0U too.
+    bool last_sampler_cached = false;
+    u32 last_sampler_index_fast = 0;
+    VideoCommon::SamplerId last_sampler_fast{};
+    const auto read_word = [&](GPUVAddr address) -> u32 {
+        if (!fast_handles) {
+            return gpu_memory->Read<u32>(address);
+        }
+        ++fefw_fast_handle_stats.words;
+        u32 word;
+        const GPUVAddr page = address & ~Core::Memory::LICHII_PAGEMASK;
+        const bool in_page =
+            (address & Core::Memory::LICHII_PAGEMASK) + sizeof(u32) <= Core::Memory::LICHII_PAGESIZE;
+        if (in_page && page != fast_page) {
+            fast_page = page;
+            fast_host = gpu_memory->GetPointer(page);
+        }
+        if (in_page && fast_host != nullptr) {
+            std::memcpy(&word, fast_host + (address - page), sizeof(word));
+            ++fefw_fast_handle_stats.host_words;
+        } else {
+            word = gpu_memory->Read<u32>(address);
+        }
+        if (FefwFastHandlesVerify()) {
+            ++fefw_fast_handle_stats.verified;
+            if (word != gpu_memory->Read<u32>(address) && fefw_fast_handle_stats.mismatches++ < 16) {
+                LOG_ERROR(Render_Vulkan,
+                          "FEFW fast handles verify: word at {:#x} differs from Read<u32>",
+                          address);
+            }
+        }
+        return word;
+    };
+    const auto sampler_id = [&](u32 index) -> VideoCommon::SamplerId {
+        if (fast_handles && last_sampler_cached && index == last_sampler_index_fast) {
+            ++fefw_fast_handle_stats.sampler_reuses;
+            if (FefwFastHandlesVerify()) {
+                // The reuse compared with a lookup (the lookup's answer is used).
+                ++fefw_fast_handle_stats.verified;
+                const VideoCommon::SamplerId looked_up = texture_cache.GetSamplerId(index, false);
+                if (looked_up != last_sampler_fast && fefw_fast_handle_stats.mismatches++ < 16) {
+                    LOG_ERROR(Render_Vulkan,
+                              "FEFW fast handles verify: sampler index {} reused another id",
+                              index);
+                }
+                return looked_up;
+            }
+            return last_sampler_fast;
+        }
+        last_sampler_cached = true;
+        last_sampler_index_fast = index;
+        last_sampler_fast = texture_cache.GetSamplerId(index, false);
+        return last_sampler_fast;
+    };
     const auto config_stage{[&](size_t stage) LAMBDA_FORCEINLINE {
         const Shader::Info& info{stage_infos[stage]};
         buffer_cache.UnbindGraphicsStorageBuffers(stage);
@@ -1099,14 +1286,25 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
                     const u32 second_offset{desc.secondary_cbuf_offset};
                     const GPUVAddr separate_addr{cbufs[desc.secondary_cbuf_index].address +
                                                  second_offset};
-                    const u32 lhs_raw{gpu_memory->Read<u32>(addr) << desc.shift_left};
-                    const u32 rhs_raw{gpu_memory->Read<u32>(separate_addr)
-                                      << desc.secondary_shift_left};
+                    const u32 lhs_word{read_word(addr)};
+                    const u32 rhs_word{read_word(separate_addr)};
+                    if (fefw_recording) {
+                        fefw_recorded.push_back(lhs_word);
+                        fefw_recorded.push_back(rhs_word);
+                    }
+                    const u32 lhs_raw{lhs_word << desc.shift_left};
+                    const u32 rhs_raw{rhs_word << desc.secondary_shift_left};
                     const u32 raw{lhs_raw | rhs_raw};
                     return TexturePair(raw, via_header_index);
                 }
             }
-            return TexturePair(gpu_memory->Read<u32>(addr), via_header_index);
+            const u32 word{read_word(addr)};
+            if (fefw_recording) {
+                // EDEN_NX2_FEFW_CROSS_PIPE / HANDLE_RECHECK: the words in FefwForEachHandleWord's
+                // order.
+                fefw_recorded.push_back(word);
+            }
+            return TexturePair(word, via_header_index);
         }};
         const auto add_image{[&](const auto& desc, bool blacklist) LAMBDA_FORCEINLINE {
             for (u32 index = 0; index < desc.count; ++index) {
@@ -1167,7 +1365,7 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
                                           : read_handle(desc, index)};
                     views.push_back({handle.first});
 
-                    VideoCommon::SamplerId sampler{texture_cache.GetSamplerId(handle.second, false)};
+                    VideoCommon::SamplerId sampler{sampler_id(handle.second)};
                     samplers.push_back(sampler);
                     if (use_memo) {
                         handle_reads.push_back(
@@ -1206,6 +1404,11 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
     }
     ASSERT(views.size() == num_image_elements);
     ASSERT(samplers.size() == num_textures);
+    if (fefw_recording) {
+        // A memo hit reads no texture handle: then the record misses them.
+        fefw_recording = false;
+        fefw_recorded_valid = resolve_in_full;
+    }
     if (resolve_in_full) {
         Profile::Scope scope{Profile::Zone::FillImageViews};
         if (memo_hit && verify_memo) {
@@ -1228,8 +1431,29 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
     if (use_memo) {
         if (!memo_hit) {
             Count(g_memo_misses);
+            if (VideoCommon::Nx2Profile::Enabled()) {
+                u64 signature = 0xcbf29ce484222325ULL;
+                for (const auto& read : handle_reads) {
+                    signature = (signature ^ read.address) * 0x100000001b3ULL;
+                    signature = (signature ^ read.raw) * 0x100000001b3ULL;
+                }
+                if (std::ranges::find(fefw_miss_signatures, signature) !=
+                    fefw_miss_signatures.end()) {
+                    Count(g_fefw_memo_repeats);
+                }
+                fefw_miss_signatures[fefw_miss_next] = signature;
+                fefw_miss_next = static_cast<u8>((fefw_miss_next + 1) % fefw_miss_signatures.size());
+            }
             // A pipeline whose draws keep changing textures stops paying for a memo nobody uses.
-            if (++texture_memo.misses <= 8 || (texture_memo.misses & 15) == 0) {
+            const u32 streak = ++texture_memo.misses;
+            const u32 extra_slots = FefwMemoSlots() - 1;
+            if ((streak <= 8 || (streak & 15) == 0) && extra_slots != 0 && texture_memo.valid) {
+                // The set in texture_memo stays memoized in an extra slot.
+                std::swap(texture_memo, fefw_memos[fefw_memo_next]);
+                fefw_memo_next = static_cast<u8>((fefw_memo_next + 1) % extra_slots);
+                texture_memo.misses = streak;
+            }
+            if (streak <= 8 || (streak & 15) == 0) {
                 texture_cache.MemoizeTextures(texture_memo,
                                               std::span(handle_reads.data(), handle_reads.size()),
                                               std::span(views.data(), views.size()),
@@ -1287,6 +1511,36 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
             }
         }
     }
+    // EDEN_NX2_FEFW_REPLAY_DESC: before the capture below replaces what the last one kept.
+    const bool fefw_replay_wanted = FefwReplayDesc() || FefwReplayVerify();
+    if (fefw_replay_wanted) {
+        ++fefw_replay_stats.full;
+    }
+    const bool fefw_same =
+        fefw_replay_wanted && kept_images_valid && delta_views_valid &&
+        kept_scale_epoch == texture_cache.ScaleEpoch() &&
+        fefw_kept_tick == scheduler.CurrentTick() &&
+        fefw_kept_lifetime == VideoCommon::Nx2FastDraw::FefwLifetimeSerial() &&
+        configured_stages == Spec::enabled_stages &&
+        std::ranges::equal(views, delta_views,
+                           [](const VideoCommon::ImageViewInOut& lhs,
+                              const VideoCommon::ImageViewInOut& rhs) {
+                               return lhs.index == rhs.index && lhs.id == rhs.id;
+                           }) &&
+        std::ranges::equal(samplers, delta_samplers);
+    const bool fefw_replay = fefw_same && FefwReplayDesc() && !FefwReplayVerify();
+    struct FefwKept {
+        std::vector<DescriptorUpdateEntry> entries;
+        std::array<std::pair<u32, u32>, NUM_STAGES> ranges;
+        std::array<u32, Shader::Backend::SPIRV::NUM_TEXTURE_AND_IMAGE_SCALING_WORDS> rescaling;
+    };
+    std::optional<FefwKept> fefw_verify;
+    if (fefw_same) {
+        ++fefw_replay_stats.same;
+        if (FefwReplayVerify()) {
+            fefw_verify.emplace(kept_image_entries, kept_image_ranges, kept_rescaling);
+        }
+    }
     const bool captured_delta =
         std::exchange(capture_delta, false) && delta_blocker == DeltaBlocker::None;
     if (captured_delta) {
@@ -1305,9 +1559,10 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
         delta_computed_values.assign(computed_values.begin(), computed_values.end());
         configured_stages = Spec::enabled_stages;
         delta_views_valid = true;
-        kept_images_valid = false;
+        // A replay keeps the entries: they are this draw's.
+        kept_images_valid = fefw_replay;
     }
-    if (captured_delta) {
+    if (captured_delta && !fefw_replay) {
         kept_image_entries.clear();
     }
 
@@ -1422,10 +1677,15 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
             if (stage == 4) {
                 fragment_entry = first_entry;
             }
-            PushImageDescriptors(texture_cache, guest_descriptor_queue, stage_infos[stage],
-                                 rescaling, samplers_it, views_it);
-            if (captured_delta) {
-                KeepImageDescriptors(stage, first_entry);
+            if (fefw_replay) {
+                const auto [first, count] = kept_image_ranges[stage];
+                guest_descriptor_queue.AddEntries({kept_image_entries.data() + first, count});
+            } else {
+                PushImageDescriptors(texture_cache, guest_descriptor_queue, stage_infos[stage],
+                                     rescaling, samplers_it, views_it);
+                if (captured_delta) {
+                    KeepImageDescriptors(stage, first_entry);
+                }
             }
         }
         const auto& info{stage_infos[stage]};
@@ -1453,10 +1713,42 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
     if constexpr (Spec::enabled_stages[4]) {
         prepare_stage(4);
     }
+    if (fefw_replay) {
+        rescaling.Assign(kept_rescaling);
+        ++fefw_replay_stats.replayed;
+    }
     if (captured_delta) {
         kept_rescaling = rescaling.Data();
         kept_scale_epoch = texture_cache.ScaleEpoch();
         kept_images_valid = true;
+        if (!fefw_replay) {
+            fefw_kept_tick = scheduler.CurrentTick();
+            fefw_kept_lifetime = VideoCommon::Nx2FastDraw::FefwLifetimeSerial();
+        }
+        if (fefw_verify) {
+            ++fefw_replay_stats.verified;
+            const auto same_image = [](const DescriptorUpdateEntry& lhs,
+                                       const DescriptorUpdateEntry& rhs) {
+                return lhs.image.sampler == rhs.image.sampler &&
+                       lhs.image.imageView == rhs.image.imageView &&
+                       lhs.image.imageLayout == rhs.image.imageLayout;
+            };
+            if ((fefw_verify->ranges != kept_image_ranges ||
+                 fefw_verify->rescaling != kept_rescaling ||
+                 !std::ranges::equal(fefw_verify->entries, kept_image_entries, same_image)) &&
+                fefw_replay_stats.mismatches++ < 16) {
+                LOG_ERROR(Render_Vulkan,
+                          "FEFW descriptor replay verify: pipeline {:016x} resolved other image "
+                          "descriptors or rescaling words than its kept ones",
+                          key.Hash());
+            }
+        }
+    }
+    if (fefw_replay_wanted) {
+        FefwReportReplay();
+    }
+    if (fast_handles) {
+        FefwReportFastHandles();
     }
     if (mesh_emulation) {
         if (!mesh_output_buffer) {
@@ -1502,6 +1794,12 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
     }
     Profile::Scope scope{Profile::Zone::ConfigureDraw};
     return ConfigureDraw(rescaling, render_area, deferred);
+}
+
+bool GraphicsPipeline::FefwHandleIsStoragePointer(const Shader::Info& info,
+                                                  const Shader::TextureDescriptor& desc,
+                                                  u32 index) {
+    return VideoCommon::HandleIsStoragePointer(info, desc, index);
 }
 
 bool GraphicsPipeline::DeltaImagesChange() const noexcept {
@@ -1554,6 +1852,7 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
     buffer_cache.SetUniformBuffersState(enabled_uniform_buffer_masks, &uniform_buffer_sizes);
     {
         Profile::Scope scope{Profile::Zone::ReadHandles};
+        const u64 timed = Profile::Enabled() ? Profile::Now() : 0;
         for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
             if (!configured_stages[stage]) {
                 continue;
@@ -1567,6 +1866,10 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
                                                        desc.indirect_offset);
                 ++ssbo_index;
             }
+            delta_descriptor_stats.ssbo_binds += ssbo_index;
+        }
+        if (timed != 0) {
+            delta_descriptor_stats.ssbo_ns += Profile::Now() - timed;
         }
     }
     const u64 geometry_tick = scheduler.CurrentTick();
@@ -1640,6 +1943,8 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
         kept_rescaling = rescaling.Data();
         kept_scale_epoch = texture_cache.ScaleEpoch();
         kept_images_valid = true;
+        fefw_kept_tick = scheduler.CurrentTick();
+        fefw_kept_lifetime = VideoCommon::Nx2FastDraw::FefwLifetimeSerial();
         ++delta_descriptor_stats.pushed;
         if (verify_kept) {
             ++delta_descriptor_stats.verified;

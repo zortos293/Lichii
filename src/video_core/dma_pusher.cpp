@@ -25,6 +25,7 @@
 #include "core/memory.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/dma_pusher.h"
+#include "video_core/fence_kind.h"
 #include "video_core/command_fetch_order.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/engines/engine_upload.h"
@@ -788,6 +789,7 @@ bool DmaPusher::Step() {
 
     if (signal_sync) {
         VideoCommon::GpuSplit::Get().Run([this] {
+            const VideoCore::FenceKindScope fence_kind{VideoCore::FenceKind::ListSync};
             rasterizer->SignalFence([this]() {
                 std::scoped_lock lk(sync_mutex);
                 synced = true;

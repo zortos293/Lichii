@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
 #include <array>
 #include <vector>
 #include <fmt/ranges.h>
@@ -69,6 +70,18 @@ bool IsMaxwellGobUpload(const ImageInfo& info, const TICEntry& config) {
                info.size == Extent3D{16, 16, 16} && info.resources.levels == 1;
     }
     return IsBlockCompressed(info.format) || info.format == PixelFormat::R8_UNORM;
+}
+
+/// EDEN_NX2_NO_SQUARE_DEPTH_RESCALE=1 (read once, default off): square depth targets of 256 or more
+/// (shadow maps) keep their size with resolution scaling. At 2x in FEFW 14 rescaled 1536x1536
+/// depth targets took 331 MiB on a 6 GB card that was out of memory. A render pass whose depth
+/// target is not rescaled draws all its targets unscaled (TextureCache: can_rescale over all).
+static bool NoSquareDepthRescale() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_NO_SQUARE_DEPTH_RESCALE");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
 }
 
 ImageInfo::ImageInfo(const TICEntry& config) noexcept {
@@ -267,6 +280,10 @@ ImageInfo::ImageInfo(const Maxwell3D::Regs::Zeta& zt, const Maxwell3D::Regs::Zet
         size.depth = zt_size.depth;
     } else {
         rescaleable = block.depth == 0;
+        if (rescaleable && size.width == size.height && size.width >= 256 &&
+            NoSquareDepthRescale()) {
+            rescaleable = false;
+        }
         downscaleable = size.height > 512;
         type = ImageType::e2D;
         switch (zt_size.dim_control) {

@@ -681,6 +681,21 @@ private:
     /// Whether the draw TakeReusableDraw took still holds once the caches are locked (serial and
     /// map_serial as read then), and the images it samples need no preparing.
     bool DeltaStillHolds(u64 serial, u64 map_serial);
+    /// FEFW back-thread experiment (EDEN_NX2_FEFW_CROSS_PIPE, EDEN_NX2_FEFW_HANDLE_RECHECK).
+    /// Reads the bytes of every HandleWords range from the bound constant buffers; false when a
+    /// handle buffer isn't bound.
+    bool FefwReadHandles(GraphicsPipeline& pipeline, std::vector<u8>& bytes);
+    /// Whether the handle bytes are the ones the pipeline's last captured Configure read.
+    bool FefwHandlesHold(GraphicsPipeline& pipeline);
+    /// Before the caches are locked: whether this draw may reuse the looked up pipeline's own last
+    /// draw (its record, the draw's kind and vertex input, the non-key serial).
+    bool FefwCrossCandidate(GraphicsPipeline& pipeline, bool is_indexed, bool is_indirect);
+    /// Once they are: the serials, command buffer, render pass, images and handle bytes.
+    bool FefwCrossHolds(GraphicsPipeline& pipeline, u64 nonkey_serial, u64 map_serial);
+    bool fefw_cross_wanted{};     ///< TakeReusableDraw found no delta draw
+    bool fefw_recheck_pending{};  ///< DeltaStillHolds compares the handle bytes
+    u64 fefw_draw_nonkey{};       ///< Nx2FastDraw::FefwNonKeySerial as this draw read it
+    std::vector<u8> fefw_handle_scratch;
     void NoteResolvedDraw(GraphicsPipeline* pipeline, bool is_indexed, bool is_indirect, u64 serial,
                           u64 map_serial);
     void ReportFastDraws();

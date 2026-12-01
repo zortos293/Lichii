@@ -18,6 +18,7 @@
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#include "video_core/fence_kind.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
@@ -830,6 +831,7 @@ void QueryCacheBase<Traits>::FinishReads(DAddr address, size_t size) {
 
 template <typename Traits>
 void QueryCacheBase<Traits>::RequestGuestHostSync() {
+    const VideoCore::ForcedWaitSiteScope forced_site{VideoCore::ForcedWaitSite::QuerySync};
     impl->rasterizer.ReleaseFences();
 }
 

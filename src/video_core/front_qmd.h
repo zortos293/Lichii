@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "video_core/fence_kind.h"
 #include "video_core/gpu_split.h"
 #include "video_core/native_qmd.h"
 #include "video_core/nx2.h"
@@ -589,7 +590,9 @@ private:
         // Plain and four-word releases are fence-flagged reports; reductions and maxima run in
         // SignalFence operations (KeplerCompute::ProcessNativeMethod).
         const auto landing =
-            reduction || maximum ? GpuSplit::FenceLanding() : GpuSplit::Landing::Fenced;
+            (reduction || maximum) && !VideoCore::ComputeReleasesFenced()
+                ? GpuSplit::FenceLanding()
+                : GpuSplit::Landing::Fenced;
         // The word a reduction or a maximum combines the payload with, before this write.
         Base base{0, QmdBase::Unknown};
         if (device && (reduction || maximum)) {

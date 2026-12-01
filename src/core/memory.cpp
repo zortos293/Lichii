@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
@@ -1124,18 +1125,42 @@ struct Memory::Impl {
         gpu_device_memory->ApplyOpOnPointer(p, scratch_buffers[core], [&](DAddr address) {
             auto& current_area = rasterizer_write_areas[core];
             PAddr subaddress = address >> LICHII_PAGEBITS;
+            const bool stats = Kernel::Nx2ThreadStats::g_enabled;
+            if (stats) {
+                FefwCountPage(current_area.last_address == subaddress);
+            }
             // Performance note:
             // It may not be a good idea to assume accesses are within the same subaddress (i.e same page)
             // It is often the case the games like to access wildly different addresses. Hence why I propose
             // we should let the compiler just do it's thing...
             if (current_area.last_address != subaddress) {
-                // Short circuit the need to check for address/size
-                auto const do_collection = (address != 0 && size != 0)
-                    && system.GPU().OnCPUWrite(address, size);
-                if (do_collection) {
-                    current_area.last_address = subaddress;
+                // EDEN_NX2_FEFW_WRITE_PAGES=N: the last N other pages that answered "collect" are
+                // collected without asking too, as last_address is (never forgotten either).
+                const u32 pages = FefwWritePages();
+                if (pages != 0 && FefwRecent(current_area, subaddress, pages)) {
+                    if (stats) {
+                        fefw_page_stats.recent_hits.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    FefwPromote(current_area, subaddress);
                 } else {
-                    return;
+                    if (stats && pages == 0 &&
+                        FefwRecent(current_area, subaddress, FefwMaxPages)) {
+                        fefw_page_stats.would_hit.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    // Short circuit the need to check for address/size
+                    auto const do_collection = (address != 0 && size != 0)
+                        && system.GPU().OnCPUWrite(address, size);
+                    if (!do_collection) {
+                        return;
+                    }
+                    if (stats) {
+                        fefw_page_stats.collected.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (pages != 0 || stats) {
+                        FefwPromote(current_area, subaddress);
+                    } else {
+                        current_area.last_address = subaddress;
+                    }
                 }
             }
             gpu_dirty_managers[core].Collect(address, size);
@@ -1145,9 +1170,99 @@ struct Memory::Impl {
         });
     }
 
+    static constexpr u32 FefwMaxPages = 8;
+
     struct GPUDirtyState {
         PAddr last_address;
+        /// EDEN_NX2_FEFW_WRITE_PAGES: pages that answered "collect" before last_address, newest
+        /// first (0: none; page 0 is never kept, which only asks again).
+        std::array<PAddr, FefwMaxPages> recent{};
     };
+
+    /// EDEN_NX2_FEFW_WRITE_PAGES=N (1..8), read once; 0 when unset.
+    static u32 FefwWritePages() {
+        static const u32 pages = [] {
+            const char* const value = std::getenv("EDEN_NX2_FEFW_WRITE_PAGES");
+            return value == nullptr ? 0U
+                                    : static_cast<u32>(std::clamp(std::atoi(value), 0,
+                                                                  static_cast<int>(FefwMaxPages)));
+        }();
+        return pages;
+    }
+
+    static bool FefwRecent(const GPUDirtyState& state, PAddr page, u32 pages) {
+        if (page == 0) {
+            return false;
+        }
+        for (u32 i = 0; i < pages; ++i) {
+            if (state.recent[i] == page) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Makes `page` last_address, the old one the newest of the recent pages.
+    static void FefwPromote(GPUDirtyState& state, PAddr page) {
+        const PAddr previous = std::exchange(state.last_address, page);
+        if (previous == page) {
+            return;
+        }
+        auto& recent = state.recent;
+        // Drop `page` from the list (it is last_address now), then push `previous` in front.
+        auto end = std::remove(recent.begin(), recent.end(), page);
+        std::fill(end, recent.end(), PAddr{0});
+        std::move_backward(recent.begin(), recent.end() - 1, recent.end());
+        recent[0] = previous;
+    }
+
+    /// EDEN_NX2_GUEST_THREAD_STATS: how write traps find their page, every 10 s.
+    struct FefwPageStats {
+        std::atomic<u64> writes{};
+        std::atomic<u64> last_page{};   ///< On last_address: collected without asking
+        std::atomic<u64> recent_hits{}; ///< On a recent page (EDEN_NX2_FEFW_WRITE_PAGES)
+        std::atomic<u64> would_hit{};   ///< Asked, on one of the last 8 pages (pages off)
+        std::atomic<u64> collected{};   ///< Asked, and the caches answered "collect"
+        std::atomic<s64> window_start{};
+    };
+    FefwPageStats fefw_page_stats;
+
+    void FefwCountPage(bool last_page) {
+        FefwPageStats& s = fefw_page_stats;
+        if (last_page) {
+            s.last_page.fetch_add(1, std::memory_order_relaxed);
+        }
+        if ((s.writes.fetch_add(1, std::memory_order_relaxed) & 255) != 0) {
+            return;
+        }
+        const s64 now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+        s64 start = s.window_start.load(std::memory_order_relaxed);
+        if (start == 0) {
+            s.window_start.compare_exchange_strong(start, now, std::memory_order_relaxed);
+            return;
+        }
+        if (now - start < 10'000 ||
+            !s.window_start.compare_exchange_strong(start, now, std::memory_order_relaxed)) {
+            return;
+        }
+        const double seconds = static_cast<double>(now - start) / 1e3;
+        const auto take = [&](std::atomic<u64>& value) {
+            return static_cast<double>(value.exchange(0, std::memory_order_relaxed)) / seconds;
+        };
+        const double writes = take(s.writes);
+        const double last = take(s.last_page);
+        const double recent = take(s.recent_hits);
+        const double would = take(s.would_hit);
+        const double collected = take(s.collected);
+        LOG_INFO(HW_Memory,
+                 "FEFW write trap pages per second: {:.0f} writes, {:.0f} on the last collected "
+                 "page, {:.0f} on one of the last {} others (EDEN_NX2_FEFW_WRITE_PAGES), {:.0f} "
+                 "asked and collected; with the pages off, {:.0f} asks were on one of the last {} "
+                 "collected pages",
+                 writes, last, recent, FefwWritePages(), collected, would, FefwMaxPages);
+    }
 
     void InvalidateGPUMemory(u8* p, size_t size) {
         // NCE stores the bytes once the trap returns: flagged before they land (pages it

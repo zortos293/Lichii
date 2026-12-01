@@ -10,6 +10,7 @@
 #include "common/logging.h"
 #include "common/settings.h"
 #include "core/core.h"
+#include "video_core/fence_kind.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/dma_pusher.h"
@@ -76,9 +77,13 @@ void DrainBack() {
 
 // The fence manager records into the scheduler and downloads the CPU's writes over GPU data:
 // the back's state, which a drained back still uses from its idle hook (it submits).
-void ReleaseFences(DmaPusher& dma_pusher) {
+void ReleaseFences(DmaPusher& dma_pusher,
+                   VideoCore::ForcedWaitSite site = VideoCore::ForcedWaitSite::Unknown) {
     VideoCommon::GpuSplit::Get().Run(
-        [rasterizer = dma_pusher.rasterizer] { rasterizer->ReleaseFences(); },
+        [rasterizer = dma_pusher.rasterizer, site] {
+            const VideoCore::ForcedWaitSiteScope forced_site{site};
+            rasterizer->ReleaseFences();
+        },
         VideoCommon::DrainSite::FenceRelease);
 }
 
@@ -314,7 +319,7 @@ bool Puller::CanResumeAcquire(DmaPusher& dma_pusher) {
     if (const auto now = std::chrono::steady_clock::now();
         delayed && now - pending_acquire->last_fences >= std::chrono::milliseconds{1}) {
         pending_acquire->last_fences = now;
-        ReleaseFences(dma_pusher);
+        ReleaseFences(dma_pusher, VideoCore::ForcedWaitSite::ResumeAcquire);
         if (Nx2SemaphoreWaiters::Get().Latched(this) ||
             pending_acquire->Matches(ReadSemaphoreWord(dma_pusher, pending_acquire->address))) {
             return true;
@@ -412,7 +417,11 @@ void Puller::ProcessFenceActionMethod(DmaPusher& dma_pusher) {
     case Puller::FenceOperation::Acquire:
         // UNIMPLEMENTED_MSG("Channel Scheduling pending.");
         // WaitFence(regs.fence_action.syncpoint_id, regs.fence_value);
-        OnBack([rasterizer = dma_pusher.rasterizer] { rasterizer->ReleaseFences(); }, FenceWrites);
+        OnBack([rasterizer = dma_pusher.rasterizer] {
+            const VideoCore::ForcedWaitSiteScope forced_site{
+                VideoCore::ForcedWaitSite::SyncpointAcquire};
+            rasterizer->ReleaseFences();
+        }, FenceWrites);
         VideoCommon::GpuSplit::Get().NoteSync();
         VideoCommon::Nx2FastDraw::NoteSync();
         break;
@@ -545,7 +554,7 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
                           Nx2SemaphoreWaiters::MaxWaiters);
             }
         }
-        ReleaseFences(dma_pusher);
+        ReleaseFences(dma_pusher, VideoCore::ForcedWaitSite::TriggerAcquire);
         if (!waiters.Latched(this) && !acquire.Matches(ReadSemaphoreWord(dma_pusher, acquire.address))) {
             pending_acquire = acquire;
             dma_pusher.suspensions.fetch_add(1, std::memory_order_release);
@@ -564,19 +573,19 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
                 regs.acquire_active = true;
                 regs.acquire_mode = false;
                 if (word != regs.acquire_value) {
-                    ReleaseFences(dma_pusher);
+                    ReleaseFences(dma_pusher, VideoCore::ForcedWaitSite::LegacyAcquire);
                     continue;
                 }
             } else if (op == GpuSemaphoreOperation::AcquireGequal) {
                 regs.acquire_active = true;
                 regs.acquire_mode = true;
                 if (word < regs.acquire_value) {
-                    ReleaseFences(dma_pusher);
+                    ReleaseFences(dma_pusher, VideoCore::ForcedWaitSite::LegacyAcquire);
                     continue;
                 }
             } else if (op == GpuSemaphoreOperation::AcquireMask) {
                 if (word && regs.semaphore_sequence == 0) {
-                    ReleaseFences(dma_pusher);
+                    ReleaseFences(dma_pusher, VideoCore::ForcedWaitSite::LegacyAcquire);
                     continue;
                 }
             } else {
@@ -606,7 +615,7 @@ void Puller::ProcessSemaphoreAcquire(DmaPusher& dma_pusher) {
     while (word != value) {
         regs.acquire_active = true;
         regs.acquire_value = value;
-        ReleaseFences(dma_pusher);
+        ReleaseFences(dma_pusher, VideoCore::ForcedWaitSite::SemaphoreAcquire);
         word = dma_pusher.memory_manager.Read<u32>(regs.semaphore_address.SemaphoreAddress());
         // TODO(kemathe73) figure out how to do the acquire_timeout
         regs.acquire_mode = false;
@@ -632,7 +641,7 @@ void Puller::ProcessSemaphoreExecute(DmaPusher& dma_pusher, u32 argument) {
     // Acquires: check once after flushing pending fences; never block the GPU thread on them.
     DrainBack();
     VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Fence);
-    ReleaseFences(dma_pusher);
+    ReleaseFences(dma_pusher, VideoCore::ForcedWaitSite::ExecuteAcquire);
     u32 word = dma_pusher.memory_manager.Read<u32>(address);
     if (const auto device = dma_pusher.memory_manager.GpuToCpuAddress(address)) {
         word = Nx2MirrorShadow::Get().Read(*device, word).value_or(word);

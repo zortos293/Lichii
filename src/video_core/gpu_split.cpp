@@ -23,6 +23,7 @@
 #include <cstring>
 #include <string>
 
+#include "common/nx2_ab.h"
 #include "common/assert.h"
 #include "common/dkb_cpu_trace.h"
 #include "common/logging.h"
@@ -1355,6 +1356,13 @@ void GpuSplit::RenderLoop() {
     Common::SetCurrentThreadName("GPURender");
     Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
     Common::SetCurrentThreadToPerformanceCores();
+    // EDEN_NX2_FEFW_RENDER_ON_FRONT=1 (FEFW experiment): share the front's physical core, which
+    // waits for the back most of the time, instead of floating.
+    if (const char* const on_front = std::getenv("EDEN_NX2_FEFW_RENDER_ON_FRONT");
+        on_front != nullptr && on_front[0] == '1' && Settings::values.pin_gpu_threads.GetValue()) {
+        Common::PinCurrentThread(Common::PinnedRole::GpuFront);
+        LOG_INFO(HW_GPU, "FEFW: GPU render thread pinned to the front's core");
+    }
     system->RegisterHostThread();
     on_render_thread = true;
     const bool profile = Nx2Profile::Enabled();
@@ -1780,6 +1788,58 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                     NotifyFront();
                 }
                 available = published.load(std::memory_order_acquire);
+            }
+            // EDEN_NX2_FEFW_BACK_SPIN_US=N (FEFW experiment): poll up to N us more before
+            // sleeping, past the idle hook, so work the front sends soon after costs no wake-up.
+            static const u64 fefw_spin_ns = [] {
+                const char* const value = std::getenv("EDEN_NX2_FEFW_BACK_SPIN_US");
+                return value == nullptr
+                           ? u64{0}
+                           : u64{std::min<unsigned long>(std::strtoul(value, nullptr, 10), 20000)} *
+                                 1000;
+            }();
+            // EDEN_NX2_AB=EDEN_NX2_FEFW_BACK_SPIN_US=<us>: B windows spin <us> (any time is safe).
+            static const s64 fefw_b_spin_ns = [] {
+                const auto b = Common::Nx2Ab::Target("EDEN_NX2_FEFW_BACK_SPIN_US");
+                return b ? static_cast<s64>(std::min<unsigned long>(
+                               std::strtoul(std::string{*b}.c_str(), nullptr, 10), 20000)) *
+                               1000
+                         : s64{-1};
+            }();
+            const u64 spin_ns = fefw_b_spin_ns >= 0 && Common::Nx2Ab::InB()
+                                    ? static_cast<u64>(fefw_b_spin_ns)
+                                    : fefw_spin_ns;
+            if (spin_ns != 0 && available == read_position) {
+                struct FefwSpinStats {
+                    u64 spins{}, resolved{};
+                    std::chrono::steady_clock::time_point next_report{};
+                };
+                static FefwSpinStats fefw_spin;
+                const auto start = std::chrono::steady_clock::now();
+                const auto deadline = start + std::chrono::nanoseconds{spin_ns};
+                ++fefw_spin.spins;
+                while (available == read_position && !stop_token.stop_requested() &&
+                       !hook_requested.load(std::memory_order_relaxed)) {
+                    for (u32 spins = 0; spins < 64 && available == read_position; ++spins) {
+                        Pause();
+                        available = published.load(std::memory_order_acquire);
+                    }
+                    if (std::chrono::steady_clock::now() >= deadline) {
+                        break;
+                    }
+                }
+                if (available != read_position) {
+                    ++fefw_spin.resolved;
+                }
+                if (Nx2Profile::Enabled() && start >= fefw_spin.next_report) {
+                    if (fefw_spin.next_report != std::chrono::steady_clock::time_point{}) {
+                        LOG_INFO(HW_GPU,
+                                 "FEFW back spin in 10 s: {} waits polled {} us more, {} got "
+                                 "work before sleeping",
+                                 fefw_spin.spins, spin_ns / 1000, fefw_spin.resolved);
+                    }
+                    fefw_spin = {.next_report = start + std::chrono::seconds{10}};
+                }
             }
             if (available == read_position) {
                 // Publish bumps `wake` when it sees back_waiting: read it before the last look

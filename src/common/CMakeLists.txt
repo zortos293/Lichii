@@ -50,6 +50,8 @@ add_library(
     dkb_cpu_trace.h
     jit_symbols.cpp
     jit_symbols.h
+    nx2_ab.cpp
+    nx2_ab.h
     nx2_sampler.cpp
     nx2_sampler.h
     dynamic_library.cpp

@@ -15,15 +15,18 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 #include <queue>
 
+#include "common/nx2_ab.h"
 #include "common/common_types.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/thread.h"
 #include "video_core/delayed_destruction_ring.h"
+#include "video_core/fence_kind.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
 #include "video_core/host1x/host1x.h"
@@ -60,6 +63,9 @@ public:
     /// back found empty: the commit leaves the back's buffer cache alone.
     bool skip_buffer_half{};
 
+    /// Set by SignalSyncPoint for the SignalFence it calls on the same thread.
+    static inline thread_local bool signaling_syncpoint = false;
+
     /// Notify the fence manager about a new frame
     void TickFrame() {
         std::unique_lock lock(ring_guard);
@@ -76,6 +82,7 @@ public:
     }
 
     void SignalReference() {
+        const VideoCore::FenceKindScope fence_kind{VideoCore::FenceKind::Reference};
         std::function<void()> do_nothing([] {});
         SignalFence(std::move(do_nothing));
     }
@@ -91,11 +98,23 @@ public:
 
     void SignalFence(std::function<void()>&& func) {
         Nx2Profile::Scope profile_scope{Nx2Profile::Zone::Fence};
+        // EDEN_NX2_FENCE_FLUSH_WAIT=8: a compute release run at once (fence Immediate) while
+        // downloads of earlier fences are still on their way first waits for them to land: the
+        // guest acts on the release by reading what the compute work wrote, which it otherwise
+        // read before the download brought it (FEFW docked: the lit scene black for a frame).
+        // Waiting on the back keeps the release landing as it runs (GpuSplit::FenceLanding).
+        if (VideoCore::FenceFlushWaitLevel() == 8 &&
+            VideoCore::g_signal_fence_kind == VideoCore::FenceKind::ComputeRelease &&
+            downloads_in_flight.load(std::memory_order_acquire) != 0 && !SettingDelaysFences()) {
+            const VideoCore::FenceKindScope other{VideoCore::FenceKind::Other};
+            NoteFlushWait();
+            WaitPendingFences(true);
+        }
         // A fence that writes a fence-flagged query report is never skipped as empty: a skipped
         // fence runs its operation at once, before the host GPU has run the work the report
         // follows, and Ocarina of Time then reads a wrong report (white flashes on leaves and walls
         // at low GPU accuracy).
-        const bool delay_fence = VideoCore::g_signaling_query_report_fence ||
+        const bool delay_fence_setting = VideoCore::g_signaling_query_report_fence ||
                                  (Settings::IsGPUFenceBehaviorDefault()
                                       ? Settings::IsGPULevelHigh()
                                       : Settings::IsGPUFenceBehaviorBalanced() ||
@@ -104,6 +123,68 @@ public:
             TryReleasePendingFences<false>();
         }
         auto [should_flush, committed_flushes] = CommitCacheFlushes();
+        // EDEN_NX2_FENCE_FLUSH_WAIT=1: with fences that run their operations at once (Immediate),
+        // a fence carrying GPU->guest downloads still waits for them: its operation (the release
+        // the guest waits on) ran before the host GPU wrote the data, so the guest read what was
+        // there before (FEFW docked: the lit scene black for a frame).
+        // =2: every fence waits (as default fences with High accuracy, but only here: the split
+        // and the puller keep Immediate's behaviour). =3: only syncpoint increments wait (what the
+        // guest CPU waits on before reusing a frame's memory). =4: only the other fences
+        // (semaphore releases, compute completions, query operations). =5: only compute
+        // semaphore/QMD releases. =6: only synced command lists. =9: all but syncpoints and compute
+        // releases. Diagnosis levels.
+        // =7: compute releases as =5, and fenced for the split too (fence_kind.h).
+        const int flush_wait = VideoCore::FenceFlushWaitLevel();
+        const bool syncpoint = signaling_syncpoint;
+        signaling_syncpoint = false;
+        const auto kind = VideoCore::g_signal_fence_kind;
+        bool flush_delayed = false;
+        if (flush_wait != 0 && !delay_fence_setting) {
+            flush_delayed = flush_wait == 1   ? committed_flushes != 0
+                            : flush_wait == 2 ? true
+                            : flush_wait == 3 ? syncpoint
+                            : flush_wait == 4 ? !syncpoint
+                            : flush_wait == 5 || flush_wait == 7
+                                ? kind == VideoCore::FenceKind::ComputeRelease
+                            : flush_wait == 9
+                                ? !syncpoint && kind != VideoCore::FenceKind::ComputeRelease
+                            : flush_wait == 10 ? kind == VideoCore::FenceKind::Reference
+                            : flush_wait == 11 ? !syncpoint && kind == VideoCore::FenceKind::Other
+                                               : kind == VideoCore::FenceKind::ListSync;
+            if (flush_delayed) {
+                NoteFlushWait();
+            }
+        }
+        // EDEN_NX2_FENCE_FORCED_WAIT=1: the fence WaitPendingFences(true) makes waits for the host
+        // GPU even with fences that run their operations at once (Immediate). Otherwise its
+        // operation ran inside SignalFence and the forced wait returned without waiting for
+        // anything; FEFW (docked, GPU behind) then read GPU results before the GPU made them: the
+        // lit scene black for a frame. ~20 such fences a second, so waiting for them costs little.
+        static const bool forced_wait = [] {
+            const char* value = std::getenv("EDEN_NX2_FENCE_FORCED_WAIT");
+            return value != nullptr && value[0] == '1';
+        }();
+        if (forced_wait && !delay_fence_setting && kind == VideoCore::FenceKind::ForcedWait) {
+            const auto site = VideoCore::g_forced_wait_site;
+            VideoCore::g_forced_wait_counts[static_cast<int>(site)].fetch_add(
+                1, std::memory_order_relaxed);
+            if (!VideoCore::ForcedWaitSkipped(site)) {
+                flush_delayed = true;
+                NoteFlushWait();
+            }
+        }
+        const bool delay_fence = delay_fence_setting || flush_delayed;
+        // EDEN_NX2_FORCED_WAIT_NARROW: a compute release that runs at once lands before the host
+        // GPU ran the dispatch; remember how far the GPU must get for it to be true.
+        // Recorded whatever the switch says, so an in-run A/B flip never meets a stale tick.
+        if (!delay_fence && kind == VideoCore::FenceKind::ComputeRelease) {
+            const u64 tick = GpuTickNow();
+            u64 seen = inline_release_tick.load(std::memory_order_relaxed);
+            while (tick > seen &&
+                   !inline_release_tick.compare_exchange_weak(seen, tick,
+                                                              std::memory_order_relaxed)) {
+            }
+        }
         if (Nx2Profile::Enabled()) {
             NoteFenceDecision(delay_fence, committed_flushes);
         }
@@ -137,6 +218,9 @@ public:
             }
         }
         pending_flushes.push_back(committed_flushes);
+        if (committed_flushes != 0) {
+            downloads_in_flight.fetch_add(1, std::memory_order_relaxed);
+        }
         QueueFence(new_fence);
         if (!delay_fence) {
             func();
@@ -154,7 +238,18 @@ public:
                 cv.notify_all();
             }
         }
-        if (delay_fence) {
+        // EDEN_NX2_FENCE_DEFER_SUBMIT=1: a delayed fence leaves its submission to the scheduler's
+        // batching (Scheduler::DeferFlush, 500 us) instead of submitting at once. Submitting here
+        // undid that batching for every delayed fence: with default fences and High accuracy FEFW
+        // made ~4,000 queue submissions a second (each ending the render pass), against ~700
+        // fences made with Immediate fences. Nothing waits forever on the unsubmitted fence: the
+        // fencing thread asks the back to submit (Scheduler::WaitSubmitted, the idle hook), the
+        // back submits when idle, and the next fence after 500 us submits everything.
+        static const bool defer_submit = [] {
+            const char* value = std::getenv("EDEN_NX2_FENCE_DEFER_SUBMIT");
+            return value != nullptr && value[0] == '1';
+        }();
+        if (delay_fence && !defer_submit) {
             SubmitDeferredWork();
         }
         rasterizer.InvalidateGPUCache();
@@ -170,6 +265,7 @@ public:
         }
         syncpoint_manager.IncrementGuest(value);
         std::function<void()> func([this, value] { syncpoint_manager.IncrementHost(value); });
+        signaling_syncpoint = true; // EDEN_NX2_FENCE_FLUSH_WAIT=3/4, read by SignalFence
         SignalFence(std::move(func));
     }
 
@@ -187,6 +283,22 @@ public:
             if (!force) {
                 return;
             }
+            // EDEN_NX2_FORCED_WAIT_NARROW=1 (with FENCE_FORCED_WAIT, fence Immediate): the Switch 2
+            // trigger acquire's forced wait only waits until the host GPU passed the last compute
+            // release that ran at once, not for all work sent so far (each full wait drained the
+            // GPU, ~17 a second docked, leaving it idle until the front sent more).
+            if (ForcedWaitNarrow() && !SettingDelaysFences() &&
+                VideoCore::g_forced_wait_site == VideoCore::ForcedWaitSite::TriggerAcquire) {
+                const u64 tick = inline_release_tick.load(std::memory_order_relaxed);
+                if (tick == 0 || GpuTickDone(tick)) {
+                    NoteNarrow(false);
+                    return;
+                }
+                if (WaitGpuTick(tick)) {
+                    NoteNarrow(true);
+                    return;
+                }
+            }
             std::mutex wait_mutex;
             std::condition_variable wait_cv;
             std::atomic<bool> wait_finished{};
@@ -195,7 +307,10 @@ public:
                 wait_finished.store(true, std::memory_order_relaxed);
                 wait_cv.notify_all();
             });
-            SignalFence(std::move(func));
+            {
+                const VideoCore::FenceKindScope fence_kind{VideoCore::FenceKind::ForcedWait};
+                SignalFence(std::move(func));
+            }
             // The fence's commands can be held back by a deferred flush that only this thread
             // submits. The fencing thread waits for that submission before releasing the fence,
             // so waiting here without submitting deadlocks (Ocarina of Time entering gameplay).
@@ -386,6 +501,13 @@ private:
                 }
             }
             VideoCore::AsyncReadback::t_finished_reads_only = false;
+            if (texture_pops + buffer_pops != 0) {
+                size_t with_flushes = 0;
+                for (const Released& released : batch) {
+                    with_flushes += released.flushes != 0 ? 1 : 0;
+                }
+                downloads_in_flight.fetch_sub(with_flushes, std::memory_order_release);
+            }
             // Queries and operations keep their per-fence order.
             for (Released& released : batch) {
                 query_cache.PopAsyncFlushes();
@@ -429,6 +551,67 @@ private:
         if (!uncommitted_hold) {
             uncommitted_hold = VideoCommon::GpuSplit::Get().TrackFencedWrite();
         }
+    }
+
+    /// EDEN_NX2_FORCED_WAIT_NARROW=1 (read once).
+    /// In-run A/B capable (EDEN_NX2_AB=EDEN_NX2_FORCED_WAIT_NARROW=1): both waits keep the
+    /// release's GPU work done before the channel goes on, so flipping it at any time is safe.
+    static bool ForcedWaitNarrow() {
+        static const bool narrow = [] {
+            const char* value = std::getenv("EDEN_NX2_FORCED_WAIT_NARROW");
+            return value != nullptr && value[0] == '1';
+        }();
+        static const int b_narrow = [] {
+            const auto b = Common::Nx2Ab::Target("EDEN_NX2_FORCED_WAIT_NARROW");
+            return b ? (b->starts_with('1') ? 1 : 0) : -1;
+        }();
+        if (b_narrow >= 0 && Common::Nx2Ab::InB()) {
+            return b_narrow == 1;
+        }
+        return narrow;
+    }
+
+    /// Counts narrow forced waits that waited (waited) or found the GPU past the release.
+    void NoteNarrow(bool waited) {
+        thread_local u64 skipped = 0;
+        thread_local u64 waits = 0;
+        thread_local auto since = std::chrono::steady_clock::now();
+        ++(waited ? waits : skipped);
+        const auto now = std::chrono::steady_clock::now();
+        if (now - since >= std::chrono::seconds{10}) {
+            LOG_INFO(HW_GPU, "Narrow forced waits in {:.1f} s: {} waited for a compute release, "
+                             "{} found the GPU past it",
+                     std::chrono::duration<double>(now - since).count(), waits, skipped);
+            skipped = 0;
+            waits = 0;
+            since = now;
+        }
+    }
+
+    /// The last host GPU tick a compute release run at once depends on (FORCED_WAIT_NARROW).
+    std::atomic<u64> inline_release_tick{};
+
+    /// Host GPU position hooks for FORCED_WAIT_NARROW; the defaults make it fall back.
+    virtual u64 GpuTickNow() {
+        return 0;
+    }
+    virtual bool GpuTickDone([[maybe_unused]] u64 tick) {
+        return false;
+    }
+    /// Waits until the host GPU passed `tick`; false when this thread may not (then the caller
+    /// takes the full forced wait).
+    virtual bool WaitGpuTick([[maybe_unused]] u64 tick) {
+        return false;
+    }
+
+    /// Fences whose downloads were committed and have not landed yet (FENCE_FLUSH_WAIT=8).
+    std::atomic<size_t> downloads_in_flight{};
+
+    static bool SettingDelaysFences() {
+        return Settings::IsGPUFenceBehaviorDefault()
+                   ? Settings::IsGPULevelHigh()
+                   : Settings::IsGPUFenceBehaviorBalanced() ||
+                         Settings::IsGPUFenceBehaviorAccurate();
     }
 
     static constexpr u8 TextureFlushes = 1;
@@ -486,6 +669,27 @@ private:
     /// cost the GPU thread ~5% and woke the fencing thread for each. One in 64 is still made, so
     /// the operations fences carry along (query slot cleanup) keep running.
     // With the GPU profile on: why fences are made rather than skipped, logged every 5 s.
+    /// EDEN_NX2_FENCE_FLUSH_WAIT: counts the fences it delayed, logged every 10 s.
+    void NoteFlushWait() {
+        thread_local u64 count = 0; // per signalling thread: no shared state
+        thread_local auto since = std::chrono::steady_clock::now();
+        ++count;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - since >= std::chrono::seconds{10}) {
+            LOG_INFO(HW_GPU, "Fence flush waits: {} fences with downloads delayed in {:.1f} s",
+                     count, std::chrono::duration<double>(now - since).count());
+            std::string sites;
+            for (size_t i = 0; i < VideoCore::g_forced_wait_counts.size(); ++i) {
+                sites += fmt::format(" {}:{}", i,
+                                     VideoCore::g_forced_wait_counts[i].exchange(0));
+            }
+            LOG_INFO(HW_GPU, "Forced waits by site (0 unknown, 1 resume, 2 trigger, 3 legacy, "
+                             "4 acquire, 5 execute, 6 syncpoint, 7 query):{}", sites);
+            count = 0;
+            since = now;
+        }
+    }
+
     // Called before SkipEmptyFence, which it mirrors without changing its state.
     void NoteFenceDecision(bool delay_fence, size_t committed_flushes) {
         static std::array<u64, 6> counts{};

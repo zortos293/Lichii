@@ -19,6 +19,7 @@
 
 #include "video_core/renderer_vulkan/vk_query_cache.h"
 
+#include "common/nx2_ab.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/dkb_cpu_trace.h"
@@ -251,8 +252,16 @@ bool Scheduler::DeferFlush() {
         }
         return s64{500};
     }();
-    if (interval_us <= 0 || !VideoCommon::GpuSplit::OnBackThread() ||
-        std::chrono::steady_clock::now() - last_flush >= std::chrono::microseconds{interval_us}) {
+    // EDEN_NX2_AB=EDEN_NX2_FENCE_FLUSH_US=<us>: B windows batch within <us> instead (safe to flip
+    // at any time: it only moves when the next submission happens).
+    static const s64 b_interval_us = [] {
+        const auto b = Common::Nx2Ab::Target("EDEN_NX2_FENCE_FLUSH_US");
+        return b ? static_cast<s64>(std::atoll(std::string{*b}.c_str())) : s64{-1};
+    }();
+    const s64 window_us =
+        b_interval_us >= 0 && Common::Nx2Ab::InB() ? b_interval_us : interval_us;
+    if (window_us <= 0 || !VideoCommon::GpuSplit::OnBackThread() ||
+        std::chrono::steady_clock::now() - last_flush >= std::chrono::microseconds{window_us}) {
         return false;
     }
     flush_pending = true;

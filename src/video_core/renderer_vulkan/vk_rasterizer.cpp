@@ -14,6 +14,7 @@
 #include <limits>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <tuple>
@@ -22,12 +23,19 @@
 #include <fstream>
 #include <mutex>
 #include <string_view>
+#include <thread>
+#include <unordered_map>
 #include <vector>
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 
 #include <fmt/format.h>
 
+#include "core/memory.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 
+#include "common/nx2_ab.h"
 #include "common/assert.h"
 #include "common/dkb_frame_trace.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
@@ -407,6 +415,340 @@ void RecordDispatchBarrier(vk::CommandBuffer cmdbuf) {
                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                            0, READ_BARRIER);
 }
+
+/// EDEN_NX2_GPU_PROFILE (FEFW back-thread experiment): StateChanged full draws whose resolve found
+/// the pipeline the delta candidate had, by the last break's 3D method. No-break register work can
+/// turn at most these into delta draws. Touched only by the thread that draws.
+struct FefwSamePipeline {
+    const GraphicsPipeline* candidate{};
+    u32 method{};
+    u64 state_changed{};
+    u64 same{};
+    std::array<u32, Tegra::Engines::Maxwell3D::Regs::NUM_REGS> by_method{};
+};
+FefwSamePipeline g_fefw_same_pipeline;
+
+/// EDEN_NX2_FEFW_CROSS_PIPE (read once): 1 lets a draw reuse its own pipeline's last draw across
+/// draws of other pipelines while only shader program registers broke reuse since (see
+/// Nx2FastDraw::g_fefw_nonkey_serial); 2 also when the draw kind (indexed, topology) differs.
+u32 FefwCrossPipe() {
+    static const u32 mode = [] {
+        const char* const value = std::getenv("EDEN_NX2_FEFW_CROSS_PIPE");
+        return value == nullptr ? 0U : static_cast<u32>(std::clamp(std::atoi(value), 0, 2));
+    }();
+    return mode;
+}
+/// EDEN_NX2_FEFW_HANDOFF_US=N (read once; 0 or unset: off): guest write traps that find a cache
+/// lock held spin for it (as EDEN_NX2_FEFW_WRITE_SPIN) and say so in g_fefw_guest_waiting; the
+/// back, before it locks the caches for a draw, waits up to N us for them to have had their turn.
+/// Without it a sleeping guest wakes after the back locked again for the next draw (a convoy).
+u64 FefwHandoffNs() {
+    static const u64 ns = [] {
+        const char* const value = std::getenv("EDEN_NX2_FEFW_HANDOFF_US");
+        return value == nullptr
+                   ? u64{0}
+                   : u64{std::min<unsigned long>(std::strtoul(value, nullptr, 10), 200)} * 1000;
+    }();
+    return ns;
+}
+/// Guest write traps spinning for a cache lock (EDEN_NX2_FEFW_HANDOFF_US).
+alignas(64) std::atomic<u32> g_fefw_guest_waiting{};
+/// The back holds the caches for a draw (PrepareDraw): spinning guests read this, on its own
+/// cache line, instead of writing the mutex with a try_lock the back would have to fetch back.
+alignas(64) std::atomic<bool> g_fefw_back_drawing{};
+struct FefwHandoffStats {
+    u64 draws_waited{};
+    u64 wait_ns{};
+    u64 timeouts{};
+} g_fefw_handoff;
+
+/// EDEN_NX2_FEFW_DELEGATE=N (read once; 0 or unset: off; N = spin budget in units of the cache
+/// mutex's own ~10 us spin, 1..4): a guest write trap that finds the buffer cache's lock held posts
+/// its buffer half to a slot and spins; the back, which takes the lock at every draw (PrepareDraw,
+/// every ~12 us while busy), runs it for the trap right after locking, as if the trap had taken
+/// the lock just before that draw. Without it a trap waited ~140 us: it slept after its spin and
+/// the back locked again for its next draw before the woken trap ran (a convoy).
+/// The back runs only the thread-neutral part (BufferCache::OnCPUWrite on pages holding no
+/// GPU-written bytes, whose WriteMemory never reaches the scheduler-owner branches); it declines
+/// the rest, and a trap whose budget runs out takes its slot back: both fall back to the lock.
+/// The page protection changes stay the trap's (DeferredPageCaching, applied after the lock).
+inline void FefwPauseEarly() {
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+    _mm_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield");
+#endif
+}
+
+u32 FefwDelegateSpinsOf(const char* value) {
+    return value == nullptr ? 0U : static_cast<u32>(std::clamp(std::atoi(value), 0, 4)) * 1024U;
+}
+
+u32 FefwDelegateSpins() {
+    static const u32 spins = FefwDelegateSpinsOf(std::getenv("EDEN_NX2_FEFW_DELEGATE"));
+    // EDEN_NX2_AB=EDEN_NX2_FEFW_DELEGATE=<n>: B windows use <n>. Safe to flip at any time: a
+    // posted trap whose server stopped serving takes its request back after its own budget.
+    static const u32 b_spins = [] {
+        const auto b = Common::Nx2Ab::Target("EDEN_NX2_FEFW_DELEGATE");
+        return b ? FefwDelegateSpinsOf(std::string{*b}.c_str()) : ~0U;
+    }();
+    if (b_spins != ~0U && Common::Nx2Ab::InB()) {
+        return b_spins;
+    }
+    return spins;
+}
+
+/// EDEN_NX2_FEFW_DELEGATE_END=1 (in-run A/B capable): the back also serves at each draw's end.
+bool FefwDelegateEnd() {
+    static const bool env = [] {
+        const char* const value = std::getenv("EDEN_NX2_FEFW_DELEGATE_END");
+        return value != nullptr && value[0] == '1';
+    }();
+    static const int b = [] {
+        const auto value = Common::Nx2Ab::Target("EDEN_NX2_FEFW_DELEGATE_END");
+        return value ? (!value->empty() && value->front() == '1' ? 1 : 0) : -1;
+    }();
+    if (b >= 0 && Common::Nx2Ab::InB()) {
+        return b == 1;
+    }
+    return env;
+}
+
+enum FefwSlotState : u32 { SlotEmpty, SlotPosted, SlotRunning, SlotDone, SlotDeclined };
+
+struct alignas(64) FefwDelegateSlot {
+    std::atomic<u32> state{SlotEmpty};
+    DAddr addr{};
+    u64 size{};
+    VideoCommon::DeferredPageCaching* deferred{}; ///< The trap's own, filled by the back
+    bool gpu_modified{};                          ///< Result: the trap collects the write
+    bool began_deferred{};                        ///< Result: BeginDeferredCachedUpdates done
+};
+constexpr size_t FefwDelegateSlots = 16;
+std::array<FefwDelegateSlot, FefwDelegateSlots> g_fefw_slots{};
+/// Bit per slot that may be posted; the back exchanges it to 0 and serves the bits it took.
+alignas(64) std::atomic<u32> g_fefw_slot_mask{};
+std::atomic<u32> g_fefw_slot_next{};
+
+/// EDEN_NX2_GPU_PROFILE counters (relaxed atomics; trap and back threads).
+struct FefwDelegateStats {
+    std::atomic<u64> posted{};
+    std::atomic<u64> served{};    ///< Run by the back
+    std::atomic<u64> declined{};  ///< GPU-written bytes on the pages: the trap locks itself
+    std::atomic<u64> retracted{}; ///< Budget ran out: the trap locks itself
+    std::atomic<u64> self_locked{}; ///< The lock came free while spinning: the trap ran it itself
+    std::atomic<u64> wait_ns{};   ///< Posted to done, served ones
+    std::atomic<u64> serve_ns{};  ///< The back's time serving
+    std::atomic<u64> no_slot{};
+};
+FefwDelegateStats g_fefw_delegate;
+
+/// This thread's slot, or nullptr past FefwDelegateSlots threads.
+FefwDelegateSlot* FefwOwnSlot(u32& bit) {
+    static thread_local int index = -2;
+    if (index == -2) {
+        const u32 next = g_fefw_slot_next.fetch_add(1, std::memory_order_relaxed);
+        index = next < FefwDelegateSlots ? static_cast<int>(next) : -1;
+    }
+    if (index < 0) {
+        return nullptr;
+    }
+    bit = 1U << index;
+    return &g_fefw_slots[static_cast<size_t>(index)];
+}
+
+/// The back, holding the buffer cache's lock: runs the posted traps' buffer halves.
+template <typename BufferCacheT, typename DeviceMemoryT>
+void FefwServeDelegated(BufferCacheT& buffer_cache, DeviceMemoryT& device_memory) {
+    if (g_fefw_slot_mask.load(std::memory_order_relaxed) == 0) [[likely]] {
+        return;
+    }
+    const bool profile = VideoCommon::Nx2Profile::Enabled();
+    const u64 start = profile ? VideoCommon::Nx2Profile::Now() : 0;
+    u32 mask = g_fefw_slot_mask.exchange(0, std::memory_order_acquire);
+    while (mask != 0) {
+        const u32 index = static_cast<u32>(std::countr_zero(mask));
+        mask &= mask - 1;
+        FefwDelegateSlot& slot = g_fefw_slots[index];
+        u32 expected = SlotPosted;
+        if (!slot.state.compare_exchange_strong(expected, SlotRunning, std::memory_order_acquire,
+                                                std::memory_order_relaxed)) {
+            continue; // Taken back by its trap, or a stale bit
+        }
+        const DAddr addr = slot.addr;
+        const u64 size = slot.size;
+        // WriteMemory's scheduler-owner branches (inline upload, download, NoteGpuPageOffOwner)
+        // run only when GPU-written bytes share the written pages: those stay the trap's.
+        const DAddr page_begin = Common::AlignDown(addr, Core::DEVICE_PAGESIZE);
+        const DAddr page_end = Common::AlignUp(addr + size, Core::DEVICE_PAGESIZE);
+        if (buffer_cache.IsRegionGpuModified(page_begin, page_end - page_begin)) {
+            slot.state.store(SlotDeclined, std::memory_order_release);
+            if (profile) {
+                g_fefw_delegate.declined.fetch_add(1, std::memory_order_relaxed);
+            }
+            continue;
+        }
+        VideoCommon::DeferredPageCaching* const saved = VideoCommon::t_deferred_page_caching;
+        VideoCommon::t_deferred_page_caching = slot.deferred;
+        slot.gpu_modified = buffer_cache.OnCPUWrite(addr, size);
+        VideoCommon::t_deferred_page_caching = saved;
+        slot.began_deferred = !slot.deferred->Empty();
+        if (slot.began_deferred) {
+            device_memory.BeginDeferredCachedUpdates();
+        }
+        slot.state.store(SlotDone, std::memory_order_release);
+        if (profile) {
+            g_fefw_delegate.served.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (profile) {
+        g_fefw_delegate.serve_ns.fetch_add(VideoCommon::Nx2Profile::Now() - start,
+                                           std::memory_order_relaxed);
+    }
+}
+
+/// A guest write trap (EDEN_NX2_FEFW_DELEGATE): true when the back ran its buffer half
+/// (`gpu_modified` set and the page protection changes applied, as after the locked path); false
+/// when the caller must take the lock and run it itself.
+template <typename BufferCacheT, typename DeviceMemoryT>
+bool FefwTryDelegate(BufferCacheT& buffer_cache, DeviceMemoryT& device_memory, DAddr addr,
+                     u64 size, bool profile, bool& gpu_modified) {
+    const u32 spins = FefwDelegateSpins();
+    if (buffer_cache.mutex.try_lock()) {
+        // Free (or already ours): the usual path takes it again at once.
+        buffer_cache.mutex.unlock();
+        return false;
+    }
+    u32 bit = 0;
+    FefwDelegateSlot* const slot = FefwOwnSlot(bit);
+    if (slot == nullptr) {
+        if (profile) {
+            g_fefw_delegate.no_slot.fetch_add(1, std::memory_order_relaxed);
+        }
+        return false;
+    }
+    static thread_local VideoCommon::DeferredPageCaching deferred;
+    slot->addr = addr;
+    slot->size = size;
+    slot->deferred = &deferred;
+    slot->gpu_modified = false;
+    slot->began_deferred = false;
+    slot->state.store(SlotPosted, std::memory_order_release);
+    g_fefw_slot_mask.fetch_or(bit, std::memory_order_release);
+    const u64 start = profile ? VideoCommon::Nx2Profile::Now() : 0;
+    if (profile) {
+        g_fefw_delegate.posted.fetch_add(1, std::memory_order_relaxed);
+    }
+    const auto take_back = [slot] {
+        u32 expected = SlotPosted;
+        return slot->state.compare_exchange_strong(expected, SlotEmpty, std::memory_order_acquire,
+                                                   std::memory_order_relaxed);
+    };
+    for (u32 attempt = 1;; ++attempt) {
+        FefwPauseEarly();
+        const u32 state = slot->state.load(std::memory_order_acquire);
+        if (state == SlotDone) {
+            gpu_modified = slot->gpu_modified;
+            const bool began = slot->began_deferred;
+            slot->state.store(SlotEmpty, std::memory_order_relaxed);
+            if (began) {
+                deferred.ApplyAll();
+                device_memory.EndDeferredCachedUpdates();
+            }
+            if (profile) {
+                g_fefw_delegate.wait_ns.fetch_add(VideoCommon::Nx2Profile::Now() - start,
+                                                  std::memory_order_relaxed);
+            }
+            return true;
+        }
+        if (state == SlotDeclined) {
+            slot->state.store(SlotEmpty, std::memory_order_relaxed);
+            return false;
+        }
+        if (state == SlotRunning) {
+            continue; // The back is on it, under its lock: a fraction of a microsecond
+        }
+        // Posted. The back serves only while it holds the lock, so once the lock is ours the
+        // slot is still posted (or was finished before the back let go: read again).
+        if ((attempt & 127) == 0 && buffer_cache.mutex.try_lock()) {
+            const bool taken = take_back();
+            buffer_cache.mutex.unlock();
+            if (taken) {
+                if (profile) {
+                    g_fefw_delegate.self_locked.fetch_add(1, std::memory_order_relaxed);
+                }
+                return false;
+            }
+            continue;
+        }
+        if (attempt >= spins && take_back()) {
+            if (profile) {
+                g_fefw_delegate.retracted.fetch_add(1, std::memory_order_relaxed);
+            }
+            return false;
+        }
+    }
+}
+/// EDEN_NX2_FEFW_CROSS_RP=1 (read once): a cross pipeline draw may follow its pipeline's last
+/// draw from an earlier render pass of the same command buffer. ConfigureDelta still updates the
+/// render targets, checks feedback loops and asks for the barrier before sampling a target.
+bool FefwCrossRenderPass() {
+    static const bool on = [] {
+        const char* const value = std::getenv("EDEN_NX2_FEFW_CROSS_RP");
+        return value != nullptr && value[0] == '1';
+    }();
+    return on;
+}
+/// EDEN_NX2_FEFW_SNAP_BEFORE=1 (read once): a pipeline that may resolve from its texture memo
+/// (then the resolve's record misses the texture handles) also has its handle bytes read before
+/// the resolve; equal bytes before and after keep the snapshot even after a guest write elsewhere.
+bool FefwSnapBefore() {
+    static const bool on = [] {
+        const char* const value = std::getenv("EDEN_NX2_FEFW_SNAP_BEFORE");
+        return value != nullptr && value[0] == '1';
+    }();
+    return on;
+}
+/// EDEN_NX2_FEFW_HANDLE_RECHECK=1 (read once): a constant buffer bind or write that reaches the
+/// pipeline's texture handles ends reuse only when the handle bytes changed.
+bool FefwHandleRecheck() {
+    static const bool on = [] {
+        const char* const value = std::getenv("EDEN_NX2_FEFW_HANDLE_RECHECK");
+        return value != nullptr && value[0] == '1';
+    }();
+    return on;
+}
+/// Counts of the two above, touched only by the thread that draws, logged with ReportFastDraws.
+enum class FefwCrossFail : u8 {
+    NoRecord,
+    Pipeline,
+    Draw,
+    VertexInput,
+    NonKey,
+    Map,
+    Submitted,
+    RenderPass,
+    Images,
+    Handles,
+    Count,
+};
+struct FefwReuseStats {
+    u64 cross_tried{};
+    u64 cross_taken{};
+    std::array<u64, static_cast<size_t>(FefwCrossFail::Count)> cross_fails{};
+    u64 recheck_tried{};
+    u64 recheck_taken{};
+    u64 snapshots{};
+    u64 snapshots_dropped{};
+    u64 snapshot_ranges{}; ///< HandleWords ranges read by FefwReadHandles
+    u64 recorded{};        ///< Snapshots taken from the resolve's own record
+    /// Cross attempts that failed on the non-key serial, by the last non-key break.
+    std::array<u64, static_cast<size_t>(VideoCommon::Nx2FastDraw::Reason::Count)> nonkey_reasons{};
+    std::array<u32, Tegra::Engines::Maxwell3D::Regs::NUM_REGS> nonkey_methods{};
+    u64 read_ns{};         ///< Time in FefwReadHandles and FefwHandlesHold (with the profile)
+    u64 hold_ns{};
+};
+FefwReuseStats g_fefw_reuse;
 } // Anonymous namespace
 
 /// Reads back the mesh emulation's output for the probe frame and logs how many primitives of
@@ -623,6 +965,55 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
     VideoCommon::GpuSplit::Get().WatchRenderLocks({&buffer_cache.mutex, &texture_cache.mutex});
     oot_performance_scale =
         Settings::AppliedOcarinaRenderScale() == Settings::NvidiaDlssQuality::Performance;
+    // FEFW experiment: the non-key and lifetime serials (EDEN_NX2_FEFW_CROSS_PIPE,
+    // EDEN_NX2_FEFW_REPLAY_DESC / _VERIFY), before the GPU threads draw.
+    const char* const replay = std::getenv("EDEN_NX2_FEFW_REPLAY_DESC");
+    const char* const replay_verify = std::getenv("EDEN_NX2_FEFW_REPLAY_VERIFY");
+    if (FefwCrossPipe() != 0 || (replay != nullptr && replay[0] == '1') ||
+        (replay_verify != nullptr && replay_verify[0] == '1')) {
+        namespace FastDraw = VideoCommon::Nx2FastDraw;
+        using Regs = Tegra::Engines::Maxwell3D::Regs;
+        FastDraw::FefwSetNeutral(FastDraw::FefwProgramBlockBegin,
+                                 FastDraw::FefwProgramBlockEnd - FastDraw::FefwProgramBlockBegin);
+        // EDEN_NX2_FEFW_KEYREGS=1: blend and color write state; =2: also the depth, stencil,
+        // scissor, line width and depth bounds state. Only the pipeline key and dynamic state
+        // read them (vk_pipeline_cache's BuiltPipeline reads color_mask/depth_test_enable during
+        // the lookup, which a cross pipeline draw does).
+        const char* const keyregs = std::getenv("EDEN_NX2_FEFW_KEYREGS");
+        const int keyreg_level = keyregs != nullptr ? std::atoi(keyregs) : 0;
+#define FEFW_NEUTRAL(field)                                                                            FastDraw::FefwSetNeutral(static_cast<u32>(offsetof(Regs, field) / sizeof(u32)),                                             static_cast<u32>(sizeof(Regs::field) / sizeof(u32)))
+        if (keyreg_level >= 1) {
+            FEFW_NEUTRAL(blend_per_target);
+            FEFW_NEUTRAL(blend);
+            FEFW_NEUTRAL(blend_color);
+            FEFW_NEUTRAL(color_mask);
+            FEFW_NEUTRAL(color_mask_common);
+        }
+        if (keyreg_level >= 2) {
+            FEFW_NEUTRAL(depth_test_enable);
+            FEFW_NEUTRAL(depth_write_enabled);
+            FEFW_NEUTRAL(depth_test_func);
+            FEFW_NEUTRAL(stencil_enable);
+            FEFW_NEUTRAL(stencil_front_op);
+            FEFW_NEUTRAL(stencil_front_ref);
+            FEFW_NEUTRAL(stencil_front_func_mask);
+            FEFW_NEUTRAL(stencil_front_mask);
+            FEFW_NEUTRAL(stencil_two_side_enable);
+            FEFW_NEUTRAL(stencil_back_op);
+            FEFW_NEUTRAL(stencil_back_ref);
+            FEFW_NEUTRAL(stencil_back_mask);
+            FEFW_NEUTRAL(stencil_back_func_mask);
+            FEFW_NEUTRAL(scissor_test);
+            FEFW_NEUTRAL(line_width_smooth);
+            FEFW_NEUTRAL(line_width_aliased);
+            FEFW_NEUTRAL(depth_bounds_enable);
+        }
+#undef FEFW_NEUTRAL
+        FastDraw::g_fefw_serials.store(true, std::memory_order_relaxed);
+        LOG_INFO(Render_Vulkan, "FEFW: cross pipeline reuse {}, descriptor replay {}, key registers {}",
+                 FefwCrossPipe(), replay != nullptr && replay[0] == '1' ? "on" : "off",
+                 keyreg_level);
+    }
 }
 
 RasterizerVulkan::~RasterizerVulkan() {
@@ -643,10 +1034,14 @@ GraphicsPipeline* RasterizerVulkan::TakeReusableDraw(bool is_indexed, bool is_in
     const FastDraw::Delta& delta = taken_delta;
     // A draw that stopped before binding its uniforms never handed its writes to the keeps.
     uniform_writes_lost |= std::exchange(taken_delta_unconsumed, true);
+    fefw_recheck_pending = false;
     const auto full = [&](FullDraw reason) -> GraphicsPipeline* {
         ++fast_draw_stats.full[static_cast<size_t>(reason)];
+        // EDEN_NX2_FEFW_CROSS_PIPE: PrepareDraw tries the looked up pipeline's own last draw.
+        fefw_cross_wanted = FefwCrossPipe() != 0;
         return nullptr;
     };
+    fefw_cross_wanted = false;
     if (draw.pipeline == nullptr) {
         return full(FullDraw::NoCandidate);
     }
@@ -661,6 +1056,8 @@ GraphicsPipeline* RasterizerVulkan::TakeReusableDraw(bool is_indexed, bool is_in
         ++fast_draw_stats.breaks[last_break & 0xff];
         if (const u32 method = last_break >> 8; method < Maxwell::NUM_REGS) {
             ++fast_draw_stats.break_methods[method];
+            g_fefw_same_pipeline.candidate = draw.pipeline;
+            g_fefw_same_pipeline.method = method;
         }
         return full(FullDraw::StateChanged);
     }
@@ -688,8 +1085,25 @@ GraphicsPipeline* RasterizerVulkan::TakeReusableDraw(bool is_indexed, bool is_in
         return full(FullDraw::VertexInput);
     }
     const auto& handles = draw.pipeline->HandleConstantBuffers();
-    for (size_t stage = 0; stage < handles.size() && !delta.Empty(); ++stage) {
+    // EDEN_NX2_FEFW_HANDLE_RECHECK: instead of a full resolve, DeltaStillHolds compares the handle
+    // bytes with the ones the pipeline's last captured Configure read (under the cache locks).
+    const bool recheck = FefwHandleRecheck() && draw.pipeline->Fefw().handles_valid;
+    const auto handles_reached = [&](FullDraw reason) -> bool {
+        if (!recheck) {
+            return false;
+        }
+        fefw_recheck_pending = true;
+        // As when such a change ended reuse: the draw keeps no uniforms.
+        taken_delta.no_uniform_keeps = true;
+        (void)reason;
+        return true;
+    };
+    for (size_t stage = 0; stage < handles.size() && !delta.Empty() && !fefw_recheck_pending;
+         ++stage) {
         if ((delta.binds[stage] & handles[stage]) != 0) {
+            if (handles_reached(FullDraw::HandleBind)) {
+                break;
+            }
             return full(FullDraw::HandleBind);
         }
         if (delta.num_writes == 0) {
@@ -706,6 +1120,9 @@ GraphicsPipeline* RasterizerVulkan::TakeReusableDraw(bool is_indexed, bool is_in
             if (delta.Reaches(cbuf.address + begin, end - begin, spans)) {
                 if (delta.ReachesWords(cbuf.address, draw.pipeline->HandleWords(stage, slot),
                                        spans)) {
+                    if (handles_reached(FullDraw::HandleData)) {
+                        break;
+                    }
                     return full(FullDraw::HandleData);
                 }
                 taken_delta.no_uniform_keeps = true;
@@ -741,6 +1158,14 @@ bool RasterizerVulkan::DeltaStillHolds(u64 serial, u64 map_serial) {
     if (taken_draw.pipeline->ComputedHandlesChanged()) {
         return full(FullDraw::ComputedHandles);
     }
+    // EDEN_NX2_FEFW_HANDLE_RECHECK: a bind or write reached the handles; their bytes decide.
+    if (fefw_recheck_pending) {
+        ++g_fefw_reuse.recheck_tried;
+        if (!FefwHandlesHold(*taken_draw.pipeline)) {
+            return full(FullDraw::HandleData);
+        }
+        ++g_fefw_reuse.recheck_taken;
+    }
     return true;
 }
 
@@ -765,9 +1190,21 @@ void RasterizerVulkan::NoteResolvedDraw(GraphicsPipeline* pipeline, bool is_inde
         if (!VideoCommon::GpuSplit::CanReuseDrawState()) return Ineligible::OffBackThread;
         return std::nullopt;
     }();
+    GraphicsPipeline::FefwReuse& fefw = pipeline->Fefw();
     if (ineligible) {
         ++fast_draw_stats.ineligible[static_cast<size_t>(*ineligible)];
+        fefw.valid = false;
         return;
+    }
+    if (FefwCrossPipe() != 0) {
+        fefw.engine = maxwell3d;
+        fefw.nonkey_serial = fefw_draw_nonkey;
+        fefw.map_serial = map_serial;
+        fefw.tick = scheduler.CurrentTick();
+        fefw.render_pass = scheduler.RenderPassSerial();
+        fefw.topology = topology;
+        fefw.is_indexed = is_indexed;
+        fefw.valid = true;
     }
     reusable_draw = ReusableDraw{
         .pipeline = pipeline,
@@ -794,6 +1231,7 @@ void RasterizerVulkan::ReportFastDraws() {
     // Logged only with EDEN_NX2_GPU_PROFILE or EDEN_NX2_FAST_DRAW_VERIFY.
     if (!VideoCommon::Nx2Profile::Enabled() && !fast_draw_verify) {
         stats = FastDrawStats{.window_start = now};
+        g_fefw_same_pipeline.by_method = {};
         return;
     }
     const double seconds = static_cast<double>(now - stats.window_start) / 1e9;
@@ -884,7 +1322,312 @@ void RasterizerVulkan::ReportFastDraws() {
     }
     LOG_INFO(Render_Vulkan, "Fast draw state changes per second by last break:{} | by method:{}",
              breaks, top);
+    {
+        FefwSamePipeline& same = g_fefw_same_pipeline;
+        std::vector<std::pair<u32, u32>> same_methods;
+        for (u32 method = 1; method < same.by_method.size(); ++method) {
+            if (same.by_method[method] != 0) {
+                same_methods.emplace_back(same.by_method[method], method);
+            }
+        }
+        const size_t same_shown = std::min<size_t>(same_methods.size(), 12);
+        std::partial_sort(same_methods.begin(), same_methods.begin() + same_shown,
+                          same_methods.end(), std::greater{});
+        std::string same_top;
+        for (size_t i = 0; i < same_shown; ++i) {
+            same_top += fmt::format(" {:#x}:{:.0f}", same_methods[i].second,
+                                    static_cast<double>(same_methods[i].first) / seconds);
+        }
+        LOG_INFO(Render_Vulkan,
+                 "FEFW register state changes per second: {:.0f} resolved the candidate's own "
+                 "pipeline, of {:.0f} | by last break:{}",
+                 static_cast<double>(same.same) / seconds,
+                 static_cast<double>(same.state_changed) / seconds, same_top);
+        const GraphicsPipeline* const candidate = same.candidate;
+        same = FefwSamePipeline{};
+        same.candidate = candidate;
+    }
+    if (FefwHandoffNs() != 0) {
+        LOG_INFO(Render_Vulkan,
+                 "FEFW lock handoff per second: {:.0f} draws waited for guest write traps, {:.1f} "
+                 "ms waiting, {:.0f} timed out",
+                 static_cast<double>(g_fefw_handoff.draws_waited) / seconds,
+                 static_cast<double>(g_fefw_handoff.wait_ns) / 1e6 / seconds,
+                 static_cast<double>(g_fefw_handoff.timeouts) / seconds);
+        g_fefw_handoff = FefwHandoffStats{};
+    }
+    if (FefwCrossPipe() != 0 || FefwHandleRecheck()) {
+        FefwReuseStats& reuse = g_fefw_reuse;
+        static constexpr std::array<const char*, static_cast<size_t>(FefwCrossFail::Count)>
+            fail_names{"no record",   "pipeline", "draw",        "vertex input", "non-key break",
+                       "memory map",  "submit",   "render pass", "images",       "handles"};
+        std::string fails;
+        for (size_t fail = 0; fail < reuse.cross_fails.size(); ++fail) {
+            if (reuse.cross_fails[fail] != 0) {
+                fails += fmt::format(" {} {:.0f}", fail_names[fail],
+                                     static_cast<double>(reuse.cross_fails[fail]) / seconds);
+            }
+        }
+        LOG_INFO(Render_Vulkan,
+                 "FEFW reuse per second: cross pipeline {:.0f} taken of {:.0f} tried (failed:{}) | "
+                 "handle recheck {:.0f} taken of {:.0f} | handle snapshots {:.0f} ({:.0f} from the "
+                 "resolve's record, {:.0f} dropped "
+                 "for a guest write during the resolve, {:.1f} ranges per read) | {:.1f} ms reading "
+                 "handles, {:.1f} ms comparing them",
+                 static_cast<double>(reuse.cross_taken) / seconds,
+                 static_cast<double>(reuse.cross_tried) / seconds, fails.empty() ? " none" : fails,
+                 static_cast<double>(reuse.recheck_taken) / seconds,
+                 static_cast<double>(reuse.recheck_tried) / seconds,
+                 static_cast<double>(reuse.snapshots) / seconds,
+                 static_cast<double>(reuse.recorded) / seconds,
+                 static_cast<double>(reuse.snapshots_dropped) / seconds,
+                 reuse.snapshots == 0 ? 0.0
+                                      : static_cast<double>(reuse.snapshot_ranges) /
+                                            static_cast<double>(2 * reuse.snapshots),
+                 static_cast<double>(reuse.read_ns) / 1e6 / seconds,
+                 static_cast<double>(reuse.hold_ns) / 1e6 / seconds);
+        std::string reasons;
+        for (size_t reason = 0; reason < reuse.nonkey_reasons.size(); ++reason) {
+            if (reuse.nonkey_reasons[reason] != 0) {
+                reasons += fmt::format(" {} {:.0f}", VideoCommon::Nx2FastDraw::reason_names[reason],
+                                       static_cast<double>(reuse.nonkey_reasons[reason]) / seconds);
+            }
+        }
+        std::vector<std::pair<u32, u32>> nonkey_top;
+        for (u32 method = 1; method < reuse.nonkey_methods.size(); ++method) {
+            if (reuse.nonkey_methods[method] != 0) {
+                nonkey_top.emplace_back(reuse.nonkey_methods[method], method);
+            }
+        }
+        const size_t nonkey_shown = std::min<size_t>(nonkey_top.size(), 16);
+        std::partial_sort(nonkey_top.begin(), nonkey_top.begin() + nonkey_shown, nonkey_top.end(),
+                          std::greater<>{});
+        std::string methods_text;
+        for (size_t i = 0; i < nonkey_shown; ++i) {
+            methods_text += fmt::format(" {:#x}:{:.0f}", nonkey_top[i].second,
+                                        static_cast<double>(nonkey_top[i].first) / seconds);
+        }
+        LOG_INFO(Render_Vulkan,
+                 "FEFW cross pipeline non-key failures per second by the last non-key break:{} | "
+                 "by method:{}",
+                 reasons.empty() ? " none" : reasons, methods_text.empty() ? " none" : methods_text);
+        reuse = FefwReuseStats{};
+    }
     stats = FastDrawStats{.window_start = now};
+}
+
+/// Calls visit(source, size) for every HandleWords range of the pipeline in stage, slot, range
+/// order, with source the bytes in memory (or null when the slot's handles span pages: then
+/// read(gpu_address, size) is the caller's to do through `gpu`). False when a handle buffer isn't
+/// bound or visit returns false.
+template <typename Visit>
+static bool FefwVisitHandles(GraphicsPipeline& pipeline, const Tegra::Engines::Maxwell3D& engine,
+                             Tegra::MemoryManager& gpu, Visit&& visit) {
+    const auto& handles = pipeline.HandleConstantBuffers();
+    for (size_t stage = 0; stage < handles.size(); ++stage) {
+        const auto& cbufs = engine.state.shader_stages[stage].const_buffers;
+        for (u32 mask = handles[stage]; mask != 0; mask &= mask - 1) {
+            const u32 slot = static_cast<u32>(std::countr_zero(mask));
+            const auto& cbuf = cbufs[slot];
+            if (!cbuf.enabled) {
+                return false;
+            }
+            // One translation per page the handles lie in (as DescriptorTable::Read does per
+            // descriptor); a range that crosses a page goes through ReadBlockUnsafe.
+            GPUVAddr page = ~GPUVAddr{0};
+            const u8* host = nullptr;
+            for (const auto& [first, second] : pipeline.HandleWords(stage, slot)) {
+                const GPUVAddr address = cbuf.address + first;
+                const size_t size = static_cast<size_t>(second - first);
+                const GPUVAddr range_page = address & ~Core::Memory::LICHII_PAGEMASK;
+                const bool in_page = (address & Core::Memory::LICHII_PAGEMASK) + size <=
+                                     Core::Memory::LICHII_PAGESIZE;
+                if (in_page && range_page != page) {
+                    page = range_page;
+                    host = gpu.GetPointer(range_page);
+                }
+                const u8* const source =
+                    in_page && host != nullptr ? host + (address - range_page) : nullptr;
+                if (!visit(source, address, size)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool RasterizerVulkan::FefwReadHandles(GraphicsPipeline& pipeline, std::vector<u8>& bytes) {
+    const u64 timed = VideoCommon::Nx2Profile::Enabled() ? VideoCommon::Nx2Profile::Now() : 0;
+    // One resize (a no-op after the first snapshot of a pipeline), then one copy per range.
+    size_t total = 0;
+    for (size_t stage = 0; stage < pipeline.HandleConstantBuffers().size(); ++stage) {
+        for (u32 mask = pipeline.HandleConstantBuffers()[stage]; mask != 0; mask &= mask - 1) {
+            for (const auto& [first, second] :
+                 pipeline.HandleWords(stage, static_cast<u32>(std::countr_zero(mask)))) {
+                total += second - first;
+            }
+        }
+    }
+    bytes.resize(total);
+    u8* out = bytes.data();
+    size_t ranges = 0;
+    const bool read = FefwVisitHandles(
+        pipeline, *maxwell3d, *gpu_memory, [&](const u8* source, GPUVAddr address, size_t size) {
+            if (source != nullptr) {
+                std::memcpy(out, source, size);
+            } else {
+                gpu_memory->ReadBlockUnsafe(address, out, size);
+            }
+            out += size;
+            ++ranges;
+            return true;
+        });
+    g_fefw_reuse.snapshot_ranges += ranges;
+    if (timed != 0) {
+        g_fefw_reuse.read_ns += VideoCommon::Nx2Profile::Now() - timed;
+    }
+    return read;
+}
+
+bool RasterizerVulkan::FefwHandlesHold(GraphicsPipeline& pipeline) {
+    const GraphicsPipeline::FefwReuse& reuse = pipeline.Fefw();
+    if (!reuse.handles_valid) {
+        return false;
+    }
+    const u64 timed = VideoCommon::Nx2Profile::Enabled() ? VideoCommon::Nx2Profile::Now() : 0;
+    if (reuse.from_record) {
+        // The words the resolve read, read again in its order, one translation per page.
+        const std::vector<u32>& recorded = pipeline.FefwRecorded();
+        size_t next = 0;
+        GPUVAddr page = ~GPUVAddr{0};
+        const u8* host = nullptr;
+        const bool walked = pipeline.FefwForEachHandleWord([&](GPUVAddr address) {
+            if (next == recorded.size()) {
+                return false;
+            }
+            u32 word;
+            const GPUVAddr word_page = address & ~Core::Memory::LICHII_PAGEMASK;
+            if ((address & Core::Memory::LICHII_PAGEMASK) + sizeof(u32) <=
+                Core::Memory::LICHII_PAGESIZE) {
+                if (word_page != page) {
+                    page = word_page;
+                    host = gpu_memory->GetPointer(word_page);
+                }
+            }
+            if (host != nullptr && word_page == page &&
+                (address & Core::Memory::LICHII_PAGEMASK) + sizeof(u32) <=
+                    Core::Memory::LICHII_PAGESIZE) {
+                std::memcpy(&word, host + (address - word_page), sizeof(word));
+            } else {
+                word = gpu_memory->Read<u32>(address);
+            }
+            return word == recorded[next++];
+        });
+        if (timed != 0) {
+            g_fefw_reuse.hold_ns += VideoCommon::Nx2Profile::Now() - timed;
+        }
+        return walked && next == recorded.size();
+    }
+    // Compared in place, stopping at the first range that differs.
+    const u8* kept = reuse.handle_bytes.data();
+    const u8* const kept_end = kept + reuse.handle_bytes.size();
+    u8 word[64];
+    const bool same = FefwVisitHandles(
+        pipeline, *maxwell3d, *gpu_memory, [&](const u8* source, GPUVAddr address, size_t size) {
+            if (static_cast<size_t>(kept_end - kept) < size) {
+                return false;
+            }
+            bool equal;
+            if (source != nullptr) {
+                equal = std::memcmp(source, kept, size) == 0;
+            } else if (size <= sizeof(word)) {
+                gpu_memory->ReadBlockUnsafe(address, word, size);
+                equal = std::memcmp(word, kept, size) == 0;
+            } else {
+                std::vector<u8> bytes(size);
+                gpu_memory->ReadBlockUnsafe(address, bytes.data(), size);
+                equal = std::memcmp(bytes.data(), kept, size) == 0;
+            }
+            kept += size;
+            return equal;
+        });
+    if (timed != 0) {
+        g_fefw_reuse.hold_ns += VideoCommon::Nx2Profile::Now() - timed;
+    }
+    return same && kept == kept_end;
+}
+
+bool RasterizerVulkan::FefwCrossCandidate(GraphicsPipeline& pipeline, bool is_indexed,
+                                          bool is_indirect) {
+    const auto fail = [&](FefwCrossFail reason) {
+        ++g_fefw_reuse.cross_fails[static_cast<size_t>(reason)];
+        return false;
+    };
+    ++g_fefw_reuse.cross_tried;
+    const GraphicsPipeline::FefwReuse& reuse = pipeline.Fefw();
+    if (!reuse.valid || !reuse.handles_valid) {
+        return fail(FefwCrossFail::NoRecord);
+    }
+    if (!pipeline.TakesDeltaDraws() || pipeline.FefwUsesTextureBuffers()) {
+        return fail(FefwCrossFail::Pipeline);
+    }
+    const auto& draw_state = maxwell3d->draw_manager.draw_state;
+    const auto topology = draw_state.topology;
+    if (is_indirect || reuse.engine != maxwell3d || !draw_state.inline_index_draw_indexes.empty() ||
+        frame_dump.Capturing() || topology == Maxwell::PrimitiveTopology::Quads ||
+        topology == Maxwell::PrimitiveTopology::QuadStrip ||
+        (FefwCrossPipe() < 2 && (reuse.topology != topology || reuse.is_indexed != is_indexed))) {
+        return fail(FefwCrossFail::Draw);
+    }
+    // The lookup took the registers' vertex input; with dynamic vertex input only the type class
+    // of each attribute is in the key (as in TakeReusableDraw).
+    if (pipeline.HasDynamicVertexInput() &&
+        FixedPipelineState::DynamicAttributeTypes(maxwell3d->regs) !=
+            pipeline.DynamicAttributeTypes()) {
+        return fail(FefwCrossFail::VertexInput);
+    }
+    if (reuse.nonkey_serial != VideoCommon::Nx2FastDraw::FefwNonKeySerial()) {
+        const u32 last = VideoCommon::Nx2FastDraw::g_fefw_last_nonkey.load(std::memory_order_relaxed);
+        ++g_fefw_reuse.nonkey_reasons[std::min<size_t>(last & 0xff,
+                                                       g_fefw_reuse.nonkey_reasons.size() - 1)];
+        if (const u32 method = last >> 8; method != 0 && method < g_fefw_reuse.nonkey_methods.size()) {
+            ++g_fefw_reuse.nonkey_methods[method];
+        }
+        return fail(FefwCrossFail::NonKey);
+    }
+    return true;
+}
+
+bool RasterizerVulkan::FefwCrossHolds(GraphicsPipeline& pipeline, u64 nonkey_serial,
+                                      u64 map_serial) {
+    const auto fail = [&](FefwCrossFail reason) {
+        ++g_fefw_reuse.cross_fails[static_cast<size_t>(reason)];
+        return false;
+    };
+    // As DeltaStillHolds: once the caches are locked.
+    const GraphicsPipeline::FefwReuse& reuse = pipeline.Fefw();
+    if (reuse.nonkey_serial != nonkey_serial) {
+        return fail(FefwCrossFail::NonKey);
+    }
+    if (reuse.map_serial != map_serial) {
+        return fail(FefwCrossFail::Map);
+    }
+    if (reuse.tick != scheduler.CurrentTick()) {
+        return fail(FefwCrossFail::Submitted);
+    }
+    if ((reuse.render_pass != scheduler.RenderPassSerial() && !FefwCrossRenderPass()) ||
+        !scheduler.IsRenderPassActive()) {
+        return fail(FefwCrossFail::RenderPass);
+    }
+    if (pipeline.DeltaImagesChange() || pipeline.ComputedHandlesChanged()) {
+        return fail(FefwCrossFail::Images);
+    }
+    if (!FefwHandlesHold(pipeline)) {
+        return fail(FefwCrossFail::Handles);
+    }
+    ++g_fefw_reuse.cross_taken;
+    return true;
 }
 
 RasterizerVulkan::DrawReuse RasterizerVulkan::NoteDrawReuse(const GraphicsPipeline& pipeline,
@@ -1168,6 +1911,14 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         Profile::Scope scope{Profile::Zone::PipelineLookup};
         return pipeline_cache.CurrentGraphicsPipeline();
     }()};
+    if (const GraphicsPipeline* const candidate =
+            std::exchange(g_fefw_same_pipeline.candidate, nullptr)) {
+        ++g_fefw_same_pipeline.state_changed;
+        if (candidate == pipeline) {
+            ++g_fefw_same_pipeline.same;
+            ++g_fefw_same_pipeline.by_method[g_fefw_same_pipeline.method];
+        }
+    }
     if (!pipeline) {
         report_failure("no pipeline");
         TraceRenderState(is_indexed, "no-pipeline", nullptr);
@@ -1192,6 +1943,13 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         }
         return;
     }
+    // EDEN_NX2_FEFW_CROSS_PIPE: no delta draw with the last draw's pipeline; the looked up
+    // pipeline's own last draw may still hold (FefwCrossHolds decides once the caches are locked).
+    GraphicsPipeline* const cross_pipeline =
+        fast_draw_on && fefw_cross_wanted && delta_pipeline == nullptr &&
+                FefwCrossCandidate(*pipeline, is_indexed, is_indirect)
+            ? pipeline
+            : nullptr;
     if (VideoCommon::OotNetwork::BypassEnabled(Settings::GetCurrentProgramID())) {
         TrackOotTonemappedImage();
     }
@@ -1351,10 +2109,54 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         mesh_emulation_groups = groups;
         mesh_emulation_vertices_per_group = pipeline->MeshEmulationVerticesPerGroup();
     }
+    // EDEN_NX2_FEFW_HANDOFF_US: guest write traps spinning for the caches get them first.
+    if (const u64 handoff_ns = FefwHandoffNs();
+        handoff_ns != 0 && g_fefw_guest_waiting.load(std::memory_order_seq_cst) != 0) {
+        const u64 start = Profile::Now();
+        bool timed_out = false;
+        while (g_fefw_guest_waiting.load(std::memory_order_acquire) != 0) {
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+            _mm_pause();
+#endif
+            if (Profile::Now() - start >= handoff_ns) {
+                timed_out = true;
+                break;
+            }
+        }
+        ++g_fefw_handoff.draws_waited;
+        g_fefw_handoff.wait_ns += Profile::Now() - start;
+        g_fefw_handoff.timeouts += timed_out ? 1 : 0;
+    }
     std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+    // EDEN_NX2_FEFW_DELEGATE: guest write traps waiting on the buffer cache, run first as if they
+    // had locked just before this draw (before it reads anything they may change).
+    if (FefwDelegateSpins() != 0) {
+        FefwServeDelegated(buffer_cache, device_memory);
+    }
+    // EDEN_NX2_FEFW_DELEGATE_END: serve again as the draw ends, still locked (declared first, so
+    // it runs after every later SCOPE_EXIT, right before the locks go): a trap posted during the
+    // draw runs as if it had locked right after it, instead of waiting for the next draw.
+    SCOPE_EXIT {
+        if (FefwDelegateEnd() && FefwDelegateSpins() != 0) {
+            FefwServeDelegated(buffer_cache, device_memory);
+        }
+    };
+    // EDEN_NX2_FEFW_HANDOFF_US: lowered before the locks go (SCOPE_EXIT runs before the lock's
+    // destructor).
+    const bool fefw_flag_drawing = FefwHandoffNs() != 0;
+    if (fefw_flag_drawing) {
+        g_fefw_back_drawing.store(true, std::memory_order_relaxed);
+    }
+    SCOPE_EXIT {
+        if (fefw_flag_drawing) {
+            g_fefw_back_drawing.store(false, std::memory_order_release);
+        }
+    };
     // What the next draw's TakeReusableDraw compares with, read once the caches are locked: a
     // break from here on, this draw's own resolve included, ends the delta chain.
     const u64 draw_serial = FastDraw::Serial();
+    const u64 draw_nonkey = FastDraw::FefwNonKeySerial();
+    fefw_draw_nonkey = draw_nonkey;
     const u64 draw_map_serial = gpu_memory->MapSerial();
     // update engine as channel may be different.
     pipeline->SetEngine(maxwell3d, gpu_memory);
@@ -1371,14 +2173,29 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         }
     }
     const bool delta_holds =
-        delta_pipeline != nullptr && DeltaStillHolds(draw_serial, draw_map_serial);
-    const bool verify_views =
-        delta_holds && verify_pipeline != nullptr && verify_pipeline == pipeline;
-    if (delta_holds && verify_pipeline != nullptr) {
-        ++fast_draw_stats.verified;
-        fast_draw_stats.pipeline_mismatches += verify_pipeline != pipeline ? 1 : 0;
+        delta_pipeline != nullptr
+            ? DeltaStillHolds(draw_serial, draw_map_serial)
+            : cross_pipeline != nullptr &&
+                  FefwCrossHolds(*cross_pipeline, draw_nonkey, draw_map_serial);
+    // A cross pipeline draw follows draws of other pipelines: the texture buffers they left bound
+    // go, as a full resolve unbinds them for the stages it configures (the pipeline has none).
+    if (delta_holds && delta_pipeline == nullptr) {
+        const auto& stages = cross_pipeline->FefwConfiguredStages();
+        for (size_t stage = 0; stage < stages.size(); ++stage) {
+            if (stages[stage]) {
+                buffer_cache.UnbindGraphicsTextureBuffers(stage);
+            }
+        }
     }
-    const DrawPath path = delta_holds && !verify_pipeline ? DrawPath::Delta : DrawPath::Full;
+    // EDEN_NX2_FAST_DRAW_VERIFY compares cross pipeline draws as it does delta draws.
+    GraphicsPipeline* const reuse_verify =
+        fast_draw_verify ? (delta_pipeline != nullptr ? delta_pipeline : cross_pipeline) : nullptr;
+    const bool verify_views = delta_holds && reuse_verify != nullptr && reuse_verify == pipeline;
+    if (delta_holds && reuse_verify != nullptr) {
+        ++fast_draw_stats.verified;
+        fast_draw_stats.pipeline_mismatches += reuse_verify != pipeline ? 1 : 0;
+    }
+    const DrawPath path = delta_holds && !reuse_verify ? DrawPath::Delta : DrawPath::Full;
     // EDEN_NX2_FAST_DRAW_VERIFY compares only draws that would have taken the delta path.
     const bool verify_kept = verify_views && delta_holds;
     verify_vertex_input = verify_kept;
@@ -1418,10 +2235,43 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
             pipeline->CaptureNextDelta(verify_kept);
             FastDraw::NoteHandlesRead();
         }
+        const bool fefw_snapshot = fast_draw_on && (FefwCrossPipe() != 0 || FefwHandleRecheck());
+        // EDEN_NX2_FEFW_CROSS_PIPE / HANDLE_RECHECK: the resolve records the handle words it reads.
+        if (fefw_snapshot) {
+            pipeline->FefwRecordHandles();
+        }
+        const bool fefw_before = fefw_snapshot && FefwSnapBefore() &&
+                                 pipeline->FefwTextureMemoEligible() &&
+                                 FefwReadHandles(*pipeline, fefw_handle_scratch);
         if (Profile::Scope scope{Profile::Zone::Configure}; !pipeline->Configure(is_indexed, output)) {
+            if (fefw_snapshot) {
+                pipeline->FefwStopRecording();
+                pipeline->Fefw().handles_valid = false;
+            }
             report_failure("configure failed");
             TraceRenderState(is_indexed, "configure-failed", nullptr);
             return;
+        }
+        // The handles this resolve used: its record when it read every handle word, else (a
+        // texture memo hit) the bytes read now, kept only if no guest write may have landed since
+        // NoteHandlesRead above.
+        if (fefw_snapshot) {
+            pipeline->FefwStopRecording();
+            GraphicsPipeline::FefwReuse& fefw = pipeline->Fefw();
+            ++g_fefw_reuse.snapshots;
+            fefw.from_record = pipeline->FefwRecordedValid();
+            if (fefw.from_record) {
+                ++g_fefw_reuse.recorded;
+            }
+            fefw.handles_valid =
+                pipeline->TakesDeltaDraws() &&
+                (fefw.from_record ||
+                 (FefwReadHandles(*pipeline, fefw.handle_bytes) &&
+                  ((fefw_before && fefw.handle_bytes == fefw_handle_scratch) ||
+                   FastDraw::HandleMemoryUnchanged())));
+            if (!fefw.handles_valid) {
+                ++g_fefw_reuse.snapshots_dropped;
+            }
         }
         if (verify_kept && pipeline->DeltaMismatch()) {
             ++fast_draw_stats.view_mismatches;
@@ -4634,9 +5484,348 @@ void RasterizerVulkan::InvalidateCachedWrites(
     }
 }
 
+namespace {
+
+/// FEFW back-thread experiment: how guest CPU write traps take the caches' locks, which the back
+/// holds through each draw. EDEN_NX2_FEFW_WRITE_TRYLOCK=1: a lock found held collects the write
+/// (the GPU thread applies it at its next InvalidateGPUCache, as for GPU-modified pages) instead
+/// of waiting. EDEN_NX2_FEFW_WRITE_SPIN=1: wait by spinning and yielding, never sleeping, so the
+/// back's unlocks don't wake sleepers. Only off the GPU threads.
+enum class FefwLockMode : u8 { Wait, Try, Spin };
+
+FefwLockMode FefwWriteLockMode() {
+    static const FefwLockMode mode = [] {
+        const auto on = [](const char* name) {
+            const char* const value = std::getenv(name);
+            return value != nullptr && value[0] == '1';
+        };
+        if (on("EDEN_NX2_FEFW_WRITE_TRYLOCK")) {
+            return FefwLockMode::Try;
+        }
+        return on("EDEN_NX2_FEFW_WRITE_SPIN") || FefwHandoffNs() != 0 ? FefwLockMode::Spin
+                                                                       : FefwLockMode::Wait;
+    }();
+    return mode;
+}
+
+/// EDEN_NX2_GPU_PROFILE: OnCPUWrite off the GPU threads, every 10 s.
+struct FefwWriteStats {
+    std::atomic<u64> calls{};
+    std::atomic<u64> unregistered{};  ///< The buffer cache holds nothing there
+    std::atomic<u64> gpu_modified{};  ///< Collected: GPU-modified
+    std::atomic<u64> written{};       ///< Applied under the lock
+    std::atomic<u64> texture{};       ///< ...and the texture cache's lock taken too
+    std::atomic<u64> busy_collected{}; ///< EDEN_NX2_FEFW_WRITE_TRYLOCK: collected, a lock held
+    std::atomic<u64> contended{};     ///< Locks found held and waited for
+    std::atomic<u64> wait_ns{};
+    std::atomic<u64> hold_ns{};       ///< The buffer cache's lock held by the trap
+    std::atomic<u64> window_start{};
+};
+FefwWriteStats g_fefw_write;
+
+/// EDEN_NX2_FEFW_TRAP_PAGES=1 (with EDEN_NX2_GPU_PROFILE): which device pages guest write traps
+/// land on, per 10 s window, to tell pages the game rewrites every frame (re-protected by each
+/// upload and trapped again) from one-off writes. Diagnostic only; changes no behaviour.
+bool FefwTrapPagesEnabled() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_FEFW_TRAP_PAGES");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+struct FefwTrapPages {
+    std::mutex mutex;
+    std::unordered_map<u64, u32> traps; ///< Device page number -> traps this window
+    u64 applied{};                      ///< Traps that untracked pages (not GPU-modified)
+};
+FefwTrapPages g_fefw_trap_pages;
+
+void FefwNoteTrapPages(DAddr addr, u64 size, bool gpu_modified) {
+    const u64 first = addr >> Core::DEVICE_PAGEBITS;
+    const u64 last = (addr + std::max<u64>(size, 1) - 1) >> Core::DEVICE_PAGEBITS;
+    std::scoped_lock lock{g_fefw_trap_pages.mutex};
+    for (u64 page = first; page <= last; ++page) {
+        ++g_fefw_trap_pages.traps[page];
+    }
+    g_fefw_trap_pages.applied += gpu_modified ? 0 : 1;
+}
+
+/// Logs the window's page histogram and the busiest runs of adjacent trapped pages.
+void FefwReportTrapPages(double seconds, double frames_hint) {
+    std::vector<std::pair<u64, u32>> pages;
+    u64 applied;
+    {
+        std::scoped_lock lock{g_fefw_trap_pages.mutex};
+        pages.assign(g_fefw_trap_pages.traps.begin(), g_fefw_trap_pages.traps.end());
+        g_fefw_trap_pages.traps.clear();
+        applied = std::exchange(g_fefw_trap_pages.applied, 0);
+    }
+    if (pages.empty()) {
+        return;
+    }
+    std::ranges::sort(pages);
+    // Per-page trap counts in the window: once, a few times, about every few frames, every frame
+    // or more (frames_hint is the window's frame count at 30 fps).
+    std::array<u64, 4> buckets{};
+    std::array<u64, 4> bucket_traps{};
+    const u64 every_frame = static_cast<u64>(std::max(1.0, frames_hint * 0.8));
+    const u64 every_few = std::max<u64>(2, every_frame / 8);
+    u64 total = 0;
+    for (const auto& [page, count] : pages) {
+        const size_t bucket = count == 1 ? 0 : count < every_few ? 1 : count < every_frame ? 2 : 3;
+        ++buckets[bucket];
+        bucket_traps[bucket] += count;
+        total += count;
+    }
+    struct Run {
+        u64 first;
+        u64 pages;
+        u64 traps;
+    };
+    std::vector<Run> runs;
+    for (const auto& [page, count] : pages) {
+        if (!runs.empty() && runs.back().first + runs.back().pages == page) {
+            ++runs.back().pages;
+            runs.back().traps += count;
+        } else {
+            runs.push_back(Run{page, 1, count});
+        }
+    }
+    std::ranges::sort(runs, [](const Run& a, const Run& b) { return a.traps > b.traps; });
+    std::string top;
+    for (size_t i = 0; i < std::min<size_t>(runs.size(), 12); ++i) {
+        top += fmt::format(" {:#x}+{}p:{:.0f}/s", runs[i].first << Core::DEVICE_PAGEBITS,
+                           runs[i].pages, static_cast<double>(runs[i].traps) / seconds);
+    }
+    LOG_INFO(Render_Vulkan,
+             "FEFW trap pages per second: {:.0f} page traps on {} distinct pages ({:.0f} traps "
+             "untracked pages) | pages trapped once {} ({:.0f}/s), <{}x {} ({:.0f}/s), <{}x {} "
+             "({:.0f}/s), >={}x (every frame) {} ({:.0f}/s) | {} runs, busiest:{}",
+             static_cast<double>(total) / seconds, pages.size(),
+             static_cast<double>(applied) / seconds, buckets[0],
+             static_cast<double>(bucket_traps[0]) / seconds, every_few, buckets[1],
+             static_cast<double>(bucket_traps[1]) / seconds, every_frame, buckets[2],
+             static_cast<double>(bucket_traps[2]) / seconds, every_frame, buckets[3],
+             static_cast<double>(bucket_traps[3]) / seconds, runs.size(), top);
+}
+
+inline void FefwPause() {
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+    _mm_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield");
+#endif
+}
+
+/// Takes `mutex` in the experiment's mode. False only in the try mode, with the lock held.
+template <typename Mutex>
+bool FefwLock(Mutex& mutex, FefwLockMode mode, bool profile) {
+    if (mutex.try_lock()) {
+        return true;
+    }
+    if (mode == FefwLockMode::Try) {
+        return false;
+    }
+    const u64 start = profile ? VideoCommon::Nx2Profile::Now() : 0;
+    if (mode == FefwLockMode::Spin) {
+        const bool handoff = FefwHandoffNs() != 0;
+        if (handoff) {
+            g_fefw_guest_waiting.fetch_add(1, std::memory_order_seq_cst);
+        }
+        SCOPE_EXIT {
+            if (handoff) {
+                g_fefw_guest_waiting.fetch_sub(1, std::memory_order_release);
+            }
+        };
+        for (u32 attempt = 1;; ++attempt) {
+            for (int pause = 0; pause < 8; ++pause) {
+                FefwPause();
+            }
+            // With the handoff, try only while the back is between draws (or now and then, for
+            // the other holders), so the spin reads a flag instead of writing the mutex.
+            if ((!handoff || !g_fefw_back_drawing.load(std::memory_order_relaxed) ||
+                 (attempt & 63) == 0) &&
+                mutex.try_lock()) {
+                break;
+            }
+            if ((attempt & 255) == 0) {
+                std::this_thread::yield();
+            }
+        }
+    } else {
+        mutex.lock();
+    }
+    if (profile) {
+        g_fefw_write.contended.fetch_add(1, std::memory_order_relaxed);
+        g_fefw_write.wait_ns.fetch_add(VideoCommon::Nx2Profile::Now() - start,
+                                       std::memory_order_relaxed);
+    }
+    return true;
+}
+
+void FefwReportWrites(u64 now) {
+    FefwWriteStats& s = g_fefw_write;
+    u64 start = s.window_start.load(std::memory_order_relaxed);
+    if (start == 0) {
+        s.window_start.compare_exchange_strong(start, now, std::memory_order_relaxed);
+        return;
+    }
+    if (now - start < 10'000'000'000ULL ||
+        !s.window_start.compare_exchange_strong(start, now, std::memory_order_relaxed)) {
+        return;
+    }
+    const double seconds = static_cast<double>(now - start) / 1e9;
+    const auto take = [&](std::atomic<u64>& value) {
+        return static_cast<double>(value.exchange(0, std::memory_order_relaxed));
+    };
+    const double calls = take(s.calls);
+    const double unregistered = take(s.unregistered);
+    const double gpu_modified = take(s.gpu_modified);
+    const double written = take(s.written);
+    const double texture = take(s.texture);
+    const double busy = take(s.busy_collected);
+    const double contended = take(s.contended);
+    const double wait_ms = take(s.wait_ns) / 1e6;
+    const double hold_ms = take(s.hold_ns) / 1e6;
+    static constexpr std::array<const char*, 3> mode_names{"wait", "try", "spin"};
+    LOG_INFO(Render_Vulkan,
+             "FEFW guest write traps per second ({} locks): {:.0f} asked the caches: {:.0f} "
+             "GPU-modified (collected), {:.0f} applied ({:.0f} of them unregistered, {:.0f} "
+             "with the texture cache), {:.0f} collected with a lock held | locks waited for "
+             "{:.0f} ({:.1f} ms), buffer cache lock held {:.1f} ms",
+             mode_names[static_cast<size_t>(FefwWriteLockMode())], calls / seconds,
+             gpu_modified / seconds, written / seconds, unregistered / seconds,
+             texture / seconds, busy / seconds, contended / seconds, wait_ms / seconds,
+             hold_ms / seconds);
+    if (FefwTrapPagesEnabled()) {
+        FefwReportTrapPages(seconds, seconds * 30.0);
+    }
+    if (FefwDelegateSpins() != 0) {
+        FefwDelegateStats& d = g_fefw_delegate;
+        const double posted = take(d.posted);
+        const double served = take(d.served);
+        const double wait_ns = take(d.wait_ns);
+        const double served_wait_us = served == 0 ? 0.0 : wait_ns / 1e3 / served;
+        LOG_INFO(Render_Vulkan,
+                 "FEFW delegated traps per second (spin budget {}): {:.0f} posted, {:.0f} run by "
+                 "the back ({:.1f} us posted to done), {:.0f} declined (GPU-written pages), "
+                 "{:.0f} taken back (budget), {:.0f} lock came free, {:.0f} without a slot | "
+                 "back serving {:.2f} ms",
+                 FefwDelegateSpins(), posted / seconds, served / seconds, served_wait_us,
+                 take(d.declined) / seconds, take(d.retracted) / seconds,
+                 take(d.self_locked) / seconds, take(d.no_slot) / seconds,
+                 take(d.serve_ns) / 1e6 / seconds);
+    }
+}
+
+} // Anonymous namespace
+
 bool RasterizerVulkan::OnCPUWrite(DAddr addr, u64 size) {
     RENDER_LEND_RESULT(OnCPUWrite(addr, size))
     DEBUG_ASSERT(addr != 0 || size != 0);
+    // Guest CPU write traps (and service threads), not the GPU threads or a nested cache call.
+    const bool guest_trap = !VideoCommon::GpuSplit::OnBackThread() &&
+                            !VideoCommon::GpuSplit::OnGpuThread() &&
+                            !VideoCommon::GpuSplit::OwnsScheduler() &&
+                            VideoCommon::t_deferred_page_caching == nullptr;
+    const bool profile = guest_trap && VideoCommon::Nx2Profile::Enabled();
+    const FefwLockMode lock_mode = guest_trap ? FefwWriteLockMode() : FefwLockMode::Wait;
+    if (profile) {
+        g_fefw_write.calls.fetch_add(1, std::memory_order_relaxed);
+        FefwReportWrites(VideoCommon::Nx2Profile::Now());
+    }
+    if (guest_trap && FefwDelegateSpins() != 0) {
+        // EDEN_NX2_FEFW_DELEGATE: the back runs the buffer half at its next draw; the rest is as
+        // after the locked path below.
+        bool gpu_modified = false;
+        if (FefwTryDelegate(buffer_cache, device_memory, addr, size, profile, gpu_modified)) {
+            if (gpu_modified) {
+                if (profile) {
+                    g_fefw_write.gpu_modified.fetch_add(1, std::memory_order_relaxed);
+                }
+                return true;
+            }
+            if (profile) {
+                g_fefw_write.written.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (texture_cache.page_filter.Any(addr, size)) {
+                std::scoped_lock lock{texture_cache.mutex};
+                if (profile) {
+                    g_fefw_write.texture.fetch_add(1, std::memory_order_relaxed);
+                }
+                texture_cache.WriteMemory(addr, size);
+            }
+            pipeline_cache.InvalidateRegion(addr, size);
+            return false;
+        }
+    }
+    if (lock_mode != FefwLockMode::Wait || profile) {
+        // The path below with the experiment's locking and counters. guest_trap implies the
+        // conditions it defers the page protection changes under.
+        static thread_local VideoCommon::DeferredPageCaching fefw_deferred;
+        bool gpu_modified;
+        bool registered = false; ///< Read under the lock, profiled traps only
+        {
+            if (!FefwLock(buffer_cache.mutex, lock_mode, profile)) {
+                // Collected (WriteToRasterizer): applied by the GPU thread with the writes into
+                // GPU-modified pages, and the page stays tracked until then.
+                if (profile) {
+                    g_fefw_write.busy_collected.fetch_add(1, std::memory_order_relaxed);
+                }
+                return true;
+            }
+            std::unique_lock lock{buffer_cache.mutex, std::adopt_lock};
+            const u64 held = profile ? VideoCommon::Nx2Profile::Now() : 0;
+            registered = profile && buffer_cache.IsRegionRegistered(addr, size);
+            if (profile && !registered) {
+                g_fefw_write.unregistered.fetch_add(1, std::memory_order_relaxed);
+            }
+            VideoCommon::t_deferred_page_caching = &fefw_deferred;
+            gpu_modified = buffer_cache.OnCPUWrite(addr, size);
+            VideoCommon::t_deferred_page_caching = nullptr;
+            if (!fefw_deferred.Empty()) {
+                device_memory.BeginDeferredCachedUpdates();
+            }
+            if (profile) {
+                g_fefw_write.hold_ns.fetch_add(VideoCommon::Nx2Profile::Now() - held,
+                                               std::memory_order_relaxed);
+            }
+        }
+        if (!fefw_deferred.Empty()) {
+            fefw_deferred.ApplyAll();
+            device_memory.EndDeferredCachedUpdates();
+        }
+        if (registered && FefwTrapPagesEnabled()) {
+            FefwNoteTrapPages(addr, size, gpu_modified);
+        }
+        if (gpu_modified) {
+            if (profile) {
+                g_fefw_write.gpu_modified.fetch_add(1, std::memory_order_relaxed);
+            }
+            return true;
+        }
+        if (profile) {
+            g_fefw_write.written.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (texture_cache.page_filter.Any(addr, size)) {
+            if (!FefwLock(texture_cache.mutex, lock_mode, profile)) {
+                // The buffer half is applied; the collected write applies it again (idempotent:
+                // the pages are CPU-modified already) along with the texture half.
+                if (profile) {
+                    g_fefw_write.busy_collected.fetch_add(1, std::memory_order_relaxed);
+                }
+                return true;
+            }
+            std::unique_lock lock{texture_cache.mutex, std::adopt_lock};
+            if (profile) {
+                g_fefw_write.texture.fetch_add(1, std::memory_order_relaxed);
+            }
+            texture_cache.WriteMemory(addr, size);
+        }
+        pipeline_cache.InvalidateRegion(addr, size);
+        return false;
+    }
     {
         // The pages the write untracks change their host protection after the lock is dropped:
         // drawing waited for those system calls (~1 µs each, thousands a second at Ocarina of

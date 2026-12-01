@@ -45,10 +45,21 @@
 #include "video_core/macro_turing_jit.h"
 #endif
 
+namespace VideoCommon::Nx2FastDraw {
+/// EDEN_NX2_FEFW_DYN_NOBREAK: cull mode and front face are dynamic state (extended dynamic state),
+/// so not in the pipeline key. Set by the Vulkan pipeline cache before the GPU threads run.
+std::atomic<bool> g_fefw_dynamic_cull{};
+} // namespace VideoCommon::Nx2FastDraw
+
 namespace Tegra::Engines {
 
 /// First register id that is actually a Macro call.
 constexpr u32 MacroRegistersStart = 0xE00;
+
+// EDEN_NX2_FEFW_CROSS_PIPE: the program block Nx2FastDraw leaves out of its non-key serial.
+static_assert(MAXWELL3D_REG_INDEX(pipelines) == VideoCommon::Nx2FastDraw::FefwProgramBlockBegin);
+static_assert(MAXWELL3D_REG_INDEX(pipelines) + sizeof(Maxwell3D::Regs::pipelines) / sizeof(u32) ==
+              VideoCommon::Nx2FastDraw::FefwProgramBlockEnd);
 
 Maxwell3D::Maxwell3D(MemoryManager& memory_manager_)
     : draw_manager()
@@ -350,7 +361,78 @@ void Maxwell3D::ConsumeSinkImpl(Core::System& system) {
     method_sink.clear();
 }
 
+namespace {
+
+// EDEN_NX2_FEFW_DYN_NOBREAK=1 (experiment): registers that only dynamic state reads, which every
+// draw records (UpdateDynamicStates, UpdateVertexInput), and that are left out of the pipeline key
+// on this device, don't end draw reuse. const_color_rendering is read nowhere.
+bool FefwDynamicOnly(u32 method) {
+    // 1: cull and front face; 2: also the depth and stencil test state. All of them are
+    // FixedPipelineState::DynamicState, which stays out of the pipeline key with extended dynamic
+    // state (FixedPipelineState::Refresh) and is recorded by UpdateDynamicStates for every draw.
+    static const int level = [] {
+        const char* const value = std::getenv("EDEN_NX2_FEFW_DYN_NOBREAK");
+        return value == nullptr ? 0 : std::atoi(value);
+    }();
+    if (level == 0) {
+        return false;
+    }
+    namespace FastDraw = VideoCommon::Nx2FastDraw;
+    switch (method) {
+    case MAXWELL3D_REG_INDEX(gl_cull_test_enabled):
+    case MAXWELL3D_REG_INDEX(gl_front_face):
+    case MAXWELL3D_REG_INDEX(gl_cull_face):
+        return FastDraw::g_fefw_dynamic_cull.load(std::memory_order_relaxed);
+    default:
+        break;
+    }
+    if (level >= 2) {
+        const auto in = [method](u32 first, u32 words) {
+            return method >= first && method < first + words;
+        };
+        if (in(MAXWELL3D_REG_INDEX(depth_test_enable), 1) ||
+            in(MAXWELL3D_REG_INDEX(depth_write_enabled), 1) ||
+            in(MAXWELL3D_REG_INDEX(depth_test_func), 1) ||
+            in(MAXWELL3D_REG_INDEX(depth_bounds_enable), 1) ||
+            in(MAXWELL3D_REG_INDEX(stencil_enable), 1) ||
+            in(MAXWELL3D_REG_INDEX(stencil_two_side_enable), 1) ||
+            in(MAXWELL3D_REG_INDEX(stencil_front_op),
+               sizeof(Maxwell3D::Regs::stencil_front_op) / sizeof(u32)) ||
+            in(MAXWELL3D_REG_INDEX(stencil_back_op),
+               sizeof(Maxwell3D::Regs::stencil_back_op) / sizeof(u32))) {
+            return FastDraw::g_fefw_dynamic_cull.load(std::memory_order_relaxed);
+        }
+        // Core dynamic state, in no pipeline key: stencil reference, compare and write masks
+        // (UpdateStencilFaces) and scissors (UpdateScissorsState), recorded when they change.
+        if (in(MAXWELL3D_REG_INDEX(stencil_front_ref), 1) ||
+            in(MAXWELL3D_REG_INDEX(stencil_front_func_mask), 1) ||
+            in(MAXWELL3D_REG_INDEX(stencil_front_mask), 1) ||
+            in(MAXWELL3D_REG_INDEX(stencil_back_ref), 1) ||
+            in(MAXWELL3D_REG_INDEX(stencil_back_mask), 1) ||
+            in(MAXWELL3D_REG_INDEX(stencil_back_func_mask), 1) ||
+            in(MAXWELL3D_REG_INDEX(scissor_test),
+               sizeof(Maxwell3D::Regs::scissor_test) / sizeof(u32))) {
+            return true;
+        }
+    }
+    constexpr u32 const_color = MAXWELL3D_REG_INDEX(const_color_rendering);
+    constexpr u32 const_color_words = sizeof(Maxwell3D::Regs::ConstantColorRendering) / sizeof(u32);
+    if (method >= const_color && method < const_color + const_color_words) {
+        return true;
+    }
+    constexpr u32 instances = MAXWELL3D_REG_INDEX(vertex_stream_instances);
+    if (method >= instances && method < instances + Maxwell3D::Regs::NumVertexArrays) {
+        return FastDraw::g_dynamic_vertex_streams.load(std::memory_order_relaxed);
+    }
+    return false;
+}
+
+} // Anonymous namespace
+
 bool Maxwell3D::IsFastDrawParameter(u32 method) {
+    if (FefwDynamicOnly(method)) [[unlikely]] {
+        return true;
+    }
     switch (method) {
     case MAXWELL3D_REG_INDEX(const_buffer.size):
     case MAXWELL3D_REG_INDEX(const_buffer.address_high):
@@ -740,7 +822,20 @@ void Maxwell3D::WriteStateRegisters(Core::System& system, std::span<const u64, 4
     }
     StoreStateRegisters(flags, writes);
     if (last_break != NoBreak && VideoCommon::Nx2FastDraw::Enabled()) {
-        VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Register, last_break);
+        namespace FastDraw = VideoCommon::Nx2FastDraw;
+        FastDraw::Break(FastDraw::Reason::Register, last_break);
+        // EDEN_NX2_FEFW_CROSS_PIPE: the block's one break names its last breaking register; when
+        // that is a program block register, any other breaking register in it still counts.
+        if (FastDraw::g_fefw_serials.load(std::memory_order_relaxed) &&
+            FastDraw::FefwNeutral(last_break)) {
+            for (const u64 write : writes) {
+                const u32 method = static_cast<u32>(write);
+                if (!FastDraw::FefwNeutral(method) && !IsFastDrawParameter(method)) {
+                    FastDraw::FefwBumpNonKey(method);
+                    break;
+                }
+            }
+        }
     }
 }
 

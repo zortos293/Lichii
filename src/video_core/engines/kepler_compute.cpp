@@ -35,6 +35,7 @@
 #include "video_core/nx2_mme_capture.h"
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/engines/kepler_compute.h"
+#include "video_core/fence_kind.h"
 #include "video_core/engines/native_upscale.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/game_dlss_status.h"
@@ -47,6 +48,68 @@
 #include "video_core/rasterizer_interface.h"
 #include "video_core/texture_cache/format_lookup_table.h"
 #include "video_core/textures/decoders.h"
+
+namespace {
+
+/// EDEN_NX2_RELEASE_CLAIM=1: a compute release (reduction, maximum) the back runs at once (fence
+/// Immediate) writes its word straight into guest memory. A buffer-cache download of that page
+/// queued at an earlier fence (the GPU-written bytes around the word) landed later, when the host
+/// GPU got there, and put the older word back; FEFW docked then read a stale word and drew its
+/// lit scene black for a frame. The call site claims the word for the buffer cache after the
+/// release ran (WriteMemory: out of pending downloads, uploaded into the GPU's copy).
+/// Releases whose word a landed download had already put back (restored by ApplyReleaseClaim).
+std::atomic<u64> g_release_claim_restores{};
+
+bool ReleaseClaimEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EDEN_NX2_RELEASE_CLAIM");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+/// Set by the release when it ran on this thread; consumed by ApplyReleaseClaim on the same
+/// thread right after SignalFence returned. A release run later on the fencing thread (delayed
+/// fences) sets that thread's copy, which nothing reads: its write already landed after the
+/// downloads.
+struct ReleaseClaim {
+    Tegra::MemoryManager* memory;
+    GPUVAddr address;
+    DAddr device;
+    u32 value;
+};
+thread_local std::optional<ReleaseClaim> t_release_claim;
+
+void NoteReleaseClaim(Tegra::MemoryManager& memory, GPUVAddr address) {
+    if (ReleaseClaimEnabled()) {
+        if (const auto device = memory.GpuToCpuAddress(address)) {
+            t_release_claim = ReleaseClaim{&memory, address, *device, memory.Read<u32>(address)};
+        }
+    }
+}
+
+void ApplyReleaseClaim(VideoCore::RasterizerInterface& rasterizer) {
+    if (!t_release_claim) {
+        return;
+    }
+    const ReleaseClaim claim = *t_release_claim;
+    t_release_claim.reset();
+    // The first claim takes the word out of the downloads still to land (they land under the
+    // buffer cache's lock, as this does); one may have landed since the release, so the word is
+    // written again and claimed again, which uploads it into the GPU's copy.
+    rasterizer.InvalidateRegion(claim.device, sizeof(u32), VideoCommon::CacheType::BufferCache);
+    if (const u32 found = claim.memory->Read<u32>(claim.address); found != claim.value) {
+        const u64 restores = ++g_release_claim_restores;
+        if (restores <= 8 || restores % 256 == 0) {
+            LOG_INFO(HW_GPU, "Release claim #{}: a landed download had put {:#x} back to {:#x}; "
+                     "restored {:#x}", restores, claim.address, found, claim.value);
+        }
+        claim.memory->Write<u32>(claim.address, claim.value);
+        rasterizer.InvalidateRegion(claim.device, sizeof(u32), VideoCommon::CacheType::BufferCache);
+    }
+}
+
+} // namespace
 
 namespace Tegra::Engines {
 
@@ -127,10 +190,13 @@ void KeplerCompute::ProcessNativeReportSemaphore(u32 argument) {
     }
     if ((argument >> 3) & 1) {
         const u32 reduction = (argument >> 9) & 7;
+        const VideoCore::FenceKindScope fence_kind{VideoCore::FenceKind::ComputeRelease};
         rasterizer->SignalFence([this, address, payload, reduction] {
             memory_manager.Write<u32>(address, ReduceSemaphore(reduction, false,
                                                                memory_manager.Read<u32>(address), payload));
+            NoteReleaseClaim(memory_manager, address);
         });
+        ApplyReleaseClaim(*rasterizer);
         return;
     }
     rasterizer->Query(address, VideoCommon::QueryType::Payload,
@@ -403,6 +469,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                     checked ? memory_manager.GpuToCpuAddress(address) : std::nullopt;
                 if (flags & (1U << 26)) {
                     const DrainCheck::BackRelease check{checked_device};
+                    const VideoCore::FenceKindScope fence_kind{VideoCore::FenceKind::ComputeRelease};
                     rasterizer->SignalFence([this, address, payload, flags] {
                         const auto combine = [&](u32 current) {
                             return ReduceSemaphore((flags >> 20) & 7, (flags >> 24) & 1, current, payload);
@@ -410,6 +477,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                         const u32 guest = memory_manager.Read<u32>(address);
                         const u32 value = combine(guest);
                         memory_manager.Write<u32>(address, value);
+                        NoteReleaseClaim(memory_manager, address);
                         VideoCommon::Nx2DrainCheck::BackReleased(value);
                         if (const auto device = memory_manager.GpuToCpuAddress(address)) {
                             Tegra::Nx2SemaphoreWaiters::Get().OnWrite(
@@ -426,6 +494,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                         VideoCommon::TraceNativeQuery(1, memory_manager.GetID(), address,
                             memory_manager.GpuToCpuAddress(address).value_or(0), 0, value, 1U << 26);
                     });
+                    ApplyReleaseClaim(*rasterizer);
                 } else if (four_words) {
                     if (checked_device) {
                         DrainCheck::NoteBackRelease(*checked_device, payload);
@@ -439,11 +508,13 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                     // releases also advance: a plain write would move it backwards and leave
                     // GEQ acquires waiting forever.
                     const DrainCheck::BackRelease check{checked_device};
+                    const VideoCore::FenceKindScope fence_kind{VideoCore::FenceKind::ComputeRelease};
                     rasterizer->SignalFence([this, address, payload] {
                         const auto combine = [payload](u32 current) { return (std::max)(current, payload); };
                         const u32 guest = memory_manager.Read<u32>(address);
                         const u32 value = combine(guest);
                         memory_manager.Write<u32>(address, value);
+                        NoteReleaseClaim(memory_manager, address);
                         VideoCommon::Nx2DrainCheck::BackReleased(value);
                         if (const auto device = memory_manager.GpuToCpuAddress(address)) {
                             Tegra::Nx2SemaphoreWaiters::Get().OnWrite(
@@ -451,6 +522,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                                              *device, address, guest, value, combine));
                         }
                     });
+                    ApplyReleaseClaim(*rasterizer);
                 } else {
                     static const u64 watch = [] {
                         const char* text = std::getenv("EDEN_NX2_SEM_WATCH");
@@ -2258,7 +2330,9 @@ void KeplerCompute::FrontNoteReport(VideoCommon::GpuSplit& split, const FrontSta
     // Else one word is a fence-flagged report.
     const bool reduction = ((control >> 3) & 1) != 0;
     const bool one_word = ((control >> 28) & 1) != 0;
-    const auto landing = reduction ? VideoCommon::GpuSplit::FenceLanding()
+    const auto landing = reduction ? (VideoCore::ComputeReleasesFenced()
+                                          ? VideoCommon::GpuSplit::Landing::Fenced
+                                          : VideoCommon::GpuSplit::FenceLanding())
                                    : VideoCommon::GpuSplit::ReportLanding(one_word);
     split.NoteSemaphoreWrite(*device, fs.registers[0x6c2], !reduction, false, landing);
     if (!reduction && !one_word) {

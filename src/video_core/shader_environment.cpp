@@ -409,13 +409,15 @@ void GenericEnvironment::Serialize(std::ostream& file, u32 read_properties) cons
             .write(reinterpret_cast<const char*>(&type), sizeof(type));
     }
     constexpr u32 marker_present{1};
+    // 2: recorded with EDEN_NX2_HANDLE_BYTE_OFFSETS=1 (see the load).
+    const u32 byte_offset_marker{Tegra::Texture::HeaderByteOffsetHandlesForced() ? 2U : 1U};
     file.write(reinterpret_cast<const char*>(&READ_PROPERTIES_KEY), sizeof(READ_PROPERTIES_KEY))
         .write(reinterpret_cast<const char*>(&read_properties), sizeof(read_properties))
         .write(reinterpret_cast<const char*>(&NULL_TEXTURE_2D_KEY), sizeof(NULL_TEXTURE_2D_KEY))
         .write(reinterpret_cast<const char*>(&marker_present), sizeof(marker_present))
         .write(reinterpret_cast<const char*>(&HEADER_BYTE_OFFSET_RULE_KEY),
                sizeof(HEADER_BYTE_OFFSET_RULE_KEY))
-        .write(reinterpret_cast<const char*>(&marker_present), sizeof(marker_present));
+        .write(reinterpret_cast<const char*>(&byte_offset_marker), sizeof(byte_offset_marker));
     for (const auto& [key, type] : storage_pointer_types) {
         file.write(reinterpret_cast<const char*>(&key), sizeof(key))
             .write(reinterpret_cast<const char*>(&type), sizeof(type));
@@ -1297,10 +1299,23 @@ void FileEnvironment::Deserialize(std::istream& file, std::streampos end) {
             }
         }
     }
+    // The marker's value: 1 recorded with the title's own rule, 2 recorded with
+    // EDEN_NX2_HANDLE_BYTE_OFFSETS=1. A record from the other rule may hold a texture type read
+    // the other way for a handle that is a multiple of 32 (a null 2D texture: Fire Emblem's black
+    // Thermae), so those entries are dropped and the pipeline is built again from the game.
+    u32 byte_offset_marker{};
     if (const auto it{cbuf_values.find(HEADER_BYTE_OFFSET_RULE_KEY)}; it != cbuf_values.end()) {
+        byte_offset_marker = it->second;
         cbuf_values.erase(it);
-    } else if (HasNativeInstructions() && !Tegra::Texture::UsesHeaderByteOffsetHandles(
-                                            true, Settings::GetCurrentProgramID())) {
+    }
+    const bool byte_offsets_forced{Tegra::Texture::HeaderByteOffsetHandlesForced()};
+    const bool drop_ambiguous =
+        byte_offsets_forced
+            ? byte_offset_marker != 2
+            : (byte_offset_marker == 0 || byte_offset_marker == 2) &&
+                  !Tegra::Texture::UsesHeaderByteOffsetHandles(true,
+                                                               Settings::GetCurrentProgramID());
+    if (HasNativeInstructions() && drop_ambiguous) {
         const auto ambiguous = [this](const auto& entry) {
             if (entry.first == 0 || entry.first % 32 != 0) {
                 return false;

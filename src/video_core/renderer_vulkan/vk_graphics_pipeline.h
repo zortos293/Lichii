@@ -464,7 +464,134 @@ public:
         gpu_memory = gpu_memory_;
     }
 
+    /// FEFW back-thread experiment (EDEN_NX2_FEFW_CROSS_PIPE, EDEN_NX2_FEFW_HANDLE_RECHECK): the
+    /// pipeline's own last recorded draw, kept by the rasterizer (on the thread that draws).
+    struct FefwReuse {
+        const Tegra::Engines::Maxwell3D* engine{};
+        u64 nonkey_serial{};
+        u64 map_serial{};
+        u64 tick{};
+        u64 render_pass{};
+        Tegra::Engines::Maxwell3D::Regs::PrimitiveTopology topology{};
+        bool is_indexed{};
+        /// The last draw with this pipeline could be followed by a delta draw.
+        bool valid{};
+        /// handle_bytes hold the bytes of every HandleWords range as the last captured Configure
+        /// read them (in stage, slot, range order).
+        bool handles_valid{};
+        /// The handles are the pipeline's record (FefwRecorded, FefwForEachHandleWord order)
+        /// rather than handle_bytes.
+        bool from_record{};
+        std::vector<u8> handle_bytes;
+    };
+    [[nodiscard]] FefwReuse& Fefw() noexcept {
+        return fefw_reuse;
+    }
+    /// Texture or image buffers: the buffer cache keeps them bound for the last configured draw,
+    /// not per pipeline.
+    [[nodiscard]] bool FefwUsesTextureBuffers() const noexcept {
+        for (const Shader::Info& info : stage_infos) {
+            if (!info.texture_buffer_descriptors.empty() || !info.image_buffer_descriptors.empty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+    /// The next Configure records the handle words it reads from constant buffers.
+    void FefwRecordHandles() noexcept {
+        fefw_recording = true;
+        fefw_recorded_valid = false;
+        fefw_recorded.clear();
+    }
+    /// Ends a record Configure didn't finish (it stopped early).
+    void FefwStopRecording() noexcept {
+        fefw_recording = false;
+    }
+    /// Every texture handle comes from a constant buffer: Configure may resolve from the memo.
+    [[nodiscard]] bool FefwTextureMemoEligible() const noexcept {
+        return texture_memo_eligible;
+    }
+    /// Whether the record holds every handle word the resolve read (no memo hit).
+    [[nodiscard]] bool FefwRecordedValid() const noexcept {
+        return fefw_recorded_valid;
+    }
+    [[nodiscard]] const std::vector<u32>& FefwRecorded() const noexcept {
+        return fefw_recorded;
+    }
+    /// The GPU address of every handle word ConfigureImpl reads from constant buffers, in its
+    /// order (the record's), for the stages the last captured Configure configured. False when a
+    /// constant buffer they come from isn't bound, or visit returns false.
+    template <typename Visit>
+    bool FefwForEachHandleWord(Visit&& visit) const {
+        for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+            if (!configured_stages[stage]) {
+                continue;
+            }
+            const Shader::Info& info = stage_infos[stage];
+            const auto& cbufs = maxwell3d->state.shader_stages[stage].const_buffers;
+            const auto one = [&](const auto& desc, u32 index) -> bool {
+                if (desc.handle_program != ~0U) {
+                    return true;
+                }
+                if (!cbufs[desc.cbuf_index].enabled ||
+                    !visit(cbufs[desc.cbuf_index].address + desc.cbuf_offset +
+                           (index << desc.size_shift))) {
+                    return false;
+                }
+                if constexpr (requires { desc.has_secondary; }) {
+                    if (desc.has_secondary) {
+                        return cbufs[desc.secondary_cbuf_index].enabled &&
+                               visit(cbufs[desc.secondary_cbuf_index].address +
+                                     desc.secondary_cbuf_offset);
+                    }
+                }
+                return true;
+            };
+            for (const auto& desc : info.texture_buffer_descriptors) {
+                for (u32 index = 0; index < desc.count; ++index) {
+                    if (!one(desc, index)) {
+                        return false;
+                    }
+                }
+            }
+            for (const auto& desc : info.image_buffer_descriptors) {
+                for (u32 index = 0; index < desc.count; ++index) {
+                    if (!one(desc, index)) {
+                        return false;
+                    }
+                }
+            }
+            for (const auto& desc : info.texture_descriptors) {
+                if (desc.count > 1 && desc.handle_program != ~0U) {
+                    continue;
+                }
+                for (u32 index = 0; index < desc.count; ++index) {
+                    if (!FefwHandleIsStoragePointer(info, desc, index) && !one(desc, index)) {
+                        return false;
+                    }
+                }
+            }
+            for (const auto& desc : info.image_descriptors) {
+                for (u32 index = 0; index < desc.count; ++index) {
+                    if (!one(desc, index)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    /// The stages the last captured Configure configured (what a delta draw configures).
+    [[nodiscard]] const std::array<bool, NUM_STAGES>& FefwConfiguredStages() const noexcept {
+        return configured_stages;
+    }
+
 private:
+    /// VideoCommon::HandleIsStoragePointer (ConfigureImpl reads no handle for those).
+    static bool FefwHandleIsStoragePointer(const Shader::Info& info,
+                                           const Shader::TextureDescriptor& desc, u32 index);
+
     template <typename Spec>
     bool ConfigureImpl(bool is_indexed, std::optional<PreparedBinding>* deferred);
 
@@ -526,6 +653,13 @@ private:
     /// resolve them from texture_memo.
     bool texture_memo_eligible{};
     VideoCommon::SampledTextureMemo texture_memo;
+    /// EDEN_NX2_FEFW_MEMO_SLOTS=N (2..4, experiment): texture sets memoized before texture_memo,
+    /// tried after it; a hit moves into texture_memo.
+    std::array<VideoCommon::SampledTextureMemo, 3> fefw_memos;
+    u8 fefw_memo_next{};
+    /// EDEN_NX2_GPU_PROFILE: signatures of the handle words of the last memo misses.
+    std::array<u64, 4> fefw_miss_signatures{};
+    u8 fefw_miss_next{};
     bool writes_images{};
 
     DeltaBlocker delta_blocker{};
@@ -565,6 +699,14 @@ private:
     std::array<u32, Shader::Backend::SPIRV::NUM_TEXTURE_AND_IMAGE_SCALING_WORDS> kept_rescaling{};
     u64 kept_scale_epoch{};
     bool kept_images_valid{};
+    /// EDEN_NX2_FEFW_REPLAY_DESC: Nx2FastDraw's lifetime serial and the scheduler tick when
+    /// kept_image_entries were pushed.
+    u64 fefw_kept_lifetime{};
+    u64 fefw_kept_tick{};
+    FefwReuse fefw_reuse;
+    bool fefw_recording{};
+    bool fefw_recorded_valid{};
+    std::vector<u32> fefw_recorded;
 
     VkDescriptorSetLayout descriptor_set_layout{}; ///< Owned by the PipelineLayoutCache
     DescriptorAllocator descriptor_allocator;

@@ -260,7 +260,11 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
         const bool overlap_writeback =
             download_overlaps && True(image.flags & ImageFlagBits::BadOverlap) &&
             (async_downloads || image.guest_size_bytes <= OverlapDownloadMaxBytes()) &&
-            IsDownloadable(image) && HasGuestRange(image);
+            WritebackSwitches::WritebackAllowsImage(
+                image.guest_size_bytes, static_cast<u32>(image.info.format), image.info.size.width,
+                image.info.size.height, image.info.size.depth, "collector") &&
+            IsDownloadable(image) &&
+            HasGuestRange(image);
         const bool covered =
             overlap_writeback && OverlapHasNewerData(image_id, image, keep, &keep_ticks);
         if (must_download) {
@@ -894,6 +898,9 @@ void TextureCache<P>::WriteBackBadOverlaps(ImageId new_image_id) {
             const ImageBase& overlap = slot_images[overlap_id];
             if (IsDownloadable(overlap) &&
                 (async || overlap.guest_size_bytes <= OverlapDownloadMaxBytes()) &&
+                WritebackSwitches::WritebackAllowsImage(
+                    overlap.guest_size_bytes, static_cast<u32>(overlap.info.format), overlap.info.size.width,
+                    overlap.info.size.height, overlap.info.size.depth, "join") &&
                 False(overlap.flags & ImageFlagBits::IsDecoding) && HasGuestRange(overlap)) {
                 if (WrittenBackAlready(overlap)) {
                     ++join_writeback_reuses;
@@ -3613,7 +3620,10 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
                              ImageFlagBits::SparseTiles | ImageFlagBits::Unbacked)) &&
         stale_pages.IsAll(image.cpu_addr, image.guest_size_bytes)) {
         if (!Tegra::Nx2MayBeGpuWritten(image.cpu_addr, image.guest_size_bytes)) {
-            const bool upload = WritebackSwitches::UploadStale();
+            const bool upload = WritebackSwitches::UploadStale() &&
+                                WritebackSwitches::WritebackAllowsImage(
+                                    image.guest_size_bytes, static_cast<u32>(image.info.format), image.info.size.width,
+                                    image.info.size.height, image.info.size.depth, "stale upload");
             if (Common::DkbFrameTrace::Enabled()) {
                 static u64 stale_images{};
                 if (stale_images++ % 32 == 0) {

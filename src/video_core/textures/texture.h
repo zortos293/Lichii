@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <cstdlib>
 #include "common/assert.h"
 #include "common/bit_field.h"
 #include "common/common_types.h"
@@ -164,8 +165,19 @@ static_assert(sizeof(TextureHandle) == 4, "TextureHandle has wrong size");
     }
 }
 
-[[nodiscard]] constexpr bool UsesHeaderByteOffsetHandles(bool native_tiling, u64 program_id) {
-    return native_tiling && program_id == 0x04008E001F098000ULL;
+/// EDEN_NX2_HANDLE_BYTE_OFFSETS=1: the rule below for every Switch 2 title. Fire Emblem:
+/// Fortune's Weave's Thermae reads a handle 0xfffa8000 (header 0xa8000 / 32 = 21504 of a 32767
+/// pool); read as an index it fell past the pool and the room drew with a null texture (black).
+[[nodiscard]] inline bool HeaderByteOffsetHandlesForced() {
+    static const bool forced = [] {
+        const char* const value = std::getenv("EDEN_NX2_HANDLE_BYTE_OFFSETS");
+        return value != nullptr && value[0] == '1';
+    }();
+    return forced;
+}
+
+[[nodiscard]] inline bool UsesHeaderByteOffsetHandles(bool native_tiling, u64 program_id) {
+    return native_tiling && (program_id == 0x04008E001F098000ULL || HeaderByteOffsetHandlesForced());
 }
 
 /// Some Switch 2 bindless handles (Switch Sports' scenery, read from a uniform register) hold

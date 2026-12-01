@@ -32,6 +32,7 @@
 #include "common/display_hdr.h"
 #include "common/div_ceil.h"
 #include "common/dkb_frame_trace.h"
+#include "common/nx2_ab.h"
 #include "common/game_presets.h"
 #include "common/memory_detect.h"
 #include "common/scope_exit.h"
@@ -2189,6 +2190,8 @@ private:
             SleepFor(std::chrono::duration_cast<std::chrono::nanoseconds>(hold_until - composited));
         }
         const auto paced = std::chrono::steady_clock::now();
+        Common::Nx2Ab::NotePresent(static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(paced - composited).count()));
         if (const u32 recorder = w[18] & 0xf; recorder != 0) {
             m_recorded_ticks[recorder - 1] = system.CoreTiming().GetClockTicks();
         }
