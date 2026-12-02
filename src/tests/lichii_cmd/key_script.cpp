@@ -83,3 +83,17 @@ TEST_CASE("The key pipe decodes keys split across reads and skips bad ones",
     CHECK(keys == std::vector<int>{65, -65, 66, 67});
     CHECK(pipe.Malformed() == 2);
 }
+
+TEST_CASE("The key pipe reads keys on successive lines with the line ending split across reads",
+          "[lichii_cmd][key_script]") {
+    KeyScript::PipeDecoder pipe;
+    std::vector<int> keys;
+    const auto record = [&](int code) { keys.push_back(code); };
+
+    pipe.Feed("65,\r", record);
+    pipe.Feed("\n-65,\r\n", record);
+    pipe.Feed("66,\n", record);
+    pipe.Feed("-66,", record);
+    CHECK(keys == std::vector<int>{65, -65, 66, -66});
+    CHECK(pipe.Malformed() == 0);
+}

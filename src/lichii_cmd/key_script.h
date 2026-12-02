@@ -22,7 +22,9 @@ namespace KeyScript {
 /// One key: a press (code > 0) or a release (code < 0) of keyboard key |code|.
 /// The whole token must be the number; 0, INT_MIN and anything else are rejected.
 [[nodiscard]] inline std::optional<int> ParseKeyCode(std::string_view token) {
-    while (!token.empty() && (token.front() == ' ' || token.front() == '\t')) {
+    // Line endings on both sides: a pipe entry starts with the previous line's "\r\n".
+    while (!token.empty() && (token.front() == ' ' || token.front() == '\t' ||
+                              token.front() == '\r' || token.front() == '\n')) {
         token.remove_prefix(1);
     }
     while (!token.empty() && (token.back() == ' ' || token.back() == '\t' ||
