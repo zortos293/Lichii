@@ -53,6 +53,14 @@ using DiskResourceLoadCallback = std::function<void(LoadCallbackStage, std::size
 /// manager makes that fence even when it is empty (FenceManager::SignalFence).
 inline thread_local bool g_signaling_query_report_fence = false;
 
+/// Set while a compute engine signals the fence of a semaphore or QMD completion release, so the
+/// fence manager knows how far the host GPU must get for a release that ran at once to be true.
+inline thread_local bool g_signaling_compute_release = false;
+
+/// Set while the puller's Switch 2 semaphore trigger acquire releases fences: its forced wait only
+/// needs the GPU work behind the compute releases that ran at once (FenceManager::WaitPendingFences).
+inline thread_local bool g_trigger_acquire_release = false;
+
 class RasterizerInterface {
 public:
     virtual ~RasterizerInterface() = default;

@@ -113,6 +113,15 @@ private:
                                            : Settings::IsGPUFenceBehaviorBalanced() ||
                                                  Settings::IsGPUFenceBehaviorAccurate());
         const bool delay_fence = delay_by_setting || forced_wait;
+        // A compute release whose fence runs its operation at once has written its word before the
+        // host GPU ran the dispatch: remember how far the GPU must get for that to be true.
+        if (!delay_fence && VideoCore::g_signaling_compute_release) {
+            const u64 tick = GpuTickNow();
+            u64 seen = inline_release_tick.load(std::memory_order_relaxed);
+            while (tick > seen && !inline_release_tick.compare_exchange_weak(
+                                      seen, tick, std::memory_order_relaxed)) {
+            }
+        }
         if constexpr (!can_async_check) {
             TryReleasePendingFences<false>();
         }
@@ -150,6 +159,9 @@ private:
             }
         }
         pending_flushes.push_back(committed_flushes);
+        if (committed_flushes != 0) {
+            downloads_in_flight.fetch_add(1, std::memory_order_relaxed);
+        }
         QueueFence(new_fence);
         if (!delay_fence) {
             func();
@@ -200,6 +212,9 @@ public:
             TryReleasePendingFences<true>();
         } else {
             if (!force) {
+                return;
+            }
+            if (NarrowTriggerAcquireWait()) {
                 return;
             }
             std::mutex wait_mutex;
@@ -276,6 +291,19 @@ protected:
     virtual void WaitFence(TFence& fence) = 0;
     /// Submits work whose submission the backend deferred (called before blocking on a fence).
     virtual void SubmitDeferredWork() {}
+    /// The host GPU tick new work gets (0: unknown, the narrowed trigger acquire wait is off).
+    virtual u64 GpuTickNow() {
+        return 0;
+    }
+    /// Whether the host GPU has passed `tick`.
+    virtual bool GpuTickDone([[maybe_unused]] u64 tick) {
+        return false;
+    }
+    /// Waits until the host GPU passed `tick`; false when this thread may not wait for it (the
+    /// caller then takes the full forced wait).
+    virtual bool WaitGpuTick([[maybe_unused]] u64 tick) {
+        return false;
+    }
 
     VideoCore::RasterizerInterface& rasterizer;
     Tegra::GPU& gpu;
@@ -285,6 +313,36 @@ protected:
     TQueryCache& query_cache;
 
 private:
+    /// The Switch 2 semaphore trigger acquire's forced wait, when fences run their operation at
+    /// once: the acquire reads words that compute releases wrote before the host GPU ran their
+    /// dispatches, so it only has to wait until the GPU passes the last such release instead of
+    /// draining all work sent so far (each full wait left the GPU idle until the front sent more).
+    /// Only compute releases are tracked: a word another engine wrote at once is not waited for.
+    /// Returns false to take the full wait: another caller, no compute release yet, a setting that
+    /// delays fences, a download that has not landed yet (the guest must not read memory it is
+    /// still writing), a running render follower (it signals fences on its own thread, where the
+    /// compute release marks are not seen), or a thread that may not wait for the GPU.
+    bool NarrowTriggerAcquireWait() {
+        if (!VideoCore::g_trigger_acquire_release || SettingDelaysFences() ||
+            downloads_in_flight.load(std::memory_order_acquire) != 0 ||
+            VideoCommon::GpuSplit::Get().RenderFollowerRunning()) {
+            return false;
+        }
+        // No compute release has run at once yet: nothing says what the acquire reads.
+        const u64 tick = inline_release_tick.load(std::memory_order_relaxed);
+        if (tick == 0) {
+            return false;
+        }
+        return GpuTickDone(tick) || WaitGpuTick(tick);
+    }
+
+    static bool SettingDelaysFences() {
+        return Settings::IsGPUFenceBehaviorDefault()
+                   ? Settings::IsGPULevelHigh()
+                   : Settings::IsGPUFenceBehaviorBalanced() ||
+                         Settings::IsGPUFenceBehaviorAccurate();
+    }
+
     template <bool force_wait>
     void TryReleasePendingFences() {
         while (!fences.empty()) {
@@ -298,6 +356,9 @@ private:
             }
             VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Fence);
             PopAsyncFlushes(pending_flushes.front());
+            if (pending_flushes.front() != 0) {
+                downloads_in_flight.fetch_sub(1, std::memory_order_release);
+            }
             pending_flushes.pop_front();
             auto operations = std::move(pending_operations.front());
             pending_operations.pop_front();
@@ -401,6 +462,13 @@ private:
                 }
             }
             VideoCore::AsyncReadback::t_finished_reads_only = false;
+            if (texture_pops + buffer_pops != 0) {
+                size_t with_flushes = 0;
+                for (const Released& released : batch) {
+                    with_flushes += released.flushes != 0 ? 1 : 0;
+                }
+                downloads_in_flight.fetch_sub(with_flushes, std::memory_order_release);
+            }
             // Queries and operations keep their per-fence order.
             for (Released& released : batch) {
                 query_cache.PopAsyncFlushes();
@@ -572,6 +640,10 @@ private:
     /// from 64 operations at most fences: ~30 a fence at Ocarina of Time's water, in bursts).
     std::vector<OperationList> spare_operations; ///< Guarded by uncommitted_guard
     std::deque<u8> pending_flushes; ///< Per fence: the caches that committed downloads
+    /// Fences whose committed downloads have not been popped yet (NarrowTriggerAcquireWait).
+    std::atomic<size_t> downloads_in_flight{};
+    /// The last host GPU tick a compute release that ran at once depends on.
+    std::atomic<u64> inline_release_tick{};
     u32 skipped_fences{}; ///< Empty fences skipped since the last one made (GPU thread only)
 
     std::mutex guard;

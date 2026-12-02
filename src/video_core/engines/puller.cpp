@@ -76,9 +76,15 @@ void DrainBack() {
 
 // The fence manager records into the scheduler and downloads the CPU's writes over GPU data:
 // the back's state, which a drained back still uses from its idle hook (it submits).
-void ReleaseFences(DmaPusher& dma_pusher) {
+// `trigger_acquire`: the Switch 2 semaphore trigger acquire, whose forced wait may be narrowed
+// (FenceManager::WaitPendingFences).
+void ReleaseFences(DmaPusher& dma_pusher, bool trigger_acquire = false) {
     VideoCommon::GpuSplit::Get().Run(
-        [rasterizer = dma_pusher.rasterizer] { rasterizer->ReleaseFences(); },
+        [rasterizer = dma_pusher.rasterizer, trigger_acquire] {
+            VideoCore::g_trigger_acquire_release = trigger_acquire;
+            rasterizer->ReleaseFences();
+            VideoCore::g_trigger_acquire_release = false;
+        },
         VideoCommon::DrainSite::FenceRelease);
 }
 
@@ -545,7 +551,7 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
                           Nx2SemaphoreWaiters::MaxWaiters);
             }
         }
-        ReleaseFences(dma_pusher);
+        ReleaseFences(dma_pusher, true);
         if (!waiters.Latched(this) && !acquire.Matches(ReadSemaphoreWord(dma_pusher, acquire.address))) {
             pending_acquire = acquire;
             dma_pusher.suspensions.fetch_add(1, std::memory_order_release);

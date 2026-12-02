@@ -127,10 +127,12 @@ void KeplerCompute::ProcessNativeReportSemaphore(u32 argument) {
     }
     if ((argument >> 3) & 1) {
         const u32 reduction = (argument >> 9) & 7;
+        VideoCore::g_signaling_compute_release = true;
         rasterizer->SignalFence([this, address, payload, reduction] {
             memory_manager.Write<u32>(address, ReduceSemaphore(reduction, false,
                                                                memory_manager.Read<u32>(address), payload));
         });
+        VideoCore::g_signaling_compute_release = false;
         return;
     }
     rasterizer->Query(address, VideoCommon::QueryType::Payload,
@@ -403,6 +405,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                     checked ? memory_manager.GpuToCpuAddress(address) : std::nullopt;
                 if (flags & (1U << 26)) {
                     const DrainCheck::BackRelease check{checked_device};
+                    VideoCore::g_signaling_compute_release = true;
                     rasterizer->SignalFence([this, address, payload, flags] {
                         const auto combine = [&](u32 current) {
                             return ReduceSemaphore((flags >> 20) & 7, (flags >> 24) & 1, current, payload);
@@ -426,6 +429,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                         VideoCommon::TraceNativeQuery(1, memory_manager.GetID(), address,
                             memory_manager.GpuToCpuAddress(address).value_or(0), 0, value, 1U << 26);
                     });
+                    VideoCore::g_signaling_compute_release = false;
                 } else if (four_words) {
                     if (checked_device) {
                         DrainCheck::NoteBackRelease(*checked_device, payload);
@@ -439,6 +443,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                     // releases also advance: a plain write would move it backwards and leave
                     // GEQ acquires waiting forever.
                     const DrainCheck::BackRelease check{checked_device};
+                    VideoCore::g_signaling_compute_release = true;
                     rasterizer->SignalFence([this, address, payload] {
                         const auto combine = [payload](u32 current) { return (std::max)(current, payload); };
                         const u32 guest = memory_manager.Read<u32>(address);
@@ -451,6 +456,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                                              *device, address, guest, value, combine));
                         }
                     });
+                    VideoCore::g_signaling_compute_release = false;
                 } else {
                     static const u64 watch = [] {
                         const char* text = std::getenv("EDEN_NX2_SEM_WATCH");
