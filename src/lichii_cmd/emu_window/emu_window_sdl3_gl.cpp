@@ -94,7 +94,7 @@ bool EmuWindow_SDL3_GL::SupportsRequiredGLExtensions() {
 }
 
 EmuWindow_SDL3_GL::EmuWindow_SDL3_GL(InputCommon::InputSubsystem* input_subsystem_,
-                                     Core::System& system_, bool fullscreen)
+                                     Core::System& system_, bool fullscreen, int display_index)
     : EmuWindow_SDL3{input_subsystem_, system_} {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 6);
@@ -126,6 +126,8 @@ EmuWindow_SDL3_GL::EmuWindow_SDL3_GL(InputCommon::InputSubsystem* input_subsyste
     strict_context_required = strcmp(SDL_GetCurrentVideoDriver(), "wayland") == 0;
 
     SetWindowIcon();
+
+    PlaceWindowOnDisplay(display_index);
 
     if (fullscreen) {
         Fullscreen();
