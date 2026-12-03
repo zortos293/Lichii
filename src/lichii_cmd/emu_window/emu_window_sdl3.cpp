@@ -195,7 +195,7 @@ void EmuWindow_SDL3::ShowCursor(bool show_cursor) {
 }
 
 SDL_Window* EmuWindow_SDL3::CreateRenderWindow(const char* title, SDL_WindowFlags flags,
-                                               int display_index) {
+                                               int display_index, bool fullscreen) {
     const int width = Layout::ScreenUndocked::Width;
     const int height = Layout::ScreenUndocked::Height;
     if (display_index < 0) {
@@ -233,15 +233,14 @@ SDL_Window* EmuWindow_SDL3::CreateRenderWindow(const char* title, SDL_WindowFlag
         // settled yet.
         LOG_WARNING(Frontend, "Timed out waiting for the window to settle: {}", SDL_GetError());
     }
-    if (window != nullptr && target != 0 && !(flags & SDL_WINDOW_FULLSCREEN)) {
-        // Native Wayland does not let a toplevel window place itself, so the compositor may have
-        // chosen another output than the one --display asked for.
+    if (window != nullptr && !fullscreen) {
+        // Native Wayland does not let a toplevel window place itself: the compositor chooses the
+        // output for a windowed launch, whatever position was supplied.
         const char* video_driver = SDL_GetCurrentVideoDriver();
-        if (video_driver != nullptr && std::strcmp(video_driver, "wayland") == 0 &&
-            SDL_GetDisplayForWindow(window) != target) {
+        if (video_driver != nullptr && std::strcmp(video_driver, "wayland") == 0) {
             LOG_WARNING(Frontend,
-                        "--display {} was not honored: native Wayland does not let a windowed "
-                        "window pick its output",
+                        "--display {}: on native Wayland the compositor chooses the output for a "
+                        "windowed window, so the placement is not guaranteed",
                         display_index);
         }
     }
