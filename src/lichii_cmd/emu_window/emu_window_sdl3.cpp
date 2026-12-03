@@ -5,6 +5,7 @@
 // SPDX-FileCopyrightText: 2016 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstring>
 #include <cstdlib>
 #include <cstdio>
 #include <chrono>
@@ -231,6 +232,18 @@ SDL_Window* EmuWindow_SDL3::CreateRenderWindow(const char* title, SDL_WindowFlag
         // Fullscreen reads the display the window sits on, so say so if the placement is not
         // settled yet.
         LOG_WARNING(Frontend, "Timed out waiting for the window to settle: {}", SDL_GetError());
+    }
+    if (window != nullptr && target != 0 && !(flags & SDL_WINDOW_FULLSCREEN)) {
+        // Native Wayland does not let a toplevel window place itself, so the compositor may have
+        // chosen another output than the one --display asked for.
+        const char* video_driver = SDL_GetCurrentVideoDriver();
+        if (video_driver != nullptr && std::strcmp(video_driver, "wayland") == 0 &&
+            SDL_GetDisplayForWindow(window) != target) {
+            LOG_WARNING(Frontend,
+                        "--display {} was not honored: native Wayland does not let a windowed "
+                        "window pick its output",
+                        display_index);
+        }
     }
     return window;
 }
