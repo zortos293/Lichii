@@ -1084,6 +1084,7 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
             ui->controllerFrame->SetController(emulated_controller);
         }
         emulated_controller->SetNpadStyleIndex(type);
+        UpdateInputDeviceCombobox();
     });
 
     connect(ui->comboDevices, qOverload<int>(&QComboBox::activated), this,
@@ -1238,7 +1239,29 @@ void ConfigureInputPlayer::UpdateInputDeviceCombobox() {
         return;
     }
 
-    const auto devices = emulated_controller->GetMappedDevices();
+    auto devices = emulated_controller->GetMappedDevices();
+    // Mouse buttons mapped next to a Joy-Con pair's controller do not make its device "Any", as
+    // long as the mouse maps no stick: IsInputAcceptable takes only mouse buttons there.
+    const auto mouse_stick = [this] {
+        for (std::size_t i = 0; i < Settings::NativeAnalog::NumAnalogs; ++i) {
+            if (emulated_controller->GetStickParam(i).Get("engine", "") == "mouse") {
+                return true;
+            }
+        }
+        return false;
+    };
+    const bool has_controller =
+        std::any_of(devices.begin(), devices.end(), [](const Common::ParamPackage& device) {
+            const auto engine = device.Get("engine", "");
+            return engine != "keyboard" && engine != "mouse";
+        });
+    if (has_controller &&
+        emulated_controller->GetNpadStyleIndex(true) == Core::HID::NpadStyleIndex::JoyconDual &&
+        !mouse_stick()) {
+        std::erase_if(devices, [](const Common::ParamPackage& device) {
+            return device.Get("engine", "") == "mouse";
+        });
+    }
     UpdateInputDevices();
 
     if (devices.empty()) {
@@ -1907,6 +1930,14 @@ bool ConfigureInputPlayer::IsInputAcceptable(const Common::ParamPackage& params)
     }
 
     if (params.Has("motion")) {
+        return true;
+    }
+
+    // Joy-Con pairs take mouse buttons alongside a controller, so a Joy-Con 2 mouse can brake with
+    // ZL/ZR while the controller handles the rest.
+    if (params.Get("engine", "") == "mouse" && params.Has("button") &&
+        GetControllerTypeFromIndex(ui->comboControllerType->currentIndex()) ==
+            Core::HID::NpadStyleIndex::JoyconDual) {
         return true;
     }
 
