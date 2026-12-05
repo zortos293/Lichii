@@ -194,15 +194,15 @@ void AppendNewerLanded(Keep& keep, const Records& records, DAddr begin, DAddr en
 template <typename Ranges>
 void MergeRanges(Ranges& ranges) {
     std::ranges::sort(ranges);
-    Ranges merged;
+    auto out = ranges.begin();
     for (const auto& range : ranges) {
-        if (!merged.empty() && range.first <= merged.back().second) {
-            merged.back().second = (std::max)(merged.back().second, range.second);
+        if (out != ranges.begin() && range.first <= (out - 1)->second) {
+            (out - 1)->second = (std::max)((out - 1)->second, range.second);
         } else {
-            merged.push_back(range);
+            *out++ = range;
         }
     }
-    ranges = std::move(merged);
+    ranges.erase(out, ranges.end());
 }
 
 } // namespace VideoCommon::WritebackRanges
