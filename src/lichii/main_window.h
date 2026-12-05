@@ -81,6 +81,7 @@ namespace Spotlight {
 class FullscreenHint;
 class InGameBar;
 class InGameMenu;
+class VolumeBlock;
 class StoppingOverlay;
 } // namespace Spotlight
 #ifdef HAS_RESHADE
@@ -664,6 +665,7 @@ private:
     bool frame_gen_generating = false;
     double frame_gen_fps = 0.0;
     QElapsedTimer frame_gen_fps_timer;
+    Spotlight::VolumeBlock* volume_block = nullptr;
     QAbstractSlider* volume_slider = nullptr;
     QTimer status_bar_update_timer;
 
