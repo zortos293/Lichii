@@ -234,6 +234,7 @@ add_executable(tests
     video_core/shader_cache_v2_driver.cpp
     video_core/vulkan_pipeline_binaries.cpp
     video_core/vulkan_buffer_oom.cpp
+    video_core/vulkan_pipeline_cache_data.cpp
     video_core/vk_staging_buffer_entries.cpp
     video_core/vk_staging_buffer_pool.cpp
     video_core/pipeline_layout_cache.cpp
