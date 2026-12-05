@@ -45,6 +45,8 @@
 
 #include "bootmanager.h"
 #include "lichii/bug_report_dialog.h"
+#include "frontend_common/cloud_sync/google_auth.h"
+#include "lichii/cloud_sync_controller.h"
 #include "lichii/game/game_list.h"
 #include "lichii/mod_store/mod_store_dialog.h"
 #include "lichii/nup_dialogs.h"
@@ -112,6 +114,9 @@
 #include <QAbstractButton>
 #include <QActionGroup>
 #include <QCheckBox>
+#include <QDateTime>
+#include <QToolButton>
+#include <QPainter>
 #include <QClipboard>
 #include <QComboBox>
 #include <QDate>
@@ -713,7 +718,10 @@ MainWindow::MainWindow(bool has_broken_vulkan)
                 if (pull && Common::Nextendo::OnlinePlayActive() &&
                     Settings::values.nextendo_sync_profile.GetValue()) {
                     // A game that booted meanwhile reads the profile: write it once the game stops.
+                    // Nor while a cloud sync may be changing the profiles.
                     if (QtCommon::system->IsPoweredOn() ||
+                        FrontendCommon::CloudSync::SyncRunning() ||
+                        (cloud_sync && cloud_sync->Busy()) ||
                         !WriteNextendoProfile(QtCommon::system->GetProfileManager(),
                                               nextendo_profile_user, *pull)) {
                         nextendo_profile_force = true;
@@ -1327,6 +1335,16 @@ void MainWindow::InitializeWidgets() {
     game_list = new GameList(QtCommon::vfs, QtCommon::provider.get(), *play_time_manager,
                              *QtCommon::system, this);
     game_list_placeholder = new GameListPlaceholder(this);
+    launcher_cloud_sync_action = new QAction(this);
+    connect(launcher_cloud_sync_action, &QAction::triggered, this, [this] {
+        if (!FrontendCommon::CloudSync::SignedInSnapshot()) {
+            cloud_sync->SignIn();
+            return;
+        }
+        Settings::values.cloud_sync_enabled.SetValue(true);
+        cloud_sync->SyncAll();
+        UpdateCloudSyncButton();
+    });
     ui->menu_View->removeAction(ui->action_Show_Filter_Bar);
     ui->action_Show_Filter_Bar->setCheckable(false);
     launcher = new Spotlight::Launcher(this, game_list, game_list_placeholder, running_title_bar,
@@ -1340,11 +1358,14 @@ void MainWindow::InitializeWidgets() {
                                         .list = ui->action_Tree_View,
                                         .artwork_size = ui->menuGame_Icon_Size,
                                         .tools = ui->menu_Tools,
+                                        .cloud_sync = launcher_cloud_sync_action,
                                         .multiplayer = ui->menu_Multiplayer,
                                         .help = ui->menu_Help},
                                        content);
     ui->horizontalLayout->addWidget(launcher);
     connect(launcher, &Spotlight::Launcher::RescanRequested, this, &MainWindow::OnGameListRefresh);
+    connect(launcher, &Spotlight::Launcher::MoreMenuAboutToShow, this,
+            &MainWindow::UpdateCloudSyncButton);
     connect(game_list, &GameList::OpenGameModsRequested, this,
             [this](u64 title_id, const std::string& file_name) {
                 QSet<QString> store_toggled;
@@ -1659,6 +1680,19 @@ void MainWindow::InitializeWidgets() {
     firmware_action->setEnabled(false);
     auto* multiplayer = session->addAction(tr("Multiplayer"), multiplayer_state,
                                            &MultiplayerState::OnOpenNetworkRoom);
+    // Cloud sync, beside the network status, with when it last synced.
+    cloud_sync_action = session->addAction(QString{}, this, [this] {
+        if (FrontendCommon::CloudSync::SignedInSnapshot()) {
+            Settings::values.cloud_sync_enabled.SetValue(
+                !Settings::values.cloud_sync_enabled.GetValue());
+            UpdateCloudSyncButton();
+        } else {
+            OnConfigure();
+        }
+    });
+    cloud_sync_now_action = session->addAction(
+        Spotlight::Icon(u"arrow-clockwise", Spotlight::Color::MenuInk, 16),
+        tr("Sync with Google Drive now"), this, [this] { cloud_sync->SyncAll(); });
     tas_action = session->addAction(QString{});
     tas_action->setEnabled(false);
     auto* message = session->addAction(tr("No recent messages"));
@@ -1671,6 +1705,7 @@ void MainWindow::InitializeWidgets() {
         }
     });
     connect(session, &QMenu::aboutToShow, this, [this, multiplayer, performance] {
+        UpdateCloudSyncButton();
         const QString status = multiplayer_state->GetStatusText()->text();
         multiplayer->setText(status.isEmpty() ? tr("Multiplayer") : status);
         multiplayer->setIcon(QIcon(multiplayer_state->GetStatusIcon()->pixmap()));
@@ -2047,6 +2082,28 @@ void MainWindow::ConnectWidgetEvents() {
     connect(game_list, &GameList::GameChosen, this, &MainWindow::OnGameListLoadFile);
     connect(game_list, &GameList::OpenDirectory, this, &MainWindow::OnGameListOpenDirectory);
     connect(game_list, &GameList::OpenFolderRequested, this, &MainWindow::OnGameListOpenFolder);
+    cloud_sync = new CloudSyncController(this);
+    cloud_sync->SetTitleSource([this] {
+        std::vector<FrontendCommon::CloudSync::Title> titles;
+        for (const auto& [program_id, name] : game_list->GameTitles()) {
+            titles.push_back({program_id, name.toStdString()});
+        }
+        return titles;
+    });
+    connect(cloud_sync, &CloudSyncController::StatusMessage, this,
+            [this](const QString& message) { statusBar()->showMessage(message, 15000); });
+    connect(cloud_sync, &CloudSyncController::SettingsChanged, this, &MainWindow::OnSaveConfig);
+    // A Nextendo profile pulled during the sync was left for now.
+    connect(cloud_sync, &CloudSyncController::BusyChanged, this, [this](bool busy) {
+        UpdateCloudSyncButton();
+        if (!busy) {
+            SyncNextendoProfile(false);
+        }
+    });
+    connect(game_list, &GameList::SyncSaveRequested, this,
+            [this](u64 program_id, const QString& title) {
+                cloud_sync->SyncTitle({program_id, title.toStdString()});
+            });
     connect(game_list, &GameList::OpenTransferableShaderCacheRequested, this,
             [this](u64 program_id) { QtCommon::Path::OpenShaderCache(program_id, this); });
     connect(game_list, &GameList::RemoveInstalledEntryRequested, this,
@@ -2857,6 +2914,10 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         boot_in_progress = false;
         LOG_INFO(Frontend, "Launch finished: elapsed_ms={} running={}", boot_timer.elapsed(),
                  emulation_running);
+        if (!emulation_running && cloud_sync_title) {
+            cloud_sync->GuestStopped(*cloud_sync_title, false);
+            cloud_sync_title.reset();
+        }
         if (!emulation_running && !close_pending) {
             game_list->SetScanEnabled(true);
             game_list->PopulateAsync(UISettings::values.game_dirs);
@@ -2920,6 +2981,22 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     PrepareShaderPrecache(title_id, std::filesystem::path{filename.toStdU16String()});
     speed_limit_before_hotkeys.reset();
     Settings::LogSettings();
+
+    // No cloud sync touches the title (or, while it runs, the profiles) from here on; the saves
+    // changed on Drive come in first. A cancelled or failed pull still boots. Before the user
+    // picker, which reads the profiles a sync may be changing.
+    {
+        std::string name = QtCommon::Game::ReadCustomTitle(title_id);
+        if (name.empty() && loader) {
+            loader->ReadTitle(name);
+        }
+        cloud_sync_title = FrontendCommon::CloudSync::Title{
+            title_id, name.empty() ? fmt::format("{:016X}", title_id) : name};
+        cloud_sync->PrepareBoot(*cloud_sync_title);
+        if (close_pending) {
+            return;
+        }
+    }
 
     if (!params.preselected_user_parameters.empty()) {
         const auto uid = Service::AM::ReadPreselectedUser(params.preselected_user_parameters.back());
@@ -3452,6 +3529,10 @@ void MainWindow::OnEmulationStopped() {
     emulation_running = false;
     update_input_timer.setInterval(idle_input_update_timeout);
     nextendo_version_check.reset();
+    if (cloud_sync_title) {
+        cloud_sync->GuestStopped(*cloud_sync_title, true);
+        cloud_sync_title.reset();
+    }
 
     nextendo_social_timer.stop();
     if (Common::Nextendo::OnlinePlayActive()) {
@@ -6923,6 +7004,7 @@ void MainWindow::SyncNextendoProfile(bool force) {
     nextendo_profile_force |= force;
     if (!Common::Nextendo::OnlinePlayActive() ||
         !Settings::values.nextendo_sync_profile.GetValue() || QtCommon::system->IsPoweredOn() ||
+        FrontendCommon::CloudSync::SyncRunning() || (cloud_sync && cloud_sync->Busy()) ||
         nextendo_profile_watcher.isRunning()) {
         return;
     }
@@ -7555,6 +7637,58 @@ void MainWindow::UpdateStatusButtons() {
 #ifdef HAS_RESHADE
     UpdatePostShaderText();
 #endif
+    UpdateCloudSyncButton();
+}
+
+void MainWindow::UpdateCloudSyncButton() {
+    namespace CloudSync = FrontendCommon::CloudSync;
+    const bool signed_in = CloudSync::SignedInSnapshot();
+    const bool active = Settings::values.cloud_sync_enabled.GetValue() && signed_in;
+    const bool busy = cloud_sync && cloud_sync->Busy();
+
+    // The menu's own ink when off or signed out, the info blue when sync is on.
+    const QIcon icon = Spotlight::Icon(
+        u"cloud-arrow-down", active ? Spotlight::Color::Info : Spotlight::Color::MenuInk, 16);
+    cloud_sync_action->setIcon(icon);
+    launcher_cloud_sync_action->setIcon(icon);
+    launcher_cloud_sync_action->setEnabled(cloud_sync && !busy);
+    cloud_sync_now_action->setVisible(active);
+    cloud_sync_now_action->setEnabled(cloud_sync && !busy);
+
+    if (!active) {
+        const QString status = signed_in ? tr("Google Drive sync is off")
+                                         : tr("Not signed in to Google Drive");
+        cloud_sync_action->setText(status);
+        cloud_sync_action->setToolTip(signed_in ? tr("Click to turn it on.")
+                                                : tr("Click to set up cloud sync."));
+        launcher_cloud_sync_action->setText(status);
+        launcher_cloud_sync_action->setToolTip(signed_in ? tr("Click to turn it on and sync now.")
+                                                         : tr("Click to sign in."));
+        return;
+    }
+    QString status;
+    if (busy) {
+        status = tr("Syncing with Google Drive...");
+    } else if (const auto last = CloudSync::LastSyncTime(); !last) {
+        status = tr("Not synced with Google Drive yet");
+    } else {
+        const s64 ago = std::max<s64>(QDateTime::currentSecsSinceEpoch() - *last, 0);
+        QString when;
+        if (ago < 60) {
+            when = tr("just now");
+        } else if (ago < 60 * 60) {
+            when = tr("%1m ago", "minutes since the last cloud sync").arg(ago / 60);
+        } else if (ago < 24 * 60 * 60) {
+            when = tr("%1h ago", "hours since the last cloud sync").arg(ago / (60 * 60));
+        } else {
+            when = tr("%1d ago", "days since the last cloud sync").arg(ago / (24 * 60 * 60));
+        }
+        status = tr("Synced with Google Drive %1").arg(when);
+    }
+    cloud_sync_action->setText(status);
+    cloud_sync_action->setToolTip(tr("Click to turn sync off."));
+    launcher_cloud_sync_action->setText(status);
+    launcher_cloud_sync_action->setToolTip(tr("Click to sync now."));
 }
 
 // TODO(crueter): Use this for game list stuff
@@ -7772,6 +7906,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
         return;
     }
     LOG_INFO(Frontend, "Closing frontend after emulation cleanup");
+    cloud_sync->Shutdown();
 
     UpdateUISettings();
     game_list->SaveInterfaceLayout();
