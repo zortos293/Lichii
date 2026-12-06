@@ -18,11 +18,62 @@ EXE_NAME = "lichii.exe" if IS_WINDOWS else "lichii"
 CONFIG_ENV = "EDEN_APPDATA_ROAMING" if IS_WINDOWS else "XDG_CONFIG_HOME"
 
 
+def _split_windows_command_line(command):
+    """Split a Windows command line following CommandLineToArgvW quoting rules."""
+    args = []
+    current = []
+    in_quotes = False
+    token_started = False
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if ch in (" ", "\t") and not in_quotes:
+            if token_started:
+                args.append("".join(current))
+                current = []
+                token_started = False
+            i += 1
+            continue
+        token_started = True
+        if ch == "\\":
+            bs = 0
+            while i < n and command[i] == "\\":
+                bs += 1
+                i += 1
+            if i < n and command[i] == '"':
+                current.append("\\" * (bs // 2))
+                if bs % 2 == 1:
+                    current.append('"')
+                else:
+                    in_quotes = not in_quotes
+                i += 1
+            else:
+                current.append("\\" * bs)
+        elif ch == '"':
+            if in_quotes and i + 1 < n and command[i + 1] == '"':
+                current.append('"')
+                i += 2
+            else:
+                in_quotes = not in_quotes
+                i += 1
+        else:
+            current.append(ch)
+            i += 1
+    if token_started:
+        args.append("".join(current))
+    return args
+
+
 def resolve_cxx(cxx_env=None, *, is_windows=IS_WINDOWS):
     if cxx_env:
         if os.path.isfile(cxx_env) or shutil.which(cxx_env):
             return [cxx_env]
-        parts = [part.strip('"') for part in shlex.split(cxx_env, posix=not is_windows)]
+        parts = (
+            _split_windows_command_line(cxx_env)
+            if is_windows
+            else shlex.split(cxx_env, posix=True)
+        )
         return parts if parts else [cxx_env]
     found = next((name for name in ("c++", "clang++", "g++") if shutil.which(name)), None)
     if not found:
@@ -45,6 +96,22 @@ class CxxResolution(unittest.TestCase):
             spaced.write_text("", encoding="utf-8")
             self.assertEqual(resolve_cxx("ccache clang++"), ["ccache", "clang++"])
             self.assertEqual(resolve_cxx(f'"{spaced}" c++'), [str(spaced), "c++"])
+
+    def test_windows_embedded_quoted_argument_with_spaces(self):
+        self.assertEqual(
+            resolve_cxx(r'clang++ --sysroot="C:\SDK Root"', is_windows=True),
+            ["clang++", r"--sysroot=C:\SDK Root"],
+        )
+        self.assertEqual(
+            resolve_cxx(r'"C:\Compiler Dir\clang++.exe" c++', is_windows=True),
+            [r"C:\Compiler Dir\clang++.exe", "c++"],
+        )
+
+    def test_posix_preserves_literal_double_quotes(self):
+        self.assertEqual(
+            resolve_cxx("""clang++ '-DPROBE_LABEL="nx2"'""", is_windows=False),
+            ["clang++", '-DPROBE_LABEL="nx2"'],
+        )
 
 
 class SwitchDiscovery(unittest.TestCase):
