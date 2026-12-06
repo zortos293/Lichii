@@ -5,6 +5,11 @@
 #include "hid_core/hid_core.h"
 #include "lichii/util/controller_navigation.h"
 
+namespace {
+// The handheld's record in Settings::values.players.
+constexpr std::size_t HandheldRecord = 8;
+} // namespace
+
 ControllerNavigation::ControllerNavigation(Core::HID::HIDCore& hid_core, QWidget* parent) {
     player1_controller = hid_core.GetEmulatedController(Core::HID::NpadIdType::Player1);
     handheld_controller = hid_core.GetEmulatedController(Core::HID::NpadIdType::Handheld);
@@ -27,6 +32,23 @@ void ControllerNavigation::UnloadController() {
         handheld_controller->DeleteCallback(handheld_callback_key);
         is_controller_set = false;
     }
+}
+
+void ControllerNavigation::SetConnectedOnly(bool connected_only_) {
+    connected_only = connected_only_;
+}
+
+bool ControllerNavigation::ReadsPlayer1() const {
+    return !connected_only || Settings::values.players.GetValue()[0].connected;
+}
+
+bool ControllerNavigation::ReadsHandheld(bool sticks) const {
+    if (connected_only) {
+        return Settings::values.players.GetValue()[HandheldRecord].connected;
+    }
+    // A disconnected handheld still reads its mapping: its sticks count only while it is
+    // connected. Its buttons always counted.
+    return !sticks || handheld_controller->IsConnected();
 }
 
 void ControllerNavigation::TriggerButton(Settings::NativeButton::Values native_button,
@@ -53,12 +75,17 @@ void ControllerNavigation::ControllerUpdateEvent(Core::HID::ControllerTriggerTyp
 }
 
 void ControllerNavigation::ControllerUpdateButton() {
-    const auto controller_type = player1_controller->GetNpadStyleIndex();
+    const bool player1 = ReadsPlayer1();
+    const bool handheld = ReadsHandheld(false);
+    // Player 1 playing on the handheld moves as the handheld does.
+    const auto controller_type = (player1 || !handheld ? player1_controller : handheld_controller)
+                                     ->GetNpadStyleIndex();
     const auto& player1_buttons = player1_controller->GetButtonsValues();
     const auto& handheld_buttons = handheld_controller->GetButtonsValues();
 
     for (std::size_t i = 0; i < player1_buttons.size(); ++i) {
-        const bool button = player1_buttons[i].value || handheld_buttons[i].value;
+        const bool button =
+            (player1 && player1_buttons[i].value) || (handheld && handheld_buttons[i].value);
         // Trigger only once
         button_values[i].locked = button == button_values[i].value;
         button_values[i].value = button;
@@ -90,21 +117,31 @@ void ControllerNavigation::ControllerUpdateButton() {
 }
 
 void ControllerNavigation::ControllerUpdateStick() {
-    const auto controller_type = player1_controller->GetNpadStyleIndex();
+    const bool player1 = ReadsPlayer1();
+    const bool handheld = ReadsHandheld(true);
+    const auto controller_type = (player1 || !handheld ? player1_controller : handheld_controller)
+                                     ->GetNpadStyleIndex();
     const auto& player1_sticks = player1_controller->GetSticksValues();
-    const auto& handheld_sticks = player1_controller->GetSticksValues();
+    const auto& handheld_sticks = handheld_controller->GetSticksValues();
+    // Only the stick that navigates for this controller: the other one moving or letting go
+    // doesn't repeat a held direction.
+    const std::size_t navigating = controller_type == Core::HID::NpadStyleIndex::JoyconRight
+                                       ? Settings::NativeAnalog::RStick
+                                       : Settings::NativeAnalog::LStick;
     bool update = false;
 
     for (std::size_t i = 0; i < player1_sticks.size(); ++i) {
         const Common::Input::StickStatus stick{
-            .left = player1_sticks[i].left || handheld_sticks[i].left,
-            .right = player1_sticks[i].right || handheld_sticks[i].right,
-            .up = player1_sticks[i].up || handheld_sticks[i].up,
-            .down = player1_sticks[i].down || handheld_sticks[i].down,
+            .left = (player1 && player1_sticks[i].left) || (handheld && handheld_sticks[i].left),
+            .right =
+                (player1 && player1_sticks[i].right) || (handheld && handheld_sticks[i].right),
+            .up = (player1 && player1_sticks[i].up) || (handheld && handheld_sticks[i].up),
+            .down = (player1 && player1_sticks[i].down) || (handheld && handheld_sticks[i].down),
         };
         // Trigger only once
-        if (stick.down != stick_values[i].down || stick.left != stick_values[i].left ||
-            stick.right != stick_values[i].right || stick.up != stick_values[i].up) {
+        if (i == navigating &&
+            (stick.down != stick_values[i].down || stick.left != stick_values[i].left ||
+             stick.right != stick_values[i].right || stick.up != stick_values[i].up)) {
             update = true;
         }
         stick_values[i] = stick;

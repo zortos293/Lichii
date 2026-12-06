@@ -102,6 +102,12 @@ public:
         return std::exchange(archive_icon, std::nullopt);
     }
 
+    /// The moving copy of that icon for the Channel tiles (empty: none), set once the game file
+    /// has the icon.
+    std::optional<QString> TakeArchiveMovingIcon() {
+        return std::exchange(archive_moving_icon, std::nullopt);
+    }
+
     /// The user asked to edit the title and icon stored in the game file.
     bool ArchiveEditRequested() const {
         return archive_edit_requested;
@@ -136,6 +142,7 @@ private:
     /// Shown on the Artwork page: a warning when detection finds nothing, an error when saving
     /// fails.
     void ShowArtworkProblem(const QString& text, bool error);
+    void UpdateBannerPreview();
     void UpdateModsSummary();
     void UpdateSpotlightIdentity();
 
@@ -170,6 +177,8 @@ private:
     std::optional<QString> renamed_title;
     bool title_changed{false};
     QImage pending_custom_icon;
+    QString pending_moving_icon; // A GIF picked as the icon: it moves on the Channel tiles.
+    std::optional<QString> archive_moving_icon;
     /// The game's own icon, shown again when the custom artwork is removed.
     QPixmap file_icon;
     bool has_custom_icon{false};
@@ -185,6 +194,7 @@ private:
     QLabel* game_banner_version = nullptr;
     int artwork_category = -1;
     QLabel* artwork_image = nullptr;
+    QLabel* banner_image = nullptr;
     QLabel* info_image = nullptr;
     QWidget* artwork_detecting = nullptr;
     QWidget* artwork_problem = nullptr;

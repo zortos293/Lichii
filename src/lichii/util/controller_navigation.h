@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include <QKeyEvent>
 #include <QObject>
 
@@ -26,6 +28,10 @@ public:
     /// Disables events from the emulated controller
     void UnloadController();
 
+    /// Reads player 1's and the handheld's controllers only while their records in
+    /// Settings::values.players are connected. Off by default: both are read whatever their state.
+    void SetConnectedOnly(bool connected_only_);
+
 signals:
     void TriggerKeyboardEvent(Qt::Key key);
 
@@ -37,12 +43,16 @@ private:
 
     void ControllerUpdateStick();
 
+    bool ReadsPlayer1() const;
+    bool ReadsHandheld(bool sticks) const;
+
     Core::HID::ButtonValues button_values{};
     Core::HID::SticksValues stick_values{};
 
     int player1_callback_key{};
     int handheld_callback_key{};
     bool is_controller_set{};
+    std::atomic<bool> connected_only{false};
     mutable std::mutex mutex;
     Core::HID::EmulatedController* player1_controller;
     Core::HID::EmulatedController* handheld_controller;
