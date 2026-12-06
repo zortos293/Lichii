@@ -1599,7 +1599,7 @@ void MainWindow::InitializeWidgets() {
 
     auto* audio = make_submenu(quick_controls, tr("Audio"), u"speaker-high");
     auto* slider_action = new QWidgetAction(audio);
-    auto* volume_block = new Spotlight::VolumeBlock(audio);
+    volume_block = new Spotlight::VolumeBlock(audio);
     volume_slider = volume_block->Track();
     slider_action->setDefaultWidget(volume_block);
     audio->addAction(slider_action);
@@ -7537,8 +7537,7 @@ void MainWindow::UpdateFrameGenButton() {
 void MainWindow::UpdateVolumeUI() {
     const int value = Settings::values.volume.GetValue();
     const bool muted = Settings::values.audio_muted.GetValue();
-    const QSignalBlocker blocker(volume_slider);
-    volume_slider->setValue(value);
+    volume_block->SetVolume(value);
     mute_action->setText(muted ? tr("Unmute") : tr("Mute"));
     mute_action->setChecked(muted);
     ingame_menu->SetVolume(value, muted);

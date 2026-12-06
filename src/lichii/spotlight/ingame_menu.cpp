@@ -18,9 +18,13 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSignalBlocker>
+#include <QSpinBox>
+#include <QStackedWidget>
 #include <QVBoxLayout>
 #include <QWidgetAction>
 
+#include "lichii/configuration/shared_widget.h"
+#include "lichii/spotlight/settings_page.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
 
@@ -387,6 +391,7 @@ public:
         setFocusPolicy(Qt::TabFocus);
         setCursor(Qt::PointingHandCursor);
         setAccessibleName(InGameMenu::tr("Volume"));
+        setObjectName(QStringLiteral("volume_track"));
     }
 
 protected:
@@ -428,6 +433,22 @@ private:
 
     int knob;
 };
+
+QWidget* MakeVolumeValueField(QAbstractSlider* track, QSpinBox*& value, QWidget* parent) {
+    value = new QSpinBox(parent);
+    value->setRange(0, 200);
+    value->setSuffix(QStringLiteral("%"));
+    value->setAccessibleName(InGameMenu::tr("Volume"));
+    value->setObjectName(QStringLiteral("volume_value_source"));
+    ConfigurationShared::LinkSliderToSpinBox(
+        track, value, {}, {}, ConfigurationShared::SliderBindingInitialSource::Slider);
+    auto* field = SettingsPage::BindSpin(value, false, Qt::AlignRight);
+    value->hide();
+    field->setObjectName(QStringLiteral("volume_value_field"));
+    field->setAccessibleName(value->accessibleName());
+    field->setFixedWidth(80);
+    return field;
+}
 
 } // namespace
 
@@ -487,22 +508,33 @@ public:
         auto* plus = new GlyphButton(QStringLiteral("+"), InGameMenu::tr("Volume up"), this);
         connect(plus, &QAbstractButton::clicked, increase, &QAction::trigger);
         layout->addWidget(plus);
-        value = Label({}, Font(13, 600), Color::Text(), this);
-        value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        value->setFixedWidth(44);
-        layout->addWidget(value);
+        value_field = MakeVolumeValueField(track, value, this);
+        auto* muted = Label(InGameMenu::tr("Muted"), Font(13, 600), Color::Text(), this);
+        muted->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        muted_field = muted;
+        value_display = new QStackedWidget(this);
+        value_display->setObjectName(QStringLiteral("volume_value_display"));
+        value_display->setFixedWidth(80);
+        value_display->addWidget(value_field);
+        value_display->addWidget(muted_field);
+        value_display->setCurrentWidget(value_field);
+        layout->addWidget(value_display);
     }
 
     void Set(int volume, bool muted) {
         const QSignalBlocker blocker(track);
         track->setValue(volume);
-        value->setText(muted ? InGameMenu::tr("Muted") : InGameMenu::tr("%1%").arg(volume));
+        value->setValue(volume);
+        value_display->setCurrentWidget(muted ? muted_field : value_field);
     }
 
     VolumeTrack* track;
 
 private:
-    QLabel* value;
+    QSpinBox* value = nullptr;
+    QWidget* value_field = nullptr;
+    QWidget* muted_field = nullptr;
+    QStackedWidget* value_display = nullptr;
 };
 
 namespace {
@@ -657,18 +689,29 @@ private:
     QPixmap image;
 };
 
-VolumeBlock::VolumeBlock(QWidget* parent) : QWidget(parent), track(new VolumeTrack(252, 18, this)) {
+VolumeBlock::VolumeBlock(QWidget* parent)
+    : QWidget(parent), track(new VolumeTrack(216, 18, this)), value(nullptr) {
     setStyleSheet(QStringLiteral("QWidget { background: transparent; }"));
-    track->move(12, 30);
-    connect(track, &QAbstractSlider::valueChanged, this, qOverload<>(&QWidget::update));
+    auto* field = MakeVolumeValueField(track, value, this);
+    auto* row = new QHBoxLayout(this);
+    row->setContentsMargins(12, 24, 12, 8);
+    row->setSpacing(12);
+    row->addWidget(track, 0, Qt::AlignVCenter);
+    row->addWidget(field);
 }
 
 QAbstractSlider* VolumeBlock::Track() const {
     return track;
 }
 
+void VolumeBlock::SetVolume(int volume) {
+    const QSignalBlocker blocker(track);
+    track->setValue(volume);
+    value->setValue(volume);
+}
+
 QSize VolumeBlock::sizeHint() const {
-    return {12 + 252 + 12 + 44 + 12, 56};
+    return layout()->sizeHint();
 }
 
 void VolumeBlock::paintEvent(QPaintEvent*) {
@@ -679,10 +722,6 @@ void VolumeBlock::paintEvent(QPaintEvent*) {
     painter.setPen(Color::TextMuted());
     painter.drawText(QRect{12, 8, width() - 24, 15}, Qt::AlignVCenter,
                      InGameMenu::tr("Volume").toUpper());
-    painter.setFont(Font(13, 600));
-    painter.setPen(Color::Text());
-    painter.drawText(QRect{12 + 252 + 12, 30, 44, 18}, Qt::AlignRight | Qt::AlignVCenter,
-                     InGameMenu::tr("%1%").arg(track->value()));
 }
 
 InGameMenu::InGameMenu(const Actions& actions, QWidget* parent)

@@ -13,6 +13,7 @@ class QAbstractSlider;
 class QAction;
 class QLabel;
 class QMenu;
+class QSpinBox;
 class QScrollArea;
 
 namespace Spotlight {
@@ -62,6 +63,7 @@ class VolumeBlock final : public QWidget {
 public:
     explicit VolumeBlock(QWidget* parent);
     QAbstractSlider* Track() const;
+    void SetVolume(int volume);
     QSize sizeHint() const override;
 
 protected:
@@ -69,6 +71,7 @@ protected:
 
 private:
     QAbstractSlider* track;
+    QSpinBox* value;
 };
 
 class InGameMenu final : public QWidget {

@@ -37,6 +37,7 @@
 #include <QScopedValueRollback>
 #include <QSignalBlocker>
 #include <QSlider>
+#include <QSpinBox>
 #include <QStackedWidget>
 #include <QStandardItemModel>
 #include <QTabWidget>
@@ -2014,34 +2015,28 @@ void ConfigureDialog::BuildGeneral(int general, int library, int controls) {
     background_tone->setSingleStep(5);
     background_tone->setPageStep(25);
     background_tone->setValue(UISettings::values.background_tone.GetValue() * tone_sign);
-    auto* tone_value = SettingsPage::Text({}, 13, 600);
-    tone_value->setMinimumWidth(52);
-    tone_value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    const auto show_tone = [tone_value](int value) {
-        tone_value->setText(value == 0  ? tr("Default")
-                            : value > 0 ? QStringLiteral("+%1").arg(value)
-                                        : QStringLiteral("\u2212%1").arg(-value));
-    };
-    show_tone(background_tone->value());
+    auto* tone_value = new QSpinBox(this);
+    tone_value->setRange(background_tone->minimum(), background_tone->maximum());
+    tone_value->setSingleStep(background_tone->singleStep());
+    tone_value->setAccessibleName(tr("Background brightness"));
+    tone_value->setToolTip(tr("0 uses the default look."));
+    ConfigurationShared::LinkSliderToSpinBox(
+        background_tone, tone_value, {}, {},
+        ConfigurationShared::SliderBindingInitialSource::Slider);
+    auto* tone_control = SettingsPage::BindSlider(background_tone, tone_value);
+    tone_control->setToolTip(tone_value->toolTip());
+    tone_value->hide();
     auto* preview = new QTimer(background_tone);
     preview->setSingleShot(true);
     preview->setInterval(50);
     connect(preview, &QTimer::timeout, this, &ConfigureDialog::BackgroundTonePreviewed);
     connect(background_tone, &QSlider::valueChanged, this,
-            [show_tone, preview, tone_sign](int value) {
-                show_tone(value);
+            [preview, tone_sign](int value) {
                 Spotlight::SetBackgroundTone(value * tone_sign);
                 if (!preview->isActive()) {
                     preview->start();
                 }
             });
-    auto* tone_control = new QWidget;
-    tone_control->setProperty("spotlightTransparent", true);
-    auto* tone_layout = new QHBoxLayout(tone_control);
-    tone_layout->setContentsMargins(0, 0, 0, 0);
-    tone_layout->setSpacing(6);
-    tone_layout->addWidget(SettingsPage::BindSlider(background_tone));
-    tone_layout->addWidget(tone_value);
     SettingsPage::AddRow(look_rows, tr("Background brightness"),
                          tr("Lift the dark look towards grey, or soften the light look's white"),
                          QStringLiteral("sun"), Tints::Gold(), tone_control);
@@ -2244,7 +2239,7 @@ void ConfigureDialog::BuildGraphics(int graphics) {
             line_layout->setSpacing(14);
             line_layout->addWidget(SettingsPage::Text(tr("RCAS sharpness"), 12, 500, true));
             auto* slider = SettingsPage::BindSetting(sharpness);
-            slider->setFixedWidth(240);
+            slider->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
             line_layout->addWidget(slider);
             line_layout->addStretch();
             new VisibilityFollower(sharpness, line);
@@ -2348,9 +2343,6 @@ void ConfigureDialog::BuildControls(int category, int shortcuts) {
     vibration_strength.clear();
     const auto player_vibration = [](const Settings::PlayerInput& player) {
         return player.vibration_enabled ? player.vibration_strength : 0;
-    };
-    const auto vibration_text = [](int value) {
-        return value == 0 ? tr("Off") : tr("%1%").arg(value);
     };
     QList<QSlider*> vibration_sliders;
     const auto configure_pair = [](QGroupBox* group, QPushButton* configure) {
@@ -2474,16 +2466,17 @@ void ConfigureDialog::BuildControls(int category, int shortcuts) {
         slider->setRange(0, 150);
         slider->setValue(vibration_strength[i]);
         vibration_sliders.append(slider);
-        auto* strength = SettingsPage::Text(vibration_text(slider->value()), 13, 600);
-        strength->setMinimumWidth(44);
-        strength->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        connect(slider, &QSlider::valueChanged, strength,
-                [this, i, strength, vibration_text](int value) {
-                    vibration_strength[i] = value;
-                    strength->setText(vibration_text(value));
-                });
-        vibration_layout->addWidget(SettingsPage::BindSlider(slider));
-        vibration_layout->addWidget(strength);
+        auto* strength = new QSpinBox(vibration);
+        strength->setRange(0, 150);
+        strength->setSuffix(QStringLiteral("%"));
+        strength->setSpecialValueText(tr("Off"));
+        strength->setAccessibleName(tr("Vibration strength"));
+        ConfigurationShared::LinkSliderToSpinBox(slider, strength);
+        connect(slider, &QSlider::valueChanged, this,
+                [this, i](int value) { vibration_strength[i] = value; });
+        auto* strength_control = SettingsPage::BindSlider(slider, strength);
+        strength->hide();
+        vibration_layout->addWidget(strength_control);
         SettingsPage::AddRow(rows, tr("Vibration"), tr("Rumble strength for this player"),
                              QStringLiteral("vibrate"), Tints::Gold(), vibration);
         player_pages->addWidget(card);
@@ -2622,6 +2615,8 @@ void ConfigureDialog::BuildMicrophone(int category, ConfigureMicrophone* microph
     auto* mic_devices = microphone->findChild<QComboBox*>(QStringLiteral("microphone_device"));
     auto* refresh = microphone->findChild<QPushButton*>(QStringLiteral("microphone_refresh"));
     auto* volume = microphone->findChild<QSlider*>(QStringLiteral("microphone_volume"));
+    auto* volume_value =
+        microphone->findChild<QSpinBox*>(QStringLiteral("microphone_volume_value"));
     auto* level = microphone->findChild<QProgressBar*>(QStringLiteral("microphone_level"));
     auto* test = microphone->findChild<QPushButton*>(QStringLiteral("microphone_test"));
     auto* status = microphone->findChild<QLabel*>(QStringLiteral("microphone_status"));
@@ -2641,17 +2636,7 @@ void ConfigureDialog::BuildMicrophone(int category, ConfigureMicrophone* microph
     SettingsPage::AddRow(rows, tr("Input device"), tr("The microphone games hear"),
                          QStringLiteral("record"), Tints::Blue(), device_control);
 
-    auto* volume_control = new QWidget;
-    auto* volume_layout = new QHBoxLayout(volume_control);
-    volume_layout->setContentsMargins(0, 0, 0, 0);
-    volume_layout->setSpacing(10);
-    volume_layout->addWidget(SettingsPage::BindSlider(volume));
-    auto* volume_value = SettingsPage::Text(tr("%1%").arg(volume->value()), 13, 600);
-    volume_value->setMinimumWidth(44);
-    volume_value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    connect(volume, &QSlider::valueChanged, volume_value,
-            [volume_value](int value) { volume_value->setText(tr("%1%").arg(value)); });
-    volume_layout->addWidget(volume_value);
+    auto* volume_control = SettingsPage::BindSlider(volume, volume_value);
     SettingsPage::AddRow(rows, tr("Microphone volume"), tr("Gain applied to the input"),
                          QStringLiteral("speaker-high"), Tints::Blue(), volume_control);
 
