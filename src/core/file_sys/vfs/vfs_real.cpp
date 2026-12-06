@@ -97,6 +97,9 @@ RealVfsFilesystem::~RealVfsFilesystem() {
     // stays valid until the last file referencing it is gone. Mark the
     // filesystem as gone so outstanding files stop mutating the reference
     // lists, cache and observers during teardown (see Lichii #1673).
+    // Taken so a file operation that is mid-call into this object finishes
+    // before teardown continues, and later ones see alive == false.
+    std::scoped_lock lk{state->list_lock};
     state->alive.store(false);
 }
 
@@ -196,37 +199,38 @@ VirtualFile RealVfsFilesystem::MoveFile(std::string_view old_path_, std::string_
     const auto old_path = FS::SanitizePath(old_path_, FS::DirectorySeparator::PlatformDefault);
     const auto new_path = FS::SanitizePath(new_path_, FS::DirectorySeparator::PlatformDefault);
     std::scoped_lock lk{state->list_lock};
-    if (!RenameFileLocked(old_path, new_path)) {
+    if (!RenameFileLocked(*state, old_path, new_path)) {
         return nullptr;
     }
     return OpenFileLocked(new_path, {}, OpenMode::ReadWrite);
 }
 
-bool RealVfsFilesystem::RenameFileLocked(const std::string& old_path, const std::string& new_path) {
+bool RealVfsFilesystem::RenameFileLocked(RealVfsSharedState& state, const std::string& old_path,
+                                         const std::string& new_path) {
     if (old_path == new_path) {
         return false;
     }
-    const auto source = state->cache.find(old_path);
+    const auto source = state.cache.find(old_path);
 #ifdef _WIN32
-    if (source != state->cache.end()) {
-        CloseReferenceLocked(*state, *source->second.reference);
+    if (source != state.cache.end()) {
+        CloseReferenceLocked(state, *source->second.reference);
     }
 #endif
     if (!FS::RenameFile(old_path, new_path)) {
         return false;
     }
 
-    if (auto destination = state->cache.find(new_path); destination != state->cache.end()) {
-        DetachReferenceLocked(*state, destination);
+    if (auto destination = state.cache.find(new_path); destination != state.cache.end()) {
+        DetachReferenceLocked(state, destination);
     }
-    if (source != state->cache.end()) {
+    if (source != state.cache.end()) {
 #ifndef _WIN32
-        CloseReferenceLocked(*state, *source->second.reference);
+        CloseReferenceLocked(state, *source->second.reference);
 #endif
-        auto entry = state->cache.extract(source);
+        auto entry = state.cache.extract(source);
         entry.key() = new_path;
         entry.mapped().reference->path = new_path;
-        state->cache.insert(std::move(entry));
+        state.cache.insert(std::move(entry));
     }
     return true;
 }
@@ -450,17 +454,16 @@ bool RealVfsFile::Resize(std::size_t new_size) {
 }
 
 VirtualDir RealVfsFile::GetContainingDirectory() const {
-    std::string parent;
-    {
-        std::scoped_lock lk{state->list_lock};
-        // The owning filesystem is gone: there is nothing left to open the
-        // directory with.
-        if (!state->alive.load()) {
-            return nullptr;
-        }
-        parent = FS::GetParentPath(reference->path);
+    // The lock stays held across OpenDirectory: the filesystem destructor takes
+    // it before marking the state dead, so the owner cannot go away mid-call.
+    // OpenDirectory does not take list_lock itself.
+    std::scoped_lock lk{state->list_lock};
+    // The owning filesystem is gone: there is nothing left to open the
+    // directory with.
+    if (!state->alive.load()) {
+        return nullptr;
     }
-    return base.OpenDirectory(parent, perms);
+    return base.OpenDirectory(FS::GetParentPath(reference->path), perms);
 }
 
 bool RealVfsFile::IsWritable() const {
@@ -515,7 +518,7 @@ bool RealVfsFile::Rename(std::string_view name) {
     const auto& path = reference->path;
     const auto new_path = FS::SanitizePath(FS::GetParentPath(path) + '/' + std::string(name),
                                            FS::DirectorySeparator::PlatformDefault);
-    return base.RenameFileLocked(path, new_path);
+    return RealVfsFilesystem::RenameFileLocked(*state, path, new_path);
 }
 
 // TODO(DarkLordZach): MSVC would not let me combine the following two functions using 'if

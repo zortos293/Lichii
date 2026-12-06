@@ -3,6 +3,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -342,4 +343,57 @@ TEST_CASE("RealVfsFilesystem still evicts its least recently used handle", "[cor
     CHECK(b->ReadByte(0) == u8{'b'}); // evicts a's handle
     CHECK(a->ReadByte(0) == u8{'a'}); // reopens a, evicting b
     CHECK(b->ReadByte(0) == u8{'b'});
+}
+
+namespace {
+
+// Runs `operation` on one thread against a file whose filesystem is destroyed on the
+// calling thread at the same moment, many times over. Before the owner-touching paths
+// were synchronized with the destructor this was a heap-use-after-free under ASan.
+template <typename Operation>
+void RaceOperationAgainstTeardown(const char* prefix, Operation operation) {
+    const Tests::TempDir temp{prefix};
+    for (int round = 0; round < 300; ++round) {
+        const auto path = Common::FS::PathToUTF8String(temp / "race.txt");
+        auto real_fs = std::make_unique<FileSys::RealVfsFilesystem>();
+        {
+            const auto seed = real_fs->CreateFile(path, FileSys::OpenMode::ReadWrite);
+            REQUIRE(seed);
+        }
+        FileSys::VirtualFile file = real_fs->OpenFile(path, FileSys::OpenMode::ReadWrite);
+        REQUIRE(file != nullptr);
+
+        std::atomic<bool> go{false};
+        std::thread worker([&] {
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (int i = 0; i < 2000; ++i) {
+                operation(*file);
+            }
+        });
+        go.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::microseconds(round % 40));
+        real_fs.reset();
+        worker.join();
+    }
+}
+
+} // Anonymous namespace
+
+TEST_CASE("RealVfsFile::Rename racing filesystem teardown stays defined", "[core][vfs]") {
+    // Rename only touches the shared state, so it may succeed (filesystem still alive) or
+    // fail (torn down), but never touches the destroyed owner.
+    RaceOperationAgainstTeardown("lichii-vfs-rename-race", [](FileSys::VfsFile& file) {
+        (void)file.Rename("race.txt");
+    });
+    SUCCEED("rename raced teardown safely");
+}
+
+TEST_CASE("RealVfsFile::GetContainingDirectory racing filesystem teardown stays defined",
+          "[core][vfs]") {
+    RaceOperationAgainstTeardown("lichii-vfs-dir-race", [](FileSys::VfsFile& file) {
+        (void)file.GetContainingDirectory();
+    });
+    SUCCEED("containing directory raced teardown safely");
 }
