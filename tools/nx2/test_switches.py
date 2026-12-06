@@ -18,6 +18,35 @@ EXE_NAME = "lichii.exe" if IS_WINDOWS else "lichii"
 CONFIG_ENV = "EDEN_APPDATA_ROAMING" if IS_WINDOWS else "XDG_CONFIG_HOME"
 
 
+def resolve_cxx(cxx_env=None, *, is_windows=IS_WINDOWS):
+    if cxx_env:
+        if os.path.isfile(cxx_env) or shutil.which(cxx_env):
+            return [cxx_env]
+        parts = [part.strip('"') for part in shlex.split(cxx_env, posix=not is_windows)]
+        return parts if parts else [cxx_env]
+    found = next((name for name in ("c++", "clang++", "g++") if shutil.which(name)), None)
+    if not found:
+        return None if is_windows else ["c++"]
+    return [found]
+
+
+class CxxResolution(unittest.TestCase):
+    def test_preserves_unquoted_executable_path_with_spaces(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spaced = pathlib.Path(tmp) / "compiler dir" / ("clang++.exe" if IS_WINDOWS else "clang++")
+            spaced.parent.mkdir(parents=True)
+            spaced.write_text("", encoding="utf-8")
+            self.assertEqual(resolve_cxx(str(spaced)), [str(spaced)])
+
+    def test_splits_wrapper_and_quoted_argument_forms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spaced = pathlib.Path(tmp) / "zig dir" / ("zig.exe" if IS_WINDOWS else "zig")
+            spaced.parent.mkdir(parents=True)
+            spaced.write_text("", encoding="utf-8")
+            self.assertEqual(resolve_cxx("ccache clang++"), ["ccache", "clang++"])
+            self.assertEqual(resolve_cxx(f'"{spaced}" c++'), [str(spaced), "c++"])
+
+
 class SwitchDiscovery(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -61,16 +90,9 @@ int main(int argc, char** argv) {
     std::cout << (value ? value : "unset");
 }
 ''')
-        cxx_env = os.environ.get("CXX")
-        if cxx_env:
-            cxx = [part.strip('"') for part in shlex.split(cxx_env, posix=not IS_WINDOWS)]
-        else:
-            found = next((name for name in ("c++", "clang++", "g++") if shutil.which(name)), None)
-            if not found:
-                if IS_WINDOWS:
-                    self.skipTest("no C++ compiler found on Windows (set CXX)")
-                found = "c++"
-            cxx = [found]
+        cxx = resolve_cxx(os.environ.get("CXX"))
+        if cxx is None:
+            self.skipTest("no C++ compiler found on Windows (set CXX)")
         subprocess.run(
             [*cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "src"), str(source), "-o", str(self.exe)],
             check=True,
