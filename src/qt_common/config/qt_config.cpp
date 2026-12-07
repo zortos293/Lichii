@@ -5,6 +5,10 @@
 
 #include <algorithm>
 
+#include <QApplication>
+#include <QCoreApplication>
+#include <QMessageBox>
+
 #include "common/logging.h"
 #include "input_common/main.h"
 #include "qt_config.h"
@@ -48,6 +52,24 @@ const std::array<int, 2> QtConfig::default_ringcon_analogs{{
     Qt::Key_D,
 }};
 
+namespace {
+
+void ShowConfigSaveWarning(const std::string& path) {
+    if (QApplication::instance() == nullptr || QApplication::closingDown()) {
+        return;
+    }
+    const QString title = QCoreApplication::translate("QtConfig", "Settings were not saved");
+    const QString message = QCoreApplication::translate(
+        "QtConfig",
+        "The configuration file could not be written:\n%1\n\nCheck that the file is not "
+        "read-only and that you have permission to write to its folder. Changes will not persist "
+        "until this is fixed.");
+    QMessageBox::warning(QApplication::activeModalWidget(), title,
+                         message.arg(QString::fromUtf8(path.c_str())));
+}
+
+} // namespace
+
 QtConfig::QtConfig(const std::string& config_name, const ConfigType config_type)
     : Config(config_type) {
 
@@ -71,8 +93,11 @@ void QtConfig::ReloadAllValues() {
 }
 
 void QtConfig::SaveAllValues() {
-    SaveValues();
-    SaveQtValues();
+    const bool saved_values = SaveValues();
+    const bool saved_qt_values = SaveQtValues();
+    if (!saved_values || !saved_qt_values) {
+        ShowConfigSaveWarning(GetConfigFilePath());
+    }
 }
 
 bool QtConfig::IsAutoGraphicsPreset() {
@@ -425,7 +450,7 @@ void QtConfig::ReadMultiplayerValues() {
     EndGroup();
 }
 
-void QtConfig::SaveQtValues() {
+bool QtConfig::SaveQtValues() {
     if (global) {
         LOG_DEBUG(Config, "Saving global Qt configuration values");
         SaveUIValues();
@@ -434,7 +459,7 @@ void QtConfig::SaveQtValues() {
     }
     SaveQtControlValues();
 
-    WriteToIni();
+    return WriteToIni();
 }
 
 void QtConfig::SaveQtPlayerValues(const std::size_t player_index) {

@@ -39,7 +39,7 @@ protected:
     void ReadUILayoutValues() override;
     void ReadMultiplayerValues() override;
 
-    void SaveQtValues();
+    bool SaveQtValues();
     void SaveQtPlayerValues(std::size_t player_index);
     void SaveQtControlValues();
     void SaveHidbusValues() override;

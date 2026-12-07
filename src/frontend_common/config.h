@@ -109,7 +109,7 @@ protected:
     virtual void ReadUILayoutValues() = 0;
     virtual void ReadMultiplayerValues() = 0;
 
-    void SaveValues();
+    bool SaveValues();
     void SavePlayerValues(std::size_t player_index);
     void SaveTouchscreenValues();
     void SaveMotionTouchValues();
