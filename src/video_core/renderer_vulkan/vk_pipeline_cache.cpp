@@ -1928,7 +1928,7 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
                             unreadable(record, e.what());
                         }
                     }
-                    if (!pipeline) {
+                    if (!KeepTranslatedPipeline(pipeline != nullptr, incomplete)) {
                         std::scoped_lock lock{state.mutex};
                         if (incomplete) {
                             state.incomplete_graphics.emplace_back(key.Hash(),
@@ -1977,6 +1977,12 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
                     if (incomplete) {
                         std::scoped_lock lock{incomplete_prebuilds_mutex};
                         incomplete_prebuilds.insert(record.key.Hash());
+                    }
+                    // A translation on the conservative answers is a guess: leave the pipeline
+                    // to the first draw, which builds and records it from the values the game
+                    // binds (#603).
+                    if (!KeepTranslatedPipeline(pipeline != nullptr, incomplete)) {
+                        return std::unique_ptr<GraphicsPipeline>{};
                     }
                     return pipeline;
                 } catch (const std::ios_base::failure&) {
