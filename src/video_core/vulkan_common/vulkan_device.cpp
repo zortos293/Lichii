@@ -970,6 +970,27 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
 #endif
     logical = vk::Device::Create(physical, queue_cis, ExtensionListForVulkan(loaded_extensions), first_next, dld);
 
+    if (extensions.dynamic_rendering &&
+        (dld.vkCmdBeginRendering == nullptr || dld.vkCmdEndRendering == nullptr)) {
+        extensions.dynamic_rendering = false;
+    }
+    use_dynamic_rendering =
+        extensions.dynamic_rendering && Settings::values.use_dynamic_rendering.GetValue();
+    LOG_INFO(Render_Vulkan, "VK_KHR_dynamic_rendering: {} (active={})",
+             extensions.dynamic_rendering ? "enabled" : "unavailable", use_dynamic_rendering);
+
+    use_graphics_pipeline_library =
+        use_dynamic_rendering && extensions.graphics_pipeline_library &&
+        extensions.pipeline_library &&
+        features.graphics_pipeline_library.graphicsPipelineLibrary == VK_TRUE &&
+        properties.graphics_pipeline_library.graphicsPipelineLibraryFastLinking == VK_TRUE &&
+        Settings::values.use_graphics_pipeline_library.GetValue();
+    LOG_INFO(Render_Vulkan,
+             "VK_EXT_graphics_pipeline_library: {} (fast_linking={}, active={})",
+             extensions.graphics_pipeline_library ? "enabled" : "unavailable",
+             properties.graphics_pipeline_library.graphicsPipelineLibraryFastLinking == VK_TRUE,
+             use_graphics_pipeline_library);
+
     graphics_queue = logical.GetQueue(graphics_family);
     present_queue = logical.GetQueue(present_family);
 
@@ -1856,6 +1877,11 @@ bool Device::GetSuitability(bool requires_swapchain) {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_PROPERTIES_KHR;
         SetNext(next, properties.pipeline_binary);
     }
+    if (extensions.graphics_pipeline_library) {
+        properties.graphics_pipeline_library.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT;
+        SetNext(next, properties.graphics_pipeline_library);
+    }
     if (extensions.custom_border_color) {
         properties.custom_border_color.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT;
@@ -2384,6 +2410,22 @@ void Device::RemoveUnsuitableExtensions() {
     // VK_KHR_maintenance8
     extensions.maintenance8 = loaded_extensions.contains(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
     RemoveExtensionIfUnsuitable(extensions.maintenance8, VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
+
+    // VK_KHR_dynamic_rendering
+    extensions.dynamic_rendering = features.dynamic_rendering.dynamicRendering == VK_TRUE;
+    RemoveExtensionFeatureIfUnsuitable(extensions.dynamic_rendering, features.dynamic_rendering,
+                                       VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+
+    // VK_EXT_graphics_pipeline_library + VK_KHR_pipeline_library
+    extensions.graphics_pipeline_library =
+        extensions.pipeline_library &&
+        features.graphics_pipeline_library.graphicsPipelineLibrary == VK_TRUE;
+    RemoveExtensionFeatureIfUnsuitable(extensions.graphics_pipeline_library,
+                                       features.graphics_pipeline_library,
+                                       VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+    if (!extensions.graphics_pipeline_library && extensions.pipeline_library) {
+        RemoveExtension(extensions.pipeline_library, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+    }
 
     // VK_KHR_synchronization2
     extensions.synchronization2 = features.synchronization2.synchronization2;
