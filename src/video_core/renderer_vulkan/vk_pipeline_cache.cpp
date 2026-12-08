@@ -475,11 +475,8 @@ std::vector<u32> EmitStageSpirv(const Device& device, const Shader::Profile& pro
     return code;
 }
 
-/// Also keeps the SPIR-V, compressed, for frame dumps.
-vk::ShaderModule MakeComputeModule(const Device& device, std::span<const u32> code, u64 shader_hash,
-                                   std::vector<u8>& kept_spirv) {
-    kept_spirv = Common::Compression::CompressDataZSTD(reinterpret_cast<const u8*>(code.data()),
-                                                       code.size() * sizeof(u32), 1);
+vk::ShaderModule MakeComputeModule(const Device& device, std::span<const u32> code,
+                                   u64 shader_hash) {
     device.SaveShader(code);
     vk::ShaderModule spv_module{BuildGuestShader(device, code, shader_hash)};
 
@@ -503,9 +500,9 @@ vk::ShaderModule MakeComputeModule(const Device& device, std::span<const u32> co
 
 vk::ShaderModule EmitComputeModule(const Device& device, const Shader::Profile& profile,
                                    Shader::IR::Program& program, u64 shader_hash,
-                                   std::vector<u8>& kept_spirv) {
-    const std::vector<u32> code{EmitComputeShader(profile, program, shader_hash)};
-    return MakeComputeModule(device, code, shader_hash, kept_spirv);
+                                   std::vector<u32>& raw_spirv) {
+    raw_spirv = EmitComputeShader(profile, program, shader_hash);
+    return MakeComputeModule(device, raw_spirv, shader_hash);
 }
 
 /// A compute program whose SPIR-V the CPU stage of its pipeline's job emits (shader cache v2)
@@ -646,6 +643,23 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         LOG_INFO(Render_Vulkan, "No formatless storage image reads: typeless reads declare the "
                                 "format of the image bound at translation");
     }
+    const auto guest_float16 = [&]() {
+        if (device.IsFloat16Supported()) {
+            return true;
+        }
+        if (device.IsHostFloat16Supported() &&
+            device.GetDriverID() == VK_DRIVER_ID_NVIDIA_PROPRIETARY &&
+            Settings::CurrentProgramIsSwitch2()) {
+            const char* env = std::getenv("EDEN_NX2_NVIDIA_FP16");
+            if (env != nullptr && env[0] == '1') {
+                LOG_INFO(Render_Vulkan,
+                         "Enabling experimental native shaderFloat16 for Switch 2 on NVIDIA "
+                         "Ampere+ (EDEN_NX2_NVIDIA_FP16=1)");
+                return true;
+            }
+        }
+        return false;
+    }();
     profile = Shader::Profile{
         .supported_spirv = device.SupportedSpirvVersion(),
         .unified_descriptor_binding = true,
@@ -668,7 +682,7 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
             float_control.roundingModeIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL,
         .support_fp16_denorm_preserve = float_control.shaderDenormPreserveFloat16 != VK_FALSE,
         .support_fp16_rounding_rte =
-            device.IsFloat16Supported() && float_control.shaderRoundingModeRTEFloat16 != VK_FALSE,
+            guest_float16 && float_control.shaderRoundingModeRTEFloat16 != VK_FALSE,
         .fp16_float_controls_shared_with_fp64 =
             float_control.denormBehaviorIndependence ==
                 VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_32_BIT_ONLY ||
@@ -818,7 +832,7 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         .max_descriptor_set_input_attachements = device.GetMaxDescriptorSetInputAttachments(),
         .max_compute_shared_memory_size = device.GetMaxComputeSharedMemorySize(),
         .support_float64 = device.IsFloat64Supported(),
-        .support_float16 = device.IsFloat16Supported(),
+        .support_float16 = guest_float16,
         .support_int64 = device.IsShaderInt64Supported(),
         .needs_demote_reorder = driver_id == VK_DRIVER_ID_AMD_PROPRIETARY ||
                                 driver_id == VK_DRIVER_ID_AMD_OPEN_SOURCE ||
@@ -918,6 +932,21 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
     VideoCommon::Nx2FastDraw::g_dynamic_vertex_streams.store(
         dynamic_features.has_dynamic_vertex_input && dynamic_features.has_extended_dynamic_state,
         std::memory_order_relaxed);
+    {
+        using Bit = VideoCommon::Nx2FastDraw::DynamicStateBit;
+        u8 dynamic_mask = Bit::Core;
+        if (dynamic_features.has_extended_dynamic_state) {
+            dynamic_mask |= Bit::Ext1;
+        }
+        if (dynamic_features.has_extended_dynamic_state_2) {
+            dynamic_mask |= Bit::Ext2;
+        }
+        if (dynamic_features.has_extended_dynamic_state_3_blend) {
+            dynamic_mask |= Bit::Ext3Blend;
+        }
+        VideoCommon::Nx2FastDraw::g_dynamic_state_mask.store(dynamic_mask,
+                                                             std::memory_order_relaxed);
+    }
 
     dynamic_features.has_provoking_vertex = device.IsExtProvokingVertexSupported();
     dynamic_features.has_provoking_vertex_first_mode =
@@ -2883,6 +2912,7 @@ GraphicsPipeline* PipelineCache::BuiltPipeline(GraphicsPipeline* pipeline) noexc
                              writes_storage ? "writes storage" : "the Z-pass counter is on");
                 }
             }
+            pipeline->PromoteBuild();
             return pipeline;
         }
     }
@@ -2949,6 +2979,7 @@ GraphicsPipeline* PipelineCache::BuiltPipeline(GraphicsPipeline* pipeline) noexc
         LogSkippedPipelineLookup(mesh);
         return nullptr;
     }
+    pipeline->PromoteBuild();
     return pipeline;
 }
 
@@ -2959,6 +2990,7 @@ bool PipelineCache::SkipUnbuiltDispatch(ComputePipeline& pipeline, bool outputs_
     const NativePendingMode mode = NativeMode();
     switch (DecideNativePending(mode, outputs_hold_gpu_data, native_wait_budget_us)) {
     case NativeDrawAction::Wait:
+        pipeline.PromoteBuild();
         if (mode != NativePendingMode::Wait && pipeline.FirstWaitForBuild()) {
             LOG_INFO(Render_Vulkan,
                      "Compute pipeline {:016x} is still building: its dispatch waits, its outputs "
@@ -3980,12 +4012,12 @@ ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(
         // Copied by the pipeline before its job can run
         const Shader::Info& info = job->program.info;
         auto emit = [this, job, shader_hash = key.unique_hash](
-                        std::vector<u8>& kept_spirv, bool& uses_cooperative_matrix) mutable {
+                        std::vector<u32>& raw_spirv, bool& uses_cooperative_matrix) mutable {
             const auto begin = std::chrono::steady_clock::now();
-            const std::vector<u32> code{EmitDeferredComputeShader(
+            raw_spirv = EmitDeferredComputeShader(
                 profile, job->program, shader_hash, uses_cooperative_matrix, job->reference_spirv,
-                job->reference_info ? &*job->reference_info : nullptr)};
-            vk::ShaderModule module{MakeComputeModule(device, code, shader_hash, kept_spirv)};
+                job->reference_info ? &*job->reference_info : nullptr);
+            vk::ShaderModule module{MakeComputeModule(device, raw_spirv, shader_hash)};
             auto completed_pools = std::move(job->pools);
             job.reset();
             ReturnPools(std::move(completed_pools));
@@ -3996,12 +4028,12 @@ ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(
             device, scheduler, vulkan_pipeline_cache, pipeline_binaries.get(), binary_key,
             descriptor_pool, guest_descriptor_queue, descriptor_buffer_ring,
             BuildQueue(build_in_parallel, ir_bytes), statistics,
-            &shader_notify, info, vk::ShaderModule{}, key.unique_hash, std::vector<u8>{},
+            &shader_notify, info, vk::ShaderModule{}, key.unique_hash, std::vector<u32>{},
             std::move(emit));
     } else {
-        std::vector<u8> kept_spirv;
+        std::vector<u32> raw_spirv;
         vk::ShaderModule module{
-            EmitComputeModule(device, profile, program, key.unique_hash, kept_spirv)};
+            EmitComputeModule(device, profile, program, key.unique_hash, raw_spirv)};
         const Shader::Info info{std::move(program.info)};
         if (!build_in_parallel) {
             // The driver compiles on this thread. Precache and boot workers would otherwise hold their
@@ -4014,7 +4046,7 @@ ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(
             device, scheduler, vulkan_pipeline_cache, pipeline_binaries.get(), binary_key,
             descriptor_pool, guest_descriptor_queue, descriptor_buffer_ring,
             BuildQueue(build_in_parallel), statistics, &shader_notify, info, std::move(module),
-            key.unique_hash, std::move(kept_spirv));
+            key.unique_hash, std::move(raw_spirv));
     }
     return {.pipeline = std::move(pipeline),
             .null_pointer_slots = env.IsNativeProgram() ? env.NullStoragePointerSlots()

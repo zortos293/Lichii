@@ -32,7 +32,6 @@ private:
     void CreatePipelineLayouts(const Device& device);
     void CreatePipelines(const Device& device);
 
-    void UploadImages(const Device& device, Scheduler& scheduler);
     void UpdateDescriptorSets(const Device& device, VkImageView image_view, size_t image_index);
 
     MemoryAllocator& m_memory_allocator;
@@ -53,7 +52,8 @@ private:
     vk::ShaderModule m_rcas_shader;
     vk::Pipeline m_easu_pipeline;
     vk::Pipeline m_rcas_pipeline;
-    vk::RenderPass m_renderpass;
+    vk::RenderPass m_easu_renderpass;
+    vk::RenderPass m_rcas_renderpass;
     vk::Sampler m_sampler;
 
     struct Images {
@@ -63,7 +63,6 @@ private:
         std::array<vk::Framebuffer, MaxFsrStage> framebuffers;
     };
     std::vector<Images> m_dynamic_images;
-    bool m_images_ready{};
 };
 
 } // namespace Vulkan

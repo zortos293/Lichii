@@ -36,8 +36,9 @@ struct NupDecompressCache;
 class NupContainer {
 public:
     static constexpr std::array<u8, 4> HeaderMagic{'N', 'U', 'P', 0x01};
-    /// Memory budget for decoded zstd members.
+    /// Baseline memory budget for decoded zstd members; adapted upward on hosts with >= 16 GiB RAM.
     static constexpr std::size_t DefaultCacheCap = 512 * 1024 * 1024;
+    static std::size_t AdaptiveDefaultCacheCap();
 
     enum class PackageKind : u8 {
         Base = 0,
@@ -89,7 +90,8 @@ public:
 
     /// Zstd members larger than half of `memory_cache_cap` are decompressed to a temporary file
     /// in `spill_dir` (the cache directory by default) instead of being held in memory.
-    explicit NupContainer(VirtualFile file_, std::size_t memory_cache_cap = DefaultCacheCap,
+    /// Passing 0 for `memory_cache_cap` selects `AdaptiveDefaultCacheCap()`.
+    explicit NupContainer(VirtualFile file_, std::size_t memory_cache_cap = 0,
                           std::filesystem::path spill_dir_ = {});
     ~NupContainer();
 
@@ -149,17 +151,20 @@ private:
         u8 codec{};
     };
 
+    struct ZstdProbeScratch;
     bool Parse();
     bool ParseMeta(PackageInfo& package);
     bool ValidateDirTree() const;
     /// With serve_stand_ins, a .zs member with no zstd header is served from a sound sibling.
-    void BuildDirTree(u32 dir_index, VectorVfsDirectory& out, bool serve_stand_ins);
+    void BuildDirTree(u32 dir_index, VectorVfsDirectory& out, bool serve_stand_ins,
+                      ZstdProbeScratch& scratch);
     VirtualFile OpenFileAs(std::size_t file_index, const std::string& name);
     /// Whether a member starts with the zstd frame magic; nothing when it cannot be read.
-    std::optional<bool> HasZstdMagic(std::size_t file_index) const;
+    std::optional<bool> HasZstdMagic(std::size_t file_index, ZstdProbeScratch& scratch) const;
     /// A sound sibling to serve in place of a damaged .zs member, if any.
     std::optional<std::size_t> FindStandIn(std::size_t damaged,
-                                           std::span<const std::size_t> siblings) const;
+                                           std::span<const std::size_t> siblings,
+                                           ZstdProbeScratch& scratch) const;
     VirtualDir BuildPackageDir(u32 dir_index, bool serve_stand_ins);
     std::vector<u8> ReadExtentRaw(const FileNode& node) const;
 

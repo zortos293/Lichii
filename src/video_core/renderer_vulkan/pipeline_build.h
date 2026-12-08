@@ -79,7 +79,8 @@ struct PipelineBuildQueue {
 
 class PipelineBuild {
     struct State {
-        explicit State(std::function<void()> task_) : task{std::move(task_)} {}
+        explicit State(std::function<void()> task_, std::function<void()> post_complete_ = {})
+            : task{std::move(task_)}, post_complete{std::move(post_complete_)} {}
 
         void Run() noexcept {
             if (claimed.exchange(true)) {
@@ -97,6 +98,13 @@ class PipelineBuild {
             }
             task = {};
             Complete();
+            if (post_complete) {
+                try {
+                    post_complete();
+                } catch (...) {
+                }
+                post_complete = {};
+            }
         }
 
         /// Ends a build that never ran, as failed
@@ -106,6 +114,7 @@ class PipelineBuild {
             }
             failed = true;
             task = {};
+            post_complete = {};
             Complete();
         }
 
@@ -116,6 +125,7 @@ class PipelineBuild {
         }
 
         std::function<void()> task;
+        std::function<void()> post_complete;
         bool failed{};
         std::atomic_bool claimed{};
         std::atomic_bool complete{};
@@ -126,9 +136,9 @@ class PipelineBuild {
 public:
     /// With jobs, `emit` is the CPU stage that runs before `task`
     PipelineBuild(const PipelineBuildQueue& queue, std::function<void()> task,
-                  std::function<void()> emit = {})
-        : state{std::make_shared<State>(std::move(task))}, jobs{queue.jobs},
-          owner_builds{queue.owner_builds} {
+                  std::function<void()> emit = {}, std::function<void()> post_complete = {})
+        : state{std::make_shared<State>(std::move(task), std::move(post_complete))},
+          jobs{queue.jobs}, owner_builds{queue.owner_builds} {
         if (jobs) {
             VideoCommon::ShaderJob job{
                 .priority = VideoCommon::ShaderJobPriority::Soon,
@@ -207,6 +217,12 @@ public:
         std::unique_lock lock{shared->mutex};
         shared->condition.wait(lock,
                                [&] { return shared->complete.load(std::memory_order_acquire); });
+    }
+
+    void PromoteBuild() const {
+        if (jobs && !IsBuilt()) {
+            jobs->Promote(handle, VideoCommon::ShaderJobPriority::NeedNow);
+        }
     }
 
     /// Waits up to `timeout` for the build, without running it on this thread. The worker sets

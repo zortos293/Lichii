@@ -60,8 +60,8 @@ public:
                              PipelineStatistics* pipeline_statistics,
                              VideoCore::ShaderNotify* shader_notify, const Shader::Info& info,
                              vk::ShaderModule spv_module, u64 shader_hash,
-                             std::vector<u8> kept_spirv,
-                             std::function<vk::ShaderModule(std::vector<u8>&, bool&)> emit = {});
+                             std::vector<u32> raw_spirv,
+                             std::function<vk::ShaderModule(std::vector<u32>&, bool&)> emit = {});
 
     ~ComputePipeline();
 
@@ -156,12 +156,20 @@ public:
         return is_built.load(std::memory_order_acquire);
     }
 
+    /// Raises its build to NeedNow without blocking.
+    void PromoteBuild() {
+        if (jobs && !IsBuilt()) {
+            jobs->Promote(job, VideoCommon::ShaderJobPriority::NeedNow);
+        }
+    }
+
     /// Raises its build to NeedNow and waits up to `timeout` for it.
     /// @return True when the pipeline is built.
     [[nodiscard]] bool WaitBuilt(std::chrono::microseconds timeout);
 
     /// The SPIR-V (zstd) the pipeline was built from; read it only once IsBuilt().
-    [[nodiscard]] const std::vector<u8>& KeptSpirv() const noexcept {
+    [[nodiscard]] const std::vector<u8>& KeptSpirv() const {
+        CompressKeptSpirv();
         return kept_spirv;
     }
 
@@ -234,8 +242,12 @@ private:
 
     VideoCommon::ComputeUniformBufferSizes uniform_buffer_sizes{};
 
+    void CompressKeptSpirv() const;
+
     vk::ShaderModule spv_module;
-    std::vector<u8> kept_spirv;
+    mutable std::mutex kept_spirv_mutex;
+    mutable std::vector<u32> raw_spirv;
+    mutable std::vector<u8> kept_spirv;
     VkDescriptorSetLayout descriptor_set_layout{}; ///< Owned by the PipelineLayoutCache
     bool uses_push_descriptor{false};
     bool uses_descriptor_buffer{false};

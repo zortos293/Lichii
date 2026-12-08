@@ -185,10 +185,10 @@ TEST_CASE("A native access built from its own candidates is routed among them al
     profile.min_ssbo_alignment = 16;
     const auto selections{
         SelectionsPerFunction(Backend::SPIRV::EmitSPIRV(profile, fixture.program))};
-    // The functions through every buffer branch once per buffer, the routed 32-bit load and store
-    // once per candidate
-    CHECK(std::ranges::count(selections, size_t{3}) >= 2);
-    CHECK(std::ranges::count(selections, size_t{2}) == 2);
+    // The fallback 32-bit store branches once per buffer (3), the routed 32-bit load once per
+    // candidate (2); unused widths and directions are omitted.
+    CHECK(std::ranges::count(selections, size_t{3}) == 1);
+    CHECK(std::ranges::count(selections, size_t{2}) == 1);
 }
 
 TEST_CASE("Selecting the buffer routes every access among all bound buffers",
@@ -206,10 +206,10 @@ TEST_CASE("Selecting the buffer routes every access among all bound buffers",
     profile.select_global_memory_buffer = true;
     const auto selections{
         SelectionsPerFunction(Backend::SPIRV::EmitSPIRV(profile, fixture.program))};
-    // The buffer search, the 32, 64 and 128-bit load and store through every buffer, and the entry
-    // point: the routed load and store add none
-    CHECK(selections.size() == 8);
-    CHECK(routed == 9);
+    // The buffer search, the used 32-bit load and store through every buffer, and the entry point;
+    // without select, the fallback 32-bit store, the routed 32-bit load, and the entry point.
+    CHECK(selections.size() == 4);
+    CHECK(routed == 3);
 }
 
 TEST_CASE("Selecting the buffer searches the bound buffers in one function that is not inlined",
@@ -228,8 +228,8 @@ TEST_CASE("Selecting the buffer searches the bound buffers in one function that 
     Dump(code, "select");
     const auto searches{NotInlinedCallers(code)};
     REQUIRE(searches.size() == 1);
-    // The 32, 64 and 128-bit load and store each call it
-    CHECK(searches.front().second.size() == 6);
+    // The used 32-bit load and store each call it (unused widths are pruned).
+    CHECK(searches.front().second.size() == 2);
 }
 
 TEST_CASE("NVIDIA compute uses single-candidate routes except for the #619 shaders",
@@ -270,12 +270,12 @@ TEST_CASE("NVIDIA compute uses single-candidate routes except for the #619 shade
     }
     const auto single{emit(Stage::Compute, ordinary, true, true)};
     const auto selections{SelectionsPerFunction(single)};
-    REQUIRE(selections.size() == 10);
-    CHECK(selections[7] == 1);
-    CHECK(selections[8] == 1);
+    // Buffer search, fallback 32-bit store, single-candidate 32-bit load, and entry point.
+    REQUIRE(selections.size() == 4);
+    CHECK(selections[2] == 1);
     const auto searches{NotInlinedCallers(single)};
     REQUIRE(searches.size() == 1);
-    CHECK(searches.front().second.size() == 6);
+    CHECK(searches.front().second.size() == 1);
     Dump(all_buffers, "single_candidate_all_buffers");
     Dump(single, "single_candidate_routed");
 }

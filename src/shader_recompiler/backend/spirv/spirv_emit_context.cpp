@@ -402,9 +402,6 @@ void DefineSsbos(EmitContext& ctx, StorageTypeDefinition& type_def,
     const Id struct_type{ctx.TypeStruct(array_type)};
     ctx.Decorate(struct_type, spv::Decoration::Block);
     ctx.MemberDecorate(struct_type, 0, spv::Decoration::Offset, 0U);
-    if (info.requires_coherent_global_memory) {
-        ctx.MemberDecorate(struct_type, 0, spv::Decoration::Coherent);
-    }
 
     const Id struct_pointer{ctx.TypePointer(spv::StorageClass::StorageBuffer, struct_type)};
     type_def.array = struct_pointer;
@@ -415,6 +412,15 @@ void DefineSsbos(EmitContext& ctx, StorageTypeDefinition& type_def,
         const Id id{ctx.AddGlobalVariable(struct_pointer, spv::StorageClass::StorageBuffer)};
         ctx.Decorate(id, spv::Decoration::Binding, binding);
         ctx.Decorate(id, spv::Decoration::DescriptorSet, 0U);
+        if (!desc.is_written && !ctx.has_unrouted_global_writes) {
+            ctx.Decorate(id, spv::Decoration::NonWritable);
+        }
+        if (!ctx.vulkan_memory_model &&
+            (desc.is_coherent ||
+             (info.requires_coherent_global_memory &&
+              (desc.is_written || ctx.has_unrouted_global_writes)))) {
+            ctx.Decorate(id, spv::Decoration::Coherent);
+        }
         ctx.Name(id, fmt::format("ssbo{}", index));
         if (ctx.profile.supported_spirv >= 0x00010400) {
             ctx.interfaces.push_back(id);
@@ -585,6 +591,42 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
     DefineBarrierVoteFunctions(program);
     DefineConstantBuffers(program.info, uniform_binding);
     DefineConstantBufferIndirectFunctions(program.info);
+    if (program.info.uses_global_memory) {
+        for (const IR::Block* const block : program.blocks) {
+            for (const IR::Inst& inst : block->Instructions()) {
+                switch (inst.GetOpcode()) {
+                case IR::Opcode::WriteGlobal32:
+                case IR::Opcode::WriteGlobal64:
+                case IR::Opcode::WriteGlobal128:
+                case IR::Opcode::GlobalAtomicIAdd32:
+                case IR::Opcode::GlobalAtomicSMin32:
+                case IR::Opcode::GlobalAtomicUMin32:
+                case IR::Opcode::GlobalAtomicSMax32:
+                case IR::Opcode::GlobalAtomicUMax32:
+                case IR::Opcode::GlobalAtomicInc32:
+                case IR::Opcode::GlobalAtomicDec32:
+                case IR::Opcode::GlobalAtomicAnd32:
+                case IR::Opcode::GlobalAtomicOr32:
+                case IR::Opcode::GlobalAtomicXor32:
+                case IR::Opcode::GlobalAtomicExchange32:
+                case IR::Opcode::GlobalAtomicAddF32:
+                case IR::Opcode::GlobalAtomicCompareExchange32:
+                    if (!program.global_memory_route.contains(&inst)) {
+                        has_unrouted_global_writes = true;
+                    }
+                    break;
+                default:
+                    break;
+                }
+                if (has_unrouted_global_writes) {
+                    break;
+                }
+            }
+            if (has_unrouted_global_writes) {
+                break;
+            }
+        }
+    }
     DefineStorageBuffers(program.info, storage_binding);
     DefineTextureBuffers(program.info, texture_binding);
     DefineImageBuffers(program.info, image_binding);
@@ -1323,14 +1365,16 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
     bool selects_all_buffers{};
     const auto define_body{[&](DefPtr ssbo_member, Id addr, const StorageTypeDefinition& type_def,
                                u32 shift, Id result_type, Id fallback,
-                               [[maybe_unused]] Routing routing, auto&& callback) -> Id {
+                               Routing routing, auto&& callback) -> Id {
         const Id header_label{AddLabel()};
         const bool select{selects_all_buffers};
+        const bool write_only{routing != Routing::Load && !has_unrouted_global_writes};
         Route found_route;
         if (select && ValidId(search_function)) {
             for (const u32 index : buffers) {
-                if (info.native_global_bounds ||
-                    UsesNvnStorageDescriptor(info, info.storage_buffers_descriptors[index])) {
+                if ((info.native_global_bounds ||
+                     UsesNvnStorageDescriptor(info, info.storage_buffers_descriptors[index])) &&
+                    (!write_only || info.storage_buffers_descriptors[index].is_written)) {
                     found_route.candidates.push_back(index);
                 }
             }
@@ -1340,6 +1384,11 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
                 OpBitcast(U64, OpVectorShuffle(U32[2], result, result, 1U, 2U));
         } else {
             found_route = search(addr);
+            if (write_only) {
+                std::erase_if(found_route.candidates, [&](u32 index) {
+                    return !info.storage_buffers_descriptors[index].is_written;
+                });
+            }
         }
         const auto& [candidates, route, route_base] = found_route;
         const bool has_value{result_type.value != void_id.value};
@@ -1493,13 +1542,6 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         OpFunctionEnd();
         return func_id;
     }};
-    const auto define{
-        [&](DefPtr ssbo_member, const StorageTypeDefinition& type_def, Id type, size_t size) {
-            const u32 shift{static_cast<u32>(std::countr_zero(size))};
-            const Id load_func{define_load(ssbo_member, type_def, type, shift)};
-            const Id write_func{define_write(ssbo_member, type_def, type, shift)};
-            return std::make_pair(load_func, write_func);
-        }};
     // Atomics the storage buffer pass could not track: the same routing, with the operation on
     // the routed word (INC, DEC and F32 add through their storage buffer CAS loops).
     using enum GlobalAtomic;
@@ -1522,7 +1564,8 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
     };
     // What each route's accesses use: loads and stores of 32, 64 and 128 bits, and atomics
     struct Uses {
-        std::array<bool, 3> accesses{};
+        std::array<bool, 3> loads{};
+        std::array<bool, 3> writes{};
         std::array<bool, static_cast<size_t>(Count)> atomics{};
         bool compare_exchange{};
     };
@@ -1533,16 +1576,22 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             Uses& use{uses[route == global_memory_route.end() ? 0 : route->second + 1]};
             switch (inst.GetOpcode()) {
             case IR::Opcode::LoadGlobal32:
+                use.loads[0] = true;
+                break;
             case IR::Opcode::WriteGlobal32:
-                use.accesses[0] = true;
+                use.writes[0] = true;
                 break;
             case IR::Opcode::LoadGlobal64:
+                use.loads[1] = true;
+                break;
             case IR::Opcode::WriteGlobal64:
-                use.accesses[1] = true;
+                use.writes[1] = true;
                 break;
             case IR::Opcode::LoadGlobal128:
+                use.loads[2] = true;
+                break;
             case IR::Opcode::WriteGlobal128:
-                use.accesses[2] = true;
+                use.writes[2] = true;
                 break;
             case IR::Opcode::GlobalAtomicCompareExchange32:
                 use.compare_exchange = true;
@@ -1633,11 +1682,21 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         }
         functions = &global_memory_functions[route];
         const Uses& use{uses[route]};
-        // Every access through all buffers gets its functions; the 64 and 128-bit ones read and
-        // write words through the 32-bit ones without descriptor aliasing.
-        const bool all{route == 0};
-        const bool words{!profile.support_descriptor_aliasing &&
-                         (use.accesses[1] || use.accesses[2])};
+        const bool load_words{!profile.support_descriptor_aliasing &&
+                              (use.loads[1] || use.loads[2])};
+        const bool write_words{!profile.support_descriptor_aliasing &&
+                               (use.writes[1] || use.writes[2])};
+        const bool need_load_u32{use.loads[0] || load_words};
+        const bool need_write_u32{use.writes[0] || write_words};
+        const bool any_atomic{
+            routes_atomics &&
+            (use.compare_exchange ||
+             std::ranges::any_of(use.atomics, [](bool used) { return used; }))};
+        const bool any_access{need_load_u32 || need_write_u32 || use.loads[1] || use.writes[1] ||
+                              use.loads[2] || use.writes[2] || any_atomic};
+        if (!any_access) {
+            continue;
+        }
         if (selects_all_buffers && !profile.has_broken_global_memory_search_call &&
             stage != Stage::Task && stage != Stage::Mesh) {
             search_function = OpFunction(U32[3], spv::FunctionControlMask::DontInline,
@@ -1651,17 +1710,29 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
                                                OpCompositeExtract(U32[1], base_words, 1U)));
             OpFunctionEnd();
         }
-        if (all || use.accesses[0] || words) {
-            std::tie(functions->load_u32, functions->write_u32) =
-                define(&StorageDefinitions::U32, storage_types.U32, U32[1], sizeof(u32));
+        if (need_load_u32) {
+            functions->load_u32 =
+                define_load(&StorageDefinitions::U32, storage_types.U32, U32[1], 2);
         }
-        if (all || use.accesses[1]) {
-            std::tie(functions->load_u32x2, functions->write_u32x2) =
-                define(&StorageDefinitions::U32x2, storage_types.U32x2, U32[2], sizeof(u32[2]));
+        if (need_write_u32) {
+            functions->write_u32 =
+                define_write(&StorageDefinitions::U32, storage_types.U32, U32[1], 2);
         }
-        if (all || use.accesses[2]) {
-            std::tie(functions->load_u32x4, functions->write_u32x4) =
-                define(&StorageDefinitions::U32x4, storage_types.U32x4, U32[4], sizeof(u32[4]));
+        if (use.loads[1]) {
+            functions->load_u32x2 =
+                define_load(&StorageDefinitions::U32x2, storage_types.U32x2, U32[2], 3);
+        }
+        if (use.writes[1]) {
+            functions->write_u32x2 =
+                define_write(&StorageDefinitions::U32x2, storage_types.U32x2, U32[2], 3);
+        }
+        if (use.loads[2]) {
+            functions->load_u32x4 =
+                define_load(&StorageDefinitions::U32x4, storage_types.U32x4, U32[4], 4);
+        }
+        if (use.writes[2]) {
+            functions->write_u32x4 =
+                define_write(&StorageDefinitions::U32x4, storage_types.U32x4, U32[4], 4);
         }
         if (!routes_atomics) {
             continue;
@@ -2045,7 +2116,10 @@ void EmitContext::DefineImageBuffers(const Info& info, u32& binding) {
         Decorate(id, spv::Decoration::Binding, binding);
         Decorate(id, spv::Decoration::DescriptorSet, 0U);
         Name(id, NameOf(stage, desc, "imgbuf"));
-        if (info.requires_coherent_image_memory) {
+        if (!desc.is_written) {
+            Decorate(id, spv::Decoration::NonWritable);
+        }
+        if (info.requires_coherent_image_memory && !vulkan_memory_model) {
             Decorate(id, spv::Decoration::Coherent);
         }
         image_buffers.push_back({
@@ -2113,7 +2187,10 @@ void EmitContext::DefineImages(const Info& info, u32& binding, u32& scaling_inde
         Decorate(id, spv::Decoration::Binding, binding);
         Decorate(id, spv::Decoration::DescriptorSet, 0U);
         Name(id, NameOf(stage, desc, "img"));
-        if (info.requires_coherent_image_memory) {
+        if (!desc.is_written) {
+            Decorate(id, spv::Decoration::NonWritable);
+        }
+        if (info.requires_coherent_image_memory && !vulkan_memory_model) {
             Decorate(id, spv::Decoration::Coherent);
         }
         images.push_back({

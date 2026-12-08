@@ -102,6 +102,8 @@ struct StorageInfo {
     StorageBufferSet set;
     StorageInstVector to_replace;
     StorageWritesSet writes;
+    StorageWritesSet coherent;
+    bool untracked_coherent{};
     /// Constant buffer words that step strided iterators, see CollectIteratorWords
     StorageBufferSet iterator_words;
     /// Constant buffer pointers a global atomic uses as its address, see CollectAtomicPointers
@@ -1541,6 +1543,22 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
 
 /// Collects the storage buffer used by a global memory instruction and the instruction itself.
 /// Returns false when the access stays global without a buffer.
+/// Returns true when the global load instruction carries the coherent (.CG) flag.
+bool IsCoherentGlobalLoad(const IR::Inst& inst) {
+    switch (inst.GetOpcode()) {
+    case IR::Opcode::LoadGlobalU8:
+    case IR::Opcode::LoadGlobalS8:
+    case IR::Opcode::LoadGlobalU16:
+    case IR::Opcode::LoadGlobalS16:
+    case IR::Opcode::LoadGlobal32:
+    case IR::Opcode::LoadGlobal64:
+    case IR::Opcode::LoadGlobal128:
+        return inst.Flags<bool>();
+    default:
+        return false;
+    }
+}
+
 bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, Environment& env,
                            const TrackingConditions& conditions) {
     // NVN puts storage buffers in a specific range, we have to bias towards these addresses to
@@ -1614,6 +1632,9 @@ bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
                 if (IsGlobalMemoryWrite(inst)) {
                     info.writes.insert(*storage_buffer);
                 }
+                if (IsCoherentGlobalLoad(inst)) {
+                    info.coherent.insert(*storage_buffer);
+                }
             }
             for (const StorageBufferAddr& candidate : candidates) {
                 if (ContainsAddr(info.table_candidates, candidate)) {
@@ -1638,6 +1659,9 @@ bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
                     info.writes.insert(candidate);
                     info.unbounded_writes.insert(candidate);
                 }
+                if (IsCoherentGlobalLoad(inst)) {
+                    info.coherent.insert(candidate);
+                }
                 if (candidate.indirect != ~0U) {
                     // The backend reads the pointer through the buffer that holds it.
                     info.set.insert(StorageBufferAddr{.index = candidate.index,
@@ -1649,6 +1673,9 @@ bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
                 info.native_runtime_bounds = true;
                 if (all_bound) {
                     info.routed.push_back(std::move(routed));
+                } else {
+                    info.untracked_writes |= IsGlobalMemoryWrite(inst);
+                    info.untracked_coherent |= IsCoherentGlobalLoad(inst);
                 }
                 return true;
             }
@@ -1705,6 +1732,9 @@ bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
     // Collect storage buffer and the instruction
     if (IsGlobalMemoryWrite(inst)) {
         info.writes.insert(*storage_buffer);
+    }
+    if (IsCoherentGlobalLoad(inst)) {
+        info.coherent.insert(*storage_buffer);
     }
     info.set.insert(*storage_buffer);
     info.to_replace.push_back(StorageInst{
@@ -2330,6 +2360,7 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
                 conditions.current = block;
                 const bool bound{CollectStorageBuffers(*block, inst, info, env, conditions)};
                 info.untracked_writes |= !bound && IsGlobalMemoryWrite(inst);
+                info.untracked_coherent |= !bound && IsCoherentGlobalLoad(inst);
             }
         }
     };
@@ -2401,6 +2432,7 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
             .indirect_offset = storage_buffer.indirect,
             .write_extent = is_written && extent != extents.end() ? extent->second
                                                                   : StorageWriteExtent{},
+            .is_coherent = info.untracked_coherent || info.coherent.contains(storage_buffer),
         });
     }
     // Among every bound buffer, the closest base at or below the address can belong to a buffer
@@ -2475,6 +2507,7 @@ std::vector<u32> JoinStorageInfo(Info& base, Info& source, size_t limit) {
                 }
             }
             it->is_written |= desc.is_written;
+            it->is_coherent |= desc.is_coherent;
             bindings.push_back(static_cast<u32>(it - descriptors.begin()));
             continue;
         }

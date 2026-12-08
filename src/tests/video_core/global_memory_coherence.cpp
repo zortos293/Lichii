@@ -235,13 +235,11 @@ TEST_CASE("Coherent storage aliases and barrier semantics are emitted in SPIR-V"
             IR::IREmitter ir{fixture.block};
             ir.Barrier();
             const auto code = Backend::SPIRV::EmitSPIRV(fixture.profile, fixture.program);
-            std::set<u32> blocks, coherent_members, storage_structs;
+            std::set<u32> blocks, coherent_vars, storage_structs, storage_vars;
             std::map<u32, u32> pointers, constants;
             for (const auto& op : Instructions(code, 71)) {
                 if (op.size() >= 2 && op[1] == 2) blocks.insert(op[0]);
-            }
-            for (const auto& op : Instructions(code, 72)) {
-                if (op.size() >= 3 && op[1] == 0 && op[2] == 23) coherent_members.insert(op[0]);
+                if (op.size() >= 2 && op[1] == 23) coherent_vars.insert(op[0]);
             }
             for (const auto& op : Instructions(code, 32)) {
                 if (op.size() >= 3 && op[1] == 12) pointers[op[0]] = op[2];
@@ -250,12 +248,16 @@ TEST_CASE("Coherent storage aliases and barrier semantics are emitted in SPIR-V"
                 if (op.size() >= 3 && op[2] == 12) {
                     REQUIRE(pointers.contains(op[0]));
                     storage_structs.insert(pointers.at(op[0]));
+                    storage_vars.insert(op[1]);
                 }
             }
             REQUIRE(storage_structs.size() == (aliasing ? 2U : 1U));
+            REQUIRE_FALSE(storage_vars.empty());
             for (const u32 type : storage_structs) {
                 CHECK(blocks.contains(type));
-                CHECK(coherent_members.contains(type) == coherent);
+            }
+            for (const u32 var : storage_vars) {
+                CHECK(coherent_vars.contains(var) == coherent);
             }
             for (const auto& op : Instructions(code, 43)) {
                 if (op.size() >= 3) constants[op[1]] = op[2];

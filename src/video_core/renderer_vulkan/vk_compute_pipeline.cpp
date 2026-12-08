@@ -35,6 +35,7 @@
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "common/zstd_compression.h"
 #include "shader_recompiler/exception.h"
 
 namespace Vulkan {
@@ -212,15 +213,15 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
                                  PipelineStatistics* pipeline_statistics,
                                  VideoCore::ShaderNotify* shader_notify, const Shader::Info& info_,
                                  vk::ShaderModule spv_module_, u64 shader_hash_,
-                                 std::vector<u8> kept_spirv_,
-                                 std::function<vk::ShaderModule(std::vector<u8>&, bool&)> emit)
+                                 std::vector<u32> raw_spirv_,
+                                 std::function<vk::ShaderModule(std::vector<u32>&, bool&)> emit)
     : device{device_},
       pipeline_cache(pipeline_cache_), binaries{binaries_}, binary_key{binary_key_},
       guest_descriptor_queue{guest_descriptor_queue_},
       descriptor_buffer_ring{descriptor_buffer_ring_}, info{info_},
       uses_cooperative_matrix{info_.uses_cooperative_matrix}, shader_hash{shader_hash_},
       spv_module(std::move(spv_module_)),
-      kept_spirv(std::move(kept_spirv_)) {
+      raw_spirv(std::move(raw_spirv_)) {
     if (shader_notify) {
         shader_notify->MarkShaderBuilding();
         build_notify = shader_notify;
@@ -391,14 +392,17 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
             pipeline_statistics->Collect(device, *pipeline);
         }
         // Nothing reads the module once the pipeline exists; the driver keeps its SPIR-V while it
-        // lives.
+        // lives. Compress raw_spirv only after waking threads waiting on is_built.
         spv_module.reset();
-        std::scoped_lock lock{build_mutex};
-        is_built = true;
-        build_condvar.notify_all();
+        {
+            std::scoped_lock lock{build_mutex};
+            is_built = true;
+            build_condvar.notify_all();
+        }
         if (shader_notify) {
             NotifyBuilt();
         }
+        CompressKeptSpirv();
     }};
     build_task = std::move(func);
     if (build_queue.jobs) {
@@ -429,7 +433,7 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
                     // The emission's cooperative matrices (which need full subgroups) go to the
                     // build's own flag, not to info: the render thread copies info meanwhile
                     // (FinishConfigure's shadow path) before it waits for this build.
-                    spv_module = emit(kept_spirv, uses_cooperative_matrix);
+                    spv_module = emit(raw_spirv, uses_cooperative_matrix);
                 } catch (const std::exception& exception) {
                     fail(exception.what());
                     return {};
@@ -472,6 +476,16 @@ void ComputePipeline::RunBuild() {
     }
     build_task();
     build_task = nullptr;
+}
+
+void ComputePipeline::CompressKeptSpirv() const {
+    std::scoped_lock lock{kept_spirv_mutex};
+    if (!raw_spirv.empty()) {
+        kept_spirv = Common::Compression::CompressDataZSTD(
+            reinterpret_cast<const u8*>(raw_spirv.data()), raw_spirv.size() * sizeof(u32), 1);
+        kept_spirv.shrink_to_fit();
+        raw_spirv = std::vector<u32>{};
+    }
 }
 
 bool ComputePipeline::CanReplaceOcarinaUpscale() const {

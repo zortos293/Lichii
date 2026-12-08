@@ -10,14 +10,67 @@
 
 namespace Common::Compression {
 
+namespace {
+
+struct ThreadLocalZstdCCtx {
+    ZSTD_CCtx* ctx{};
+
+    ~ThreadLocalZstdCCtx() {
+        if (ctx != nullptr) {
+            ZSTD_freeCCtx(ctx);
+        }
+    }
+
+    ZSTD_CCtx* Get() {
+        if (ctx == nullptr) {
+            ctx = ZSTD_createCCtx();
+        }
+        return ctx;
+    }
+};
+
+struct ThreadLocalZstdDCtx {
+    ZSTD_DCtx* ctx{};
+
+    ~ThreadLocalZstdDCtx() {
+        if (ctx != nullptr) {
+            ZSTD_freeDCtx(ctx);
+        }
+    }
+
+    ZSTD_DCtx* Get() {
+        if (ctx == nullptr) {
+            ctx = ZSTD_createDCtx();
+        }
+        return ctx;
+    }
+};
+
+ZSTD_CCtx* GetThreadCCtx() {
+    thread_local ThreadLocalZstdCCtx holder;
+    return holder.Get();
+}
+
+ZSTD_DCtx* GetThreadDCtx() {
+    thread_local ThreadLocalZstdDCtx holder;
+    return holder.Get();
+}
+
+} // Anonymous namespace
+
 std::vector<u8> CompressDataZSTD(const u8* source, std::size_t source_size, s32 compression_level) {
     compression_level = std::clamp(compression_level, 1, ZSTD_maxCLevel());
 
     const std::size_t max_compressed_size = ZSTD_compressBound(source_size);
     std::vector<u8> compressed(max_compressed_size);
 
+    ZSTD_CCtx* const cctx = GetThreadCCtx();
     const std::size_t compressed_size =
-        ZSTD_compress(compressed.data(), compressed.size(), source, source_size, compression_level);
+        cctx != nullptr
+            ? ZSTD_compressCCtx(cctx, compressed.data(), compressed.size(), source, source_size,
+                                compression_level)
+            : ZSTD_compress(compressed.data(), compressed.size(), source, source_size,
+                            compression_level);
 
     if (ZSTD_isError(compressed_size)) {
         // Compression failed
@@ -49,8 +102,13 @@ std::optional<std::vector<u8>> TryDecompressDataZSTD(std::span<const u8> compres
     }
     std::vector<u8> decompressed(static_cast<std::size_t>(decompressed_size));
 
-    const std::size_t uncompressed_result_size = ZSTD_decompress(
-        decompressed.data(), decompressed.size(), compressed.data(), compressed.size());
+    ZSTD_DCtx* const dctx = GetThreadDCtx();
+    const std::size_t uncompressed_result_size =
+        dctx != nullptr
+            ? ZSTD_decompressDCtx(dctx, decompressed.data(), decompressed.size(), compressed.data(),
+                                  compressed.size())
+            : ZSTD_decompress(decompressed.data(), decompressed.size(), compressed.data(),
+                              compressed.size());
 
     if (ZSTD_isError(uncompressed_result_size) || uncompressed_result_size != decompressed_size) {
         return std::nullopt;
@@ -59,8 +117,12 @@ std::optional<std::vector<u8>> TryDecompressDataZSTD(std::span<const u8> compres
 }
 
 std::size_t DecompressDataZSTD(std::span<const u8> compressed, std::span<u8> output) {
+    ZSTD_DCtx* const dctx = GetThreadDCtx();
     const std::size_t result =
-        ZSTD_decompress(output.data(), output.size(), compressed.data(), compressed.size());
+        dctx != nullptr
+            ? ZSTD_decompressDCtx(dctx, output.data(), output.size(), compressed.data(),
+                                  compressed.size())
+            : ZSTD_decompress(output.data(), output.size(), compressed.data(), compressed.size());
     return ZSTD_isError(result) ? 0 : result;
 }
 

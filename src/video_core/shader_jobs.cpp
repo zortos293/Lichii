@@ -14,6 +14,7 @@
 #include "common/literals.h"
 #include "common/logging.h"
 #include "common/memory_detect.h"
+#include "common/scope_exit.h"
 #include "common/thread.h"
 #include "video_core/shader_jobs.h"
 
@@ -97,6 +98,7 @@ struct ShaderJobState {
     std::atomic<ShaderJobStatus> status{ShaderJobStatus::Queued};
     std::atomic<ShaderJobPriority> priority{};
     std::atomic<bool> stop{};
+    std::atomic<u32> callers_waiting{};
 
     // Under the scheduler's mutex, or owned by the thread running a stage.
     ShaderJob work;
@@ -347,6 +349,10 @@ void ShaderJobScheduler::Cancel(const ShaderJobBatch& batch) {
 void ShaderJobScheduler::RunOrWait(const ShaderJobHandle& handle) {
     Promote(handle, ShaderJobPriority::NeedNow);
     ShaderJobState& job{*handle.state};
+    job.callers_waiting.fetch_add(1, std::memory_order_acq_rel);
+    SCOPE_EXIT {
+        job.callers_waiting.fetch_sub(1, std::memory_order_acq_rel);
+    };
     std::unique_lock lock{mutex};
     if (job.status.load() == ShaderJobStatus::Cpu) {
         lock.unlock();
@@ -416,11 +422,25 @@ void ShaderJobScheduler::Worker(bool driver) {
             return;
         }
         StartStage(*job, driver, Clock::now());
+        const bool elevate = job->priority.load(std::memory_order_relaxed) ==
+                             ShaderJobPriority::NeedNow;
         lock.unlock();
-        if (driver) {
-            RunDriver(job);
-        } else {
-            RunCpu(job, false);
+        if (elevate) {
+            Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
+            Common::SetCurrentThreadToPerformanceCores();
+        }
+        {
+            SCOPE_EXIT {
+                if (elevate) {
+                    Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
+                    Common::SetCurrentThreadToBackgroundWork();
+                }
+            };
+            if (driver) {
+                RunDriver(job);
+            } else {
+                RunCpu(job, false);
+            }
         }
         job.reset();
         lock.lock();
@@ -540,10 +560,14 @@ void ShaderJobScheduler::RunCpu(const JobPtr& job, bool run_driver_here) {
                 }
                 job->queued_priority = job->priority.load();
                 driver_queue[Index(job->queued_priority)].push_back(job);
-                driver_condition.notify_one();
-                // Wakes a RunOrWait caller waiting out the CPU stage, so it runs the driver stage
-                // itself instead of waiting behind the driver pool.
+                const bool caller_waiting =
+                    job->callers_waiting.load(std::memory_order_acquire) != 0;
+                // Wake a RunOrWait caller first; if one is already waiting on a high-priority
+                // thread, let it take RunDriver directly without racing a Low-priority worker.
                 job->condition.notify_all();
+                if (!caller_waiting) {
+                    driver_condition.notify_one();
+                }
             }
         }
     }

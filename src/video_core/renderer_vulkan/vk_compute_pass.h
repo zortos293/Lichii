@@ -192,6 +192,8 @@ private:
     StagingBufferPool& staging_buffer_pool;
     ComputePassDescriptorQueue& compute_pass_descriptor_queue;
     MemoryAllocator& memory_allocator;
+    u64 pending_flush_bytes{};
+    u64 last_flush_tick{};
 };
 
 /// Compresses an RGBA8 image level to BC1 or BC3 blocks in a buffer (bc_encoder.comp).
@@ -206,6 +208,13 @@ public:
     /// `out_offset` bytes past `buffer_offset`; blocks are row-major, layer after layer.
     void Encode(VkImageView source, u32 width, u32 height, u32 layers, bool bc3, VkBuffer buffer,
                 VkDeviceSize buffer_offset, VkDeviceSize buffer_size, VkDeviceSize out_offset);
+
+    /// Batched version of Encode across all mip levels of one layer batch, binding the compute
+    /// pipeline once and recording a single command-buffer closure.
+    void EncodeLevels(std::span<const vk::ImageView> level_views, u32 base_width, u32 base_height,
+                      u32 levels, u32 layers, bool bc3, VkBuffer buffer, VkDeviceSize buffer_offset,
+                      VkDeviceSize buffer_size, std::span<const u64> level_offsets,
+                      std::span<const u64> layer_bytes, u32 base_layer);
 
 private:
     Scheduler& scheduler;

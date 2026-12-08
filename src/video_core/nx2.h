@@ -177,6 +177,13 @@ inline bool Nx2InSemaphoreFirstPage(u64 address) {
     return Nx2IsSemaphoreRegion(address & ~u64{0xfff});
 }
 
+[[nodiscard]] inline bool Nx2InSemaphoreRegion(u64 address) {
+    const u64 page = address & ~u64{0xfff};
+    std::shared_lock lock{g_nx2_semaphore_regions_mutex};
+    return g_nx2_semaphore_regions.contains(page) ||
+           (page >= 0x1000 && g_nx2_semaphore_regions.contains(page - 0x1000));
+}
+
 /// Some first-page words also get direct releases of their own counter (a queue's fence at
 /// offset 0). A mirrored release into such a word would show the guest CPU another counter's
 /// progress, so its waits end before the work they wait for has run. Mirrored releases into

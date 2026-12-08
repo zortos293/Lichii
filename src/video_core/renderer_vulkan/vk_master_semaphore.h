@@ -66,14 +66,18 @@ public:
     static void ReportWaitSamples(double seconds);
 
     /// Submits the device graphics queue, updating the tick as necessary
-    VkResult SubmitQueue(vk::CommandBuffer& cmdbuf, vk::CommandBuffer& upload_cmdbuf,
+    VkResult SubmitQueue(vk::CommandBuffer& cmdbuf, VkCommandBuffer upload_cmdbuf,
                          VkSemaphore signal_semaphore, VkSemaphore wait_semaphore, u64 host_tick);
 
+    /// Submits a sparse bind ordered ahead of subsequent queue submissions via timeline semaphore
+    /// (caller must hold Scheduler::submit_mutex).
+    VkResult BindSparse(const VkBindSparseInfo& bind_info);
+
 private:
-    VkResult SubmitQueueTimeline(vk::CommandBuffer& cmdbuf, vk::CommandBuffer& upload_cmdbuf,
+    VkResult SubmitQueueTimeline(vk::CommandBuffer& cmdbuf, VkCommandBuffer upload_cmdbuf,
                                  VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
                                  u64 host_tick);
-    VkResult SubmitQueueFence(vk::CommandBuffer& cmdbuf, vk::CommandBuffer& upload_cmdbuf,
+    VkResult SubmitQueueFence(vk::CommandBuffer& cmdbuf, VkCommandBuffer upload_cmdbuf,
                               VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
                               u64 host_tick);
 
@@ -90,6 +94,10 @@ private:
 private:
     const Device& device;             ///< Device.
     vk::Semaphore semaphore;          ///< Timeline semaphore.
+    vk::Semaphore sparse_semaphore;   ///< Timeline semaphore ordering sparse binds before submits.
+    u64 sparse_tick{0};               ///< Latest signaled value on sparse_semaphore (under submit_mutex).
+    u64 pending_sparse_wait{0};       ///< Value subsequent submits must wait on until sparse_wait_until_tick retires.
+    u64 sparse_wait_until_tick{0};    ///< Host tick whose completion proves pending_sparse_wait is signaled.
     /// On their own cache lines: the GPU thread reads current_tick several times a draw, while
     /// threads refreshing gpu_tick would otherwise make each of those reads miss.
     alignas(64) std::atomic<u64> gpu_tick{0};     ///< Current known GPU tick.

@@ -138,7 +138,15 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::LoadStorage32:
     case IR::Opcode::LoadStorage64:
     case IR::Opcode::LoadStorage128:
-        info.requires_coherent_global_memory |= inst.Flags<bool>();
+        if (inst.Flags<bool>()) {
+            info.requires_coherent_global_memory = true;
+            if (inst.Arg(0).IsImmediate()) {
+                const u32 binding = inst.Arg(0).U32();
+                if (binding < info.storage_buffers_descriptors.size()) {
+                    info.storage_buffers_descriptors[binding].is_coherent = true;
+                }
+            }
+        }
         break;
     default:
         break;

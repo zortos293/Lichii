@@ -178,6 +178,7 @@ struct Memory::Impl {
                        Common::MemoryPermission perms) {
         ASSERT_MSG((size & LICHII_PAGEMASK) == 0, "non-page aligned size: {:016X}", size);
         ASSERT_MSG((vaddr & LICHII_PAGEMASK) == 0, "non-page aligned base: {:016X}", vaddr);
+        map_generation.fetch_add(1, std::memory_order_release);
 
         if (!current_page_table->fastmem_arena
 #ifdef HAS_HYPERVISOR
@@ -584,6 +585,17 @@ struct Memory::Impl {
                 }
             }
         }
+    }
+
+    [[nodiscard]] bool CanBridgeCachedProtection() const noexcept {
+        static const bool nx2_no_reactive = [] {
+            const char* value = std::getenv("EDEN_NX2_NO_REACTIVE");
+            return value != nullptr && value[0] == '1';
+        }();
+        const bool reactive_flushing =
+            Settings::ReactiveFlushing() &&
+            !(nx2_no_reactive && Settings::CurrentProgramIsSwitch2());
+        return reactive_flushing || armed_read_trap_count.load(std::memory_order_acquire) == 0;
     }
 
     void RasterizerMarkRegionCached(u64 vaddr, u64 size, bool cached) {
@@ -1001,6 +1013,7 @@ struct Memory::Impl {
 
         const auto end = base + size;
         ASSERT_MSG(end <= page_table.entries.size(), "out of range mapping at {:016X}", base + page_table.entries.size());
+        map_generation.fetch_add(1, std::memory_order_release);
 
         if (!target) {
             ASSERT_MSG(type != Common::PageType::Memory,
@@ -1538,6 +1551,7 @@ struct Memory::Impl {
     std::array<VideoCore::RasterizerDownloadArea, Core::Hardware::NUM_CPU_CORES> rasterizer_read_areas{};
     std::array<u64, Core::Hardware::NUM_CPU_CORES> read_area_generations{};
     std::atomic<u64> read_trap_generation{};
+    std::atomic<u64> map_generation{1};
     struct SwTrapBlock {
         std::array<std::atomic<u64>, 512> words{};
     };
@@ -1765,6 +1779,14 @@ void Memory::RasterizerMarkRegionCached(Common::ProcessAddress vaddr, u64 size, 
 
 void Memory::RasterizerArmReadTraps(Common::ProcessAddress vaddr, u64 size) {
     impl->RasterizerArmReadTraps(GetInteger(vaddr), size);
+}
+
+bool Memory::CanBridgeCachedProtection() const noexcept {
+    return impl->CanBridgeCachedProtection();
+}
+
+u64 Memory::GetMapGeneration() const noexcept {
+    return impl->map_generation.load(std::memory_order_acquire);
 }
 
 void Memory::MarkRegionDebug(Common::ProcessAddress vaddr, u64 size, bool debug) {

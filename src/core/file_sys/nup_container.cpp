@@ -31,12 +31,14 @@
 #else
 #include <cerrno>
 #include <csignal>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
 #include "common/fs/file.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/memory_detect.h"
 #include "common/swap.h"
 #include "core/file_sys/common_funcs.h"
 #include "core/file_sys/content_archive.h"
@@ -237,15 +239,203 @@ bool Sha256(const u8* data, std::size_t size, std::array<u8, 0x20>& out) {
     return length == out.size();
 }
 
-/// Bytes read from the extent per decode step; a read decodes at most one step past its end.
-constexpr std::size_t DecodeInputChunk = 128 * 1024;
-/// How far past the decoded prefix a read may end and still decode only up to its end.
-constexpr u64 NearDecode = 1024 * 1024;
+/// Bytes read from the extent per decode step; small prefixes stay light while larger streams read
+/// 512 KiB chunks to cut VFS and OS I/O overhead.
+constexpr std::size_t DecodeInputChunkSmall = 128 * 1024;
+constexpr std::size_t DecodeInputChunkLarge = 512 * 1024;
 /// What a zstd decoder holds while a member is partly decoded (measured: about 221 KiB).
 constexpr std::size_t DecoderCharge = 256 * 1024;
 /// Partly decoded spilled members that keep their decoder, and with it a window of up to
 /// 128 MiB; another one restarts from its first frame when read past its prefix again.
-constexpr std::size_t MaxSpillDecoders = 2;
+constexpr std::size_t MaxSpillDecoders = 4;
+/// Reusable ZSTD_DCtx instances kept per container to avoid repeated multi-MiB allocator churn.
+constexpr std::size_t MaxPooledDecoders = 8;
+
+/// Positional read/write handle for spilled NUP members: concurrent readers and the single
+/// decoder share one OS handle without seeking, locking, or reopening at EOF.
+class SpillFile {
+public:
+    SpillFile() = default;
+    ~SpillFile() {
+        Close();
+    }
+    SpillFile(const SpillFile&) = delete;
+    SpillFile& operator=(const SpillFile&) = delete;
+
+    bool Open(const std::filesystem::path& path) {
+        Close();
+#ifdef _WIN32
+        handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                             CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_OVERLAPPED,
+                             nullptr);
+        return handle != INVALID_HANDLE_VALUE;
+#else
+        fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        return fd >= 0;
+#endif
+    }
+
+    void Close() {
+#ifdef _WIN32
+        if (handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle);
+            handle = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+#endif
+    }
+
+    bool IsOpen() const {
+#ifdef _WIN32
+        return handle != INVALID_HANDLE_VALUE;
+#else
+        return fd >= 0;
+#endif
+    }
+
+    std::size_t ReadAt(u64 offset, std::span<u8> data) const {
+        if (!IsOpen() || data.empty()) {
+            return 0;
+        }
+#ifdef _WIN32
+        const HANDLE ev = ThreadEvent();
+        if (ev == nullptr) {
+            return 0;
+        }
+        std::size_t total = 0;
+        while (total < data.size()) {
+            const u64 pos = offset + total;
+            OVERLAPPED ov{};
+            ov.Offset = static_cast<DWORD>(pos & 0xFFFFFFFFULL);
+            ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
+            ov.hEvent = ev;
+            const DWORD chunk = static_cast<DWORD>(
+                (std::min<std::size_t>)(data.size() - total, 0x40000000U));
+            DWORD got = 0;
+            if (!ReadFile(handle, data.data() + total, chunk, &got, &ov)) {
+                const DWORD err = GetLastError();
+                if (err == ERROR_IO_PENDING) {
+                    if (!GetOverlappedResult(handle, &ov, &got, TRUE)) {
+                        if (GetLastError() == ERROR_HANDLE_EOF) {
+                            total += got;
+                        }
+                        break;
+                    }
+                } else {
+                    if (err == ERROR_HANDLE_EOF) {
+                        total += got;
+                    }
+                    break;
+                }
+            }
+            if (got == 0) {
+                break;
+            }
+            total += got;
+        }
+        return total;
+#else
+        std::size_t total = 0;
+        while (total < data.size()) {
+            const std::size_t chunk = (std::min<std::size_t>)(data.size() - total, 0x40000000U);
+            const ssize_t n =
+                ::pread(fd, data.data() + total, chunk, static_cast<off_t>(offset + total));
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (n == 0) {
+                break;
+            }
+            total += static_cast<std::size_t>(n);
+        }
+        return total;
+#endif
+    }
+
+    std::size_t WriteAt(u64 offset, std::span<const u8> data) const {
+        if (!IsOpen() || data.empty()) {
+            return 0;
+        }
+#ifdef _WIN32
+        const HANDLE ev = ThreadEvent();
+        if (ev == nullptr) {
+            return 0;
+        }
+        std::size_t total = 0;
+        while (total < data.size()) {
+            const u64 pos = offset + total;
+            OVERLAPPED ov{};
+            ov.Offset = static_cast<DWORD>(pos & 0xFFFFFFFFULL);
+            ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
+            ov.hEvent = ev;
+            const DWORD chunk = static_cast<DWORD>(
+                (std::min<std::size_t>)(data.size() - total, 0x40000000U));
+            DWORD written = 0;
+            if (!WriteFile(handle, data.data() + total, chunk, &written, &ov)) {
+                const DWORD err = GetLastError();
+                if (err == ERROR_IO_PENDING) {
+                    if (!GetOverlappedResult(handle, &ov, &written, TRUE)) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if (written == 0) {
+                break;
+            }
+            total += written;
+        }
+        return total;
+#else
+        std::size_t total = 0;
+        while (total < data.size()) {
+            const std::size_t chunk = (std::min<std::size_t>)(data.size() - total, 0x40000000U);
+            const ssize_t n =
+                ::pwrite(fd, data.data() + total, chunk, static_cast<off_t>(offset + total));
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (n == 0) {
+                break;
+            }
+            total += static_cast<std::size_t>(n);
+        }
+        return total;
+#endif
+    }
+
+private:
+#ifdef _WIN32
+    static HANDLE ThreadEvent() {
+        struct EventGuard {
+            HANDLE handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            ~EventGuard() {
+                if (handle != nullptr) {
+                    CloseHandle(handle);
+                }
+            }
+        };
+        thread_local EventGuard event;
+        return event.handle;
+    }
+
+    HANDLE handle{INVALID_HANDLE_VALUE};
+#else
+    int fd{-1};
+#endif
+};
 
 bool HasSwitch2ResourceTable(const VirtualDir& dir) {
     return std::ranges::any_of(dir->GetFiles(), [](const VirtualFile& file) {
@@ -284,9 +474,8 @@ struct NupMember {
     std::unique_ptr<u8[]> data;
 
     // A larger member, decoded into a temporary file.
-    std::mutex file_mutex;
     std::filesystem::path path;
-    Common::FS::IOFile file;
+    SpillFile file;
 };
 
 /// Members of one container, shared by all files opened from it. In-memory members are charged
@@ -299,15 +488,62 @@ struct NupDecompressCache {
         std::shared_ptr<NupMember> member;
     };
 
+    ~NupDecompressCache() {
+        for (ZSTD_DCtx* dctx : dctx_pool) {
+            ZSTD_freeDCtx(dctx);
+        }
+    }
+
     std::mutex mutex;
     std::list<Entry> lru;
     std::unordered_map<std::size_t, std::list<Entry>::iterator> index;
     std::unordered_map<std::size_t, std::shared_ptr<NupMember>> spills;
     // Spilled members holding a decoder, newest first.
     std::list<NupMember*> spill_decoders;
+    std::vector<ZSTD_DCtx*> dctx_pool;
     std::size_t bytes{};
     std::size_t cap{};
     std::filesystem::path spill_dir;
+
+    ZSTD_DCtx* AcquireDCtx() {
+        {
+            std::scoped_lock lock{mutex};
+            if (!dctx_pool.empty()) {
+                ZSTD_DCtx* const dctx = dctx_pool.back();
+                dctx_pool.pop_back();
+                return dctx;
+            }
+        }
+        return ZSTD_createDCtx();
+    }
+
+    void RecycleDCtxLocked(ZSTD_DCtx* dctx) {
+        if (dctx == nullptr) {
+            return;
+        }
+        if (dctx_pool.size() < MaxPooledDecoders &&
+            !ZSTD_isError(ZSTD_DCtx_reset(dctx, ZSTD_reset_session_and_parameters))) {
+            dctx_pool.push_back(dctx);
+        } else {
+            ZSTD_freeDCtx(dctx);
+        }
+    }
+
+    void RecycleDCtx(ZSTD_DCtx* dctx) {
+        if (dctx == nullptr) {
+            return;
+        }
+        if (ZSTD_isError(ZSTD_DCtx_reset(dctx, ZSTD_reset_session_and_parameters))) {
+            ZSTD_freeDCtx(dctx);
+            return;
+        }
+        std::scoped_lock lock{mutex};
+        if (dctx_pool.size() < MaxPooledDecoders) {
+            dctx_pool.push_back(dctx);
+            return;
+        }
+        ZSTD_freeDCtx(dctx);
+    }
 
     bool Spills(u64 size) const {
         return size > cap / 2;
@@ -328,9 +564,13 @@ struct NupDecompressCache {
         }
         const std::size_t charge = static_cast<std::size_t>(size) + DecoderCharge;
         while (bytes + charge > cap && !lru.empty()) {
+            auto evicted = std::move(lru.back().member);
             bytes -= lru.back().charge;
             index.erase(lru.back().file_index);
             lru.pop_back();
+            if (evicted.use_count() == 1 && evicted->dctx) {
+                RecycleDCtxLocked(evicted->dctx.release());
+            }
         }
         bytes += charge;
         lru.push_front({file_index, charge, std::make_shared<NupMember>()});
@@ -352,7 +592,7 @@ struct NupDecompressCache {
             if (!other_lock || other.decoding) {
                 continue;
             }
-            other.dctx.reset();
+            RecycleDCtxLocked(other.dctx.release());
             it = spill_decoders.erase(it);
         }
     }
@@ -386,7 +626,8 @@ public:
                std::size_t cache_index_)
         : backing(std::move(backing_)), extent_offset(extent_offset_), extent_size(extent_size_),
           uncompressed_size(uncompressed_size_), name(std::move(name_)), cache(std::move(cache_)),
-          cache_index(cache_index_), spilled(cache->Spills(uncompressed_size)) {}
+          cache_index(cache_index_), spilled(cache->Spills(uncompressed_size)),
+          spilled_member(spilled ? cache->Get(cache_index, uncompressed_size) : nullptr) {}
 
     std::string GetName() const override {
         return name;
@@ -419,12 +660,12 @@ public:
         length = std::min(length, static_cast<std::size_t>(uncompressed_size) - offset);
         const u64 end = static_cast<u64>(offset) + length;
 
-        const auto member = cache->Get(cache_index, uncompressed_size);
-        if (const u64 decoded = member->decoded.load(std::memory_order_acquire); decoded < end) {
-            // A read just past the decoded prefix, like the next chunk of a stream or the start of
-            // a file, decodes only that far. A read further in decodes the whole member, as the
-            // old reader did, so a random reader stalls once per member rather than repeatedly.
-            const u64 target = end - decoded <= NearDecode ? end : uncompressed_size;
+        const auto member = spilled ? spilled_member : cache->Get(cache_index, uncompressed_size);
+        u64 decoded = member->decoded.load(std::memory_order_acquire);
+        if (decoded < end) {
+            // Decode only as far as this read needs (plus the current input chunk's natural tail)
+            // so mid-file seeks in large streaming packs do not stall decoding to EOF.
+            const u64 target = std::min(uncompressed_size, end);
             if (!DecodeTo(*member, end, target)) {
                 return 0;
             }
@@ -433,11 +674,9 @@ public:
             std::memcpy(data, member->data.get() + offset, length);
             return length;
         }
-        std::scoped_lock lock{member->file_mutex};
-        if (!member->file.Seek(static_cast<s64>(offset))) {
-            return 0;
-        }
-        return member->file.ReadSpan(std::span{data, length});
+        // Bytes below `decoded` are written to the OS page cache before `decoded` is released, so
+        // concurrent positional reads are safe even while decoding continues ahead.
+        return member->file.ReadAt(static_cast<u64>(offset), std::span{data, length});
     }
 
     std::size_t Write(const u8*, std::size_t, std::size_t) override {
@@ -464,7 +703,7 @@ private:
             }
             member.decoding = true;
             lock.unlock();
-            const bool ok = DecodeStep(member);
+            const bool ok = DecodeStep(member, target);
             lock.lock();
             member.decoding = false;
             member.failed = !ok;
@@ -475,10 +714,10 @@ private:
 
     /// Decodes the next input chunk; the caller owns the member's decoder. The last byte is
     /// published only once the extent has ended exactly at the file size. False on failure.
-    bool DecodeStep(NupMember& member) const {
+    bool DecodeStep(NupMember& member, u64 target) const {
         u64 decoded = member.decoded.load(std::memory_order_relaxed);
         const auto finish = [&] {
-            member.dctx.reset();
+            cache->RecycleDCtx(member.dctx.release());
             if (spilled) {
                 cache->RemoveSpillDecoder(member);
             } else {
@@ -506,10 +745,7 @@ private:
                     member.path = cache->spill_dir / fmt::format("{}-{:08x}{:08x}-{}.tmp",
                                                                  CurrentProcessId(), random(),
                                                                  random(), cache_index);
-                    member.file.Open(member.path, Common::FS::FileAccessMode::Write);
-                    member.file.Close();
-                    member.file.Open(member.path, Common::FS::FileAccessMode::ReadWrite);
-                    if (!member.file.IsOpen()) {
+                    if (!member.file.Open(member.path)) {
                         return fail("cannot create the temporary file");
                     }
 #ifndef _WIN32
@@ -525,7 +761,7 @@ private:
             }
             // A spilled member whose decoder was freed starts over; output already in its
             // temporary file is decoded again but not rewritten.
-            member.dctx.reset(ZSTD_createDCtx());
+            member.dctx.reset(cache->AcquireDCtx());
             if (!member.dctx) {
                 return fail("cannot create a decoder");
             }
@@ -540,10 +776,13 @@ private:
             }
         }
 
-        thread_local std::vector<u8> input(DecodeInputChunk);
+        thread_local std::vector<u8> input(DecodeInputChunkLarge);
         thread_local std::vector<u8> output(ZSTD_DStreamOutSize());
+        const u64 remaining_needed = target > decoded ? target - decoded : 0;
+        const std::size_t step_limit =
+            remaining_needed > DecodeInputChunkSmall ? DecodeInputChunkLarge : DecodeInputChunkSmall;
         const auto chunk = static_cast<std::size_t>(
-            std::min<u64>(DecodeInputChunk, extent_size - member.consumed));
+            std::min<u64>(step_limit, extent_size - member.consumed));
         if (backing->Read(input.data(), chunk,
                           static_cast<std::size_t>(extent_offset + member.consumed)) != chunk) {
             return fail("short read of the compressed data");
@@ -570,10 +809,9 @@ private:
             const u64 from = std::max(member.produced, decoded);
             if (spilled && member.produced + produced > from) {
                 const auto count = static_cast<std::size_t>(member.produced + produced - from);
-                std::scoped_lock file_lock{member.file_mutex};
-                if (!member.file.Seek(static_cast<s64>(from)) ||
-                    member.file.WriteSpan(std::span<const u8>{
-                        output.data() + (from - member.produced), count}) != count) {
+                if (member.file.WriteAt(
+                        from, std::span<const u8>{output.data() + (from - member.produced),
+                                                  count}) != count) {
                     return fail("cannot write the temporary file");
                 }
             }
@@ -610,6 +848,7 @@ private:
     std::shared_ptr<NupDecompressCache> cache;
     std::size_t cache_index;
     bool spilled;
+    std::shared_ptr<NupMember> spilled_member;
 };
 
 } // namespace
@@ -631,10 +870,18 @@ bool NupContainer::IsNupFile(const VirtualFile& file) {
     return magic == HeaderMagic;
 }
 
+std::size_t NupContainer::AdaptiveDefaultCacheCap() {
+    if (Common::GetMemInfo().TotalPhysicalMemory >= (u64{24} << 30) &&
+        !Common::IsHostLowOnMemory()) {
+        return std::size_t{1024} * 1024 * 1024;
+    }
+    return DefaultCacheCap;
+}
+
 NupContainer::NupContainer(VirtualFile file_, std::size_t memory_cache_cap,
                            std::filesystem::path spill_dir_)
     : file(std::move(file_)), cache(std::make_shared<NupDecompressCache>()) {
-    cache->cap = memory_cache_cap;
+    cache->cap = memory_cache_cap != 0 ? memory_cache_cap : AdaptiveDefaultCacheCap();
     cache->spill_dir = spill_dir_.empty()
                            ? Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) / "nup"
                            : std::move(spill_dir_);
@@ -1098,7 +1345,13 @@ VirtualFile NupContainer::OpenFileAs(std::size_t file_index, const std::string& 
                                         name, cache, file_index);
 }
 
-std::optional<bool> NupContainer::HasZstdMagic(std::size_t file_index) const {
+struct NupContainer::ZstdProbeScratch {
+    std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> dctx{nullptr, &ZSTD_freeDCtx};
+    std::vector<u8> buffer;
+};
+
+std::optional<bool> NupContainer::HasZstdMagic(std::size_t file_index,
+                                               ZstdProbeScratch& scratch) const {
     const FileNode& node = files[file_index];
     if (node.size < ZstdMagic.size()) {
         return false;
@@ -1114,17 +1367,26 @@ std::optional<bool> NupContainer::HasZstdMagic(std::size_t file_index) const {
     // The first block decodes the first bytes, and a block takes at most 128 KiB plus headers.
     const std::size_t compressed_size =
         static_cast<std::size_t>(std::min<u64>(node.extent_size, 132 * 1024));
-    const auto compressed =
-        file->ReadBytes(compressed_size, static_cast<std::size_t>(node.extent_offset));
-    std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> dctx{ZSTD_createDCtx(), &ZSTD_freeDCtx};
-    if (compressed.size() != compressed_size || !dctx) {
+    if (scratch.buffer.size() < compressed_size) {
+        scratch.buffer.resize(compressed_size);
+    }
+    if (file->Read(scratch.buffer.data(), compressed_size,
+                   static_cast<std::size_t>(node.extent_offset)) != compressed_size) {
         return std::nullopt;
     }
-    ZSTD_DCtx_setParameter(dctx.get(), ZSTD_d_windowLogMax, ZSTD_WINDOWLOG_MAX);
-    ZSTD_inBuffer input{compressed.data(), compressed.size(), 0};
+    if (!scratch.dctx) {
+        scratch.dctx.reset(ZSTD_createDCtx());
+        if (!scratch.dctx) {
+            return std::nullopt;
+        }
+        ZSTD_DCtx_setParameter(scratch.dctx.get(), ZSTD_d_windowLogMax, ZSTD_WINDOWLOG_MAX);
+    } else {
+        ZSTD_DCtx_reset(scratch.dctx.get(), ZSTD_reset_session_only);
+    }
+    ZSTD_inBuffer input{scratch.buffer.data(), compressed_size, 0};
     ZSTD_outBuffer output{head.data(), head.size(), 0};
     while (output.pos < output.size && input.pos < input.size) {
-        if (ZSTD_isError(ZSTD_decompressStream(dctx.get(), &output, &input))) {
+        if (ZSTD_isError(ZSTD_decompressStream(scratch.dctx.get(), &output, &input))) {
             return std::nullopt;
         }
     }
@@ -1135,7 +1397,8 @@ std::optional<bool> NupContainer::HasZstdMagic(std::size_t file_index) const {
 }
 
 std::optional<std::size_t> NupContainer::FindStandIn(std::size_t damaged,
-                                                     std::span<const std::size_t> siblings) const {
+                                                     std::span<const std::size_t> siblings,
+                                                     ZstdProbeScratch& scratch) const {
     // Same directory and same last name token ("Nrm.bntx.zs"), longest common name prefix,
     // then the closest size: a texture of the same kind and, often, the same resolution.
     const std::string& name = files[damaged].name;
@@ -1161,7 +1424,7 @@ std::optional<std::size_t> NupContainer::FindStandIn(std::size_t damaged,
         if (best && (prefix < best_prefix || (prefix == best_prefix && gap >= best_gap))) {
             continue;
         }
-        if (HasZstdMagic(candidate) != true) {
+        if (HasZstdMagic(candidate, scratch) != true) {
             continue;
         }
         best = candidate;
@@ -1171,7 +1434,8 @@ std::optional<std::size_t> NupContainer::FindStandIn(std::size_t damaged,
     return best;
 }
 
-void NupContainer::BuildDirTree(u32 dir_index, VectorVfsDirectory& out, bool serve_stand_ins) {
+void NupContainer::BuildDirTree(u32 dir_index, VectorVfsDirectory& out, bool serve_stand_ins,
+                                ZstdProbeScratch& scratch) {
     const DirNode& node = dirs[dir_index];
     const u64 end = static_cast<u64>(node.first_child) + node.child_count;
     std::vector<std::size_t> dir_files;
@@ -1185,7 +1449,7 @@ void NupContainer::BuildDirTree(u32 dir_index, VectorVfsDirectory& out, bool ser
             // which a zeroed range does: only those members need their header checked.
             const FileNode& member = files[index];
             if (serve_stand_ins && member.codec == CodecZstd && member.name.ends_with(".zs") &&
-                HasZstdMagic(index) == false) {
+                HasZstdMagic(index, scratch) == false) {
                 damaged.push_back(index);
             } else {
                 out.AddFile(OpenFile(index));
@@ -1194,12 +1458,12 @@ void NupContainer::BuildDirTree(u32 dir_index, VectorVfsDirectory& out, bool ser
             auto sub = std::make_shared<VectorVfsDirectory>(std::vector<VirtualFile>{},
                                                             std::vector<VirtualDir>{},
                                                             dirs[child].name);
-            BuildDirTree(child, *sub, serve_stand_ins);
+            BuildDirTree(child, *sub, serve_stand_ins, scratch);
             out.AddDirectory(sub);
         }
     }
     for (const std::size_t index : damaged) {
-        const std::optional<std::size_t> stand_in = FindStandIn(index, dir_files);
+        const std::optional<std::size_t> stand_in = FindStandIn(index, dir_files, scratch);
         if (!stand_in) {
             LOG_WARNING(Loader,
                         "NUP: {} has no zstd header, so this dump is damaged and the game cannot "
@@ -1219,7 +1483,8 @@ void NupContainer::BuildDirTree(u32 dir_index, VectorVfsDirectory& out, bool ser
 VirtualDir NupContainer::BuildPackageDir(u32 dir_index, bool serve_stand_ins) {
     auto out = std::make_shared<VectorVfsDirectory>(std::vector<VirtualFile>{},
                                                     std::vector<VirtualDir>{}, dirs[dir_index].name);
-    BuildDirTree(dir_index, *out, serve_stand_ins);
+    ZstdProbeScratch scratch;
+    BuildDirTree(dir_index, *out, serve_stand_ins, scratch);
     return out;
 }
 

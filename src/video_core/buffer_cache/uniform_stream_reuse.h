@@ -95,42 +95,44 @@ inline void ResetUniformStreamReuse() noexcept {
     }
 }
 
-/// Binds the small uniform buffer at `device_addr` for (stage, cbuf `index`) through the stream
-/// buffer, reusing the slot's previous allocation when the bytes and the command buffer are the
-/// same. Returns false (nothing bound) when the buffer does not qualify, so the caller binds it
-/// the classic way.
-template <class Runtime, class DeviceMemory>
-[[nodiscard]] bool BindSmallUniformReusing(Runtime& runtime, DeviceMemory& device_memory,
-                                           size_t stage, u32 index, u32 binding_index,
-                                           u64 device_addr, u32 size, bool verify_keeps = true) {
-    using Reuse = UniformStreamReuse<typename Runtime::StreamUniformRef>;
-    if (size == 0 || size > Reuse::MaxBytes || stage >= Reuse::NumStages ||
-        index >= Reuse::NumSlots) {
-        return false;
-    }
-    Reuse& reuse = UniformStreamReuseState<typename Runtime::StreamUniformRef>();
-    typename Reuse::Slot& slot = reuse.slots[stage][index];
-    slot.device_addr = device_addr;
-    const u8* direct_ptr = nullptr;
-    if constexpr (requires(DeviceMemory& dm, u64 addr) { dm.template GetPointer<u8>(addr); }) {
-        constexpr u64 PageSize = 4096;
+namespace uniform_reuse_detail {
+
+template <class DeviceMemory>
+[[nodiscard]] inline const u8* DirectUniformPointer(DeviceMemory& device_memory, u64 device_addr,
+                                                    u32 size) {
+    if constexpr (requires { device_memory.template GetPointer<u8>(device_addr); }) {
+        constexpr u64 PageSize = 0x1000ULL;
         const u64 page_off = device_addr & (PageSize - 1);
         if (page_off + size <= PageSize) [[likely]] {
-            direct_ptr = device_memory.template GetPointer<u8>(device_addr);
+            return device_memory.template GetPointer<u8>(device_addr);
         } else if (const u8* const p0 = device_memory.template GetPointer<u8>(device_addr)) {
             const u64 first_chunk = PageSize - page_off;
             const u8* const p1 = device_memory.template GetPointer<u8>(device_addr + first_chunk);
             if (p1 == p0 + first_chunk) [[likely]] {
-                direct_ptr = p0;
+                return p0;
             }
         }
     }
+    if constexpr (requires { device_memory.GetSpan(device_addr, size); }) {
+        return device_memory.GetSpan(device_addr, size);
+    }
+    return nullptr;
+}
+
+template <class Runtime, class DeviceMemory, class Reuse>
+[[nodiscard]] bool BindUniformSlotReusing(Reuse& reuse, typename Reuse::Slot& slot,
+                                          Runtime& runtime, DeviceMemory& device_memory,
+                                          size_t bind_stage, u32 binding_index, u64 device_addr,
+                                          u32 size, bool verify_keeps, u32* kept_size) {
+    const u8* const direct_ptr = DirectUniformPointer(device_memory, device_addr, size);
+
     if (slot.direct != 0) {
         // Keeps use the allocation, not its CPU copy. The next comparison and the verifier
         // still need the previous bind's bytes. Never read back from `span` (write-combined BAR).
         const bool snapshot = --slot.direct == 0 || verify_keeps;
+        slot.device_addr = device_addr;
         slot.size = size;
-        const std::span<u8> span = runtime.BindMappedUniformBuffer(stage, binding_index, size);
+        const std::span<u8> span = runtime.BindMappedUniformBuffer(bind_stage, binding_index, size);
         if (direct_ptr != nullptr) [[likely]] {
             std::memcpy(span.data(), direct_ptr, size);
             if (snapshot) {
@@ -144,21 +146,25 @@ template <class Runtime, class DeviceMemory>
         }
         slot.ref = runtime.LastStreamUniformRef();
         slot.tick = runtime.CurrentTick();
+        if (kept_size != nullptr) {
+            *kept_size = size;
+        }
         return true;
     }
-    if (slot.size != size) {
+    if (slot.size < size) {
+        slot.device_addr = device_addr;
         slot.size = size;
         const bool enter_direct = ++slot.misses >= Reuse::MissStreak;
         if (enter_direct) {
             slot.misses = 0;
             slot.direct = slot.direct_cap;
             if (slot.direct_cap < Reuse::DirectBindsMax) {
-                slot.direct_cap = static_cast<u16>((std::min<u32>)(
-                    u32{slot.direct_cap} * 2, Reuse::DirectBindsMax));
+                slot.direct_cap = static_cast<u16>(
+                    (std::min<u32>)(u32{slot.direct_cap} * 2, Reuse::DirectBindsMax));
             }
         }
         const bool keep_copy = !enter_direct || verify_keeps;
-        const std::span<u8> span = runtime.BindMappedUniformBuffer(stage, binding_index, size);
+        const std::span<u8> span = runtime.BindMappedUniformBuffer(bind_stage, binding_index, size);
         if (direct_ptr != nullptr) [[likely]] {
             std::memcpy(span.data(), direct_ptr, size);
             if (keep_copy) {
@@ -172,6 +178,9 @@ template <class Runtime, class DeviceMemory>
         }
         slot.ref = runtime.LastStreamUniformRef();
         slot.tick = runtime.CurrentTick();
+        if (kept_size != nullptr) {
+            *kept_size = size;
+        }
         return true;
     }
     const u8* src = direct_ptr;
@@ -185,19 +194,28 @@ template <class Runtime, class DeviceMemory>
     if (same_bytes && slot.tick == runtime.CurrentTick()) {
         slot.misses = 0;
         slot.direct_cap = Reuse::DirectBinds;
+        if (slot.device_addr != device_addr) {
+            slot.device_addr = device_addr;
+            slot.size = size;
+        }
         runtime.RebindStreamUniform(slot.ref, size);
+        if (kept_size != nullptr) {
+            *kept_size = size;
+        }
         return true;
     }
-    const std::span<u8> span = runtime.BindMappedUniformBuffer(stage, binding_index, size);
+    const std::span<u8> span = runtime.BindMappedUniformBuffer(bind_stage, binding_index, size);
     std::memcpy(span.data(), src, size);
+    slot.device_addr = device_addr;
+    slot.size = size;
     if (!same_bytes) {
         const bool enter_direct = ++slot.misses >= Reuse::MissStreak;
         if (enter_direct) {
             slot.misses = 0;
             slot.direct = slot.direct_cap;
             if (slot.direct_cap < Reuse::DirectBindsMax) {
-                slot.direct_cap = static_cast<u16>((std::min<u32>)(
-                    u32{slot.direct_cap} * 2, Reuse::DirectBindsMax));
+                slot.direct_cap = static_cast<u16>(
+                    (std::min<u32>)(u32{slot.direct_cap} * 2, Reuse::DirectBindsMax));
             }
         }
         if (!enter_direct || verify_keeps) {
@@ -210,59 +228,114 @@ template <class Runtime, class DeviceMemory>
     slot.ref = runtime.LastStreamUniformRef();
     // After the allocation: the tick the stream region is tagged with is the one current now.
     slot.tick = runtime.CurrentTick();
+    if (kept_size != nullptr) {
+        *kept_size = size;
+    }
     return true;
 }
 
-/// Whether RebindKeptUniform binds the slot's last allocation again for this range: the slot's
-/// last bind read the same range in the command buffer that is current now.
-template <class Runtime>
-[[nodiscard]] bool KeptUniformMatches(Runtime& runtime, size_t stage, u32 index, u64 device_addr,
-                                      u32 size) {
+} // namespace uniform_reuse_detail
+
+/// Binds the small uniform buffer at `device_addr` for (stage, cbuf `index`) through the stream
+/// buffer, reusing the slot's previous allocation when the bytes and the command buffer are the
+/// same. Returns false (nothing bound) when the buffer does not qualify, so the caller binds it
+/// the classic way.
+template <class Runtime, class DeviceMemory>
+[[nodiscard]] bool BindSmallUniformReusing(
+    UniformStreamReuse<typename Runtime::StreamUniformRef>& reuse, Runtime& runtime,
+    DeviceMemory& device_memory, size_t stage, u32 index, u32 binding_index, u64 device_addr,
+    u32 size, bool verify_keeps, u32* kept_size = nullptr) {
     using Reuse = UniformStreamReuse<typename Runtime::StreamUniformRef>;
     if (size == 0 || size > Reuse::MaxBytes || stage >= Reuse::NumStages ||
         index >= Reuse::NumSlots) {
         return false;
     }
-    const typename Reuse::Slot& slot =
-        UniformStreamReuseState<typename Runtime::StreamUniformRef>().slots[stage][index];
-    return slot.size == size && slot.device_addr == device_addr &&
+    return uniform_reuse_detail::BindUniformSlotReusing(
+        reuse, reuse.slots[stage][index], runtime, device_memory, stage, binding_index, device_addr,
+        size, verify_keeps, kept_size);
+}
+
+template <class Runtime, class DeviceMemory>
+[[nodiscard]] bool BindSmallUniformReusing(Runtime& runtime, DeviceMemory& device_memory,
+                                           size_t stage, u32 index, u32 binding_index,
+                                           u64 device_addr, u32 size, bool verify_keeps = true) {
+    return BindSmallUniformReusing(UniformStreamReuseState<typename Runtime::StreamUniformRef>(),
+                                   runtime, device_memory, stage, index, binding_index, device_addr,
+                                   size, verify_keeps);
+}
+
+/// Whether RebindKeptUniform binds the slot's last allocation again for this range: the slot's
+/// last bind read the same range (or a larger prefix of it) in the command buffer that is current.
+template <class Runtime>
+[[nodiscard]] bool KeptUniformMatches(
+    const UniformStreamReuse<typename Runtime::StreamUniformRef>& reuse, Runtime& runtime,
+    size_t stage, u32 index, u64 device_addr, u32 size) {
+    using Reuse = UniformStreamReuse<typename Runtime::StreamUniformRef>;
+    if (size == 0 || size > Reuse::MaxBytes || stage >= Reuse::NumStages ||
+        index >= Reuse::NumSlots) {
+        return false;
+    }
+    const typename Reuse::Slot& slot = reuse.slots[stage][index];
+    return slot.size >= size && slot.device_addr == device_addr &&
            slot.tick == runtime.CurrentTick();
 }
 
+template <class Runtime>
+[[nodiscard]] bool KeptUniformMatches(Runtime& runtime, size_t stage, u32 index, u64 device_addr,
+                                      u32 size) {
+    return KeptUniformMatches(UniformStreamReuseState<typename Runtime::StreamUniformRef>(),
+                              runtime, stage, index, device_addr, size);
+}
+
 /// Uniform keeps: binds the slot's last allocation again without reading guest memory,
-/// when that bind read the same range in this command buffer. The caller guarantees that nothing
-/// ordered before this draw wrote the range since that bind (the previous draw's). Returns false
-/// (nothing bound) otherwise.
+/// when that bind read the same range (or a larger prefix) in this command buffer.
+template <class Runtime>
+[[nodiscard]] bool RebindKeptUniform(
+    const UniformStreamReuse<typename Runtime::StreamUniformRef>& reuse, Runtime& runtime,
+    size_t stage, u32 index, u64 device_addr, u32 size) {
+    if (!KeptUniformMatches(reuse, runtime, stage, index, device_addr, size)) {
+        return false;
+    }
+    const auto& slot = reuse.slots[stage][index];
+    runtime.RebindStreamUniform(slot.ref, size);
+    return true;
+}
+
 template <class Runtime>
 [[nodiscard]] bool RebindKeptUniform(Runtime& runtime, size_t stage, u32 index, u64 device_addr,
                                      u32 size) {
-    if (!KeptUniformMatches(runtime, stage, index, device_addr, size)) {
-        return false;
-    }
-    using Reuse = UniformStreamReuse<typename Runtime::StreamUniformRef>;
-    const typename Reuse::Slot& slot =
-        UniformStreamReuseState<typename Runtime::StreamUniformRef>().slots[stage][index];
-    runtime.RebindStreamUniform(slot.ref, size);
-    return true;
+    return RebindKeptUniform(UniformStreamReuseState<typename Runtime::StreamUniformRef>(), runtime,
+                             stage, index, device_addr, size);
 }
 
 /// EDEN_NX2_UBO_KEEP_VERIFY: whether guest memory still holds the bytes the slot's last
 /// bind read from the range RebindKeptUniform would reuse, with `verify_keeps` enabled.
 template <class Runtime, class DeviceMemory>
-[[nodiscard]] bool KeptUniformHolds(DeviceMemory& device_memory, size_t stage, u32 index,
-                                    u64 device_addr, u32 size) {
+[[nodiscard]] bool KeptUniformHolds(
+    UniformStreamReuse<typename Runtime::StreamUniformRef>& reuse, DeviceMemory& device_memory,
+    size_t stage, u32 index, u64 device_addr, u32 size) {
     using Reuse = UniformStreamReuse<typename Runtime::StreamUniformRef>;
     if (size == 0 || size > Reuse::MaxBytes || stage >= Reuse::NumStages ||
         index >= Reuse::NumSlots) {
         return false;
     }
-    Reuse& reuse = UniformStreamReuseState<typename Runtime::StreamUniformRef>();
     const typename Reuse::Slot& slot = reuse.slots[stage][index];
-    if (slot.size != size || slot.device_addr != device_addr) {
+    if (slot.size < size || slot.device_addr != device_addr) {
         return false;
+    }
+    if (const u8* const direct_ptr =
+            uniform_reuse_detail::DirectUniformPointer(device_memory, device_addr, size)) {
+        return std::memcmp(slot.bytes.data(), direct_ptr, size) == 0;
     }
     device_memory.ReadBlockUnsafe(device_addr, reuse.scratch.data(), size);
     return std::memcmp(slot.bytes.data(), reuse.scratch.data(), size) == 0;
+}
+
+template <class Runtime, class DeviceMemory>
+[[nodiscard]] bool KeptUniformHolds(DeviceMemory& device_memory, size_t stage, u32 index,
+                                    u64 device_addr, u32 size) {
+    return KeptUniformHolds<Runtime>(UniformStreamReuseState<typename Runtime::StreamUniformRef>(),
+                                     device_memory, stage, index, device_addr, size);
 }
 
 } // namespace VideoCommon

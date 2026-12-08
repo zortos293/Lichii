@@ -494,6 +494,7 @@ public:
     bool uses_nonuniform_storage_image{};
     bool uses_nonuniform_uniform_texel_buffer{};
     bool uses_nonuniform_storage_texel_buffer{};
+    bool has_unrouted_global_writes{};
 
 private:
     /// Sirit deduplicates constants, but by hashing a freshly allocated copy of their words on

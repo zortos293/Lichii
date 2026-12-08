@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <filesystem>
 #include <map>
 #include <mutex>
@@ -22,12 +24,20 @@ class IOFile;
 namespace FileSys {
 
 struct FileReference : public Common::IntrusiveListBaseNode<FileReference> {
+    static constexpr u64 OpenBit = u64{1} << 62;
+    static constexpr u64 ClosingBit = u64{1} << 63;
+    static constexpr u64 CountMask = OpenBit - 1;
+
     std::string path;
     std::optional<u64> size;
     std::shared_ptr<Common::FS::IOFile> file{};
+    std::atomic<Common::FS::IOFile*> fast_read_file{nullptr};
+    std::atomic<u64> read_state{0};
+    std::atomic<bool> recently_used{false};
     bool pending_close_error{};
     bool detached{};
     bool wrote{};
+    size_t pending_closes{};
 };
 
 class RealVfsFile;
@@ -74,6 +84,7 @@ private:
     ReferenceListType open_references;
     ReferenceListType closed_references;
     std::mutex list_lock;
+    std::condition_variable reads_cv;
     const std::size_t max_open_files;
     size_t num_open_files{};
     // TODO: Workaround for improper dtor() ordering on clang + FreeBSD
@@ -91,9 +102,11 @@ private:
 
 private:
     VirtualFile OpenFileLocked(const std::string& path, std::optional<u64> size, OpenMode perms);
-    bool RenameFileLocked(const std::string& old_path, const std::string& new_path);
+    bool RenameFileLocked(std::unique_lock<std::mutex>& lk, const std::string& old_path,
+                          const std::string& new_path);
     Result DeleteFileWithResult(std::string_view path);
     void DetachReferenceLocked(FileCache::iterator entry);
+    void CloseCachedReferenceLocked(std::unique_lock<std::mutex>& lk, const std::string& path);
     void CloseReferenceLocked(FileReference& reference);
     void CloseFileLocked(FileReference& reference);
     void EvictSingleReferenceLocked();

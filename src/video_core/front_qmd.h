@@ -186,6 +186,7 @@ public:
     bool Signal(GpuSplit& split, const Memory& memory, GPUVAddr address, u32 argument,
                 const Descriptor* inline_qmd, OnLaunch&& on_launch) {
         split.NoteCacheWrite(); // The dispatches' shader stores
+        split.NoteWriter();
         const u64 position = split.Position();
         if (Nx2DrainCheck::g_enabled) {
             checks.emplace_back(); // This signal's, valued if Attempt values it now
@@ -645,11 +646,7 @@ private:
         if (device && (reduction || maximum)) {
             base = WordAt(split, memory, address, *device, landing == GpuSplit::Landing::Fenced);
         }
-        if (four_words) {
-            memory.NoteWrite(split, address, size);
-        } else {
-            memory.NoteSemaphoreRelease(split, address);
-        }
+        memory.NoteSemaphoreRelease(split, address, size);
         if (!device) {
             return;
         }
