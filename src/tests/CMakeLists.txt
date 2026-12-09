@@ -9,6 +9,7 @@ add_executable(tests
     lichii/vibration_strengths.cpp
     lichii_cmd/display_target.cpp
     lichii_cmd/key_script.cpp
+    video_core/cdma_pusher_reg_bounds.cpp
     video_core/vulkan_overlay_filter.cpp
     video_core/vulkan_pipeline_cache_save_oom.cpp
     video_core/dirty_layers.cpp
