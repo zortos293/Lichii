@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <cstring>
 #include <fmt/ranges.h>
 
@@ -225,7 +226,10 @@ VirtualAmiibo::Info VirtualAmiibo::LoadAmiibo(std::span<u8> data) {
     status.protocol = 1;
     state = State::TagNearby;
     status.state = Common::Input::NfcState::NewAmiibo,
-    memcpy(nfc_data.data(), data.data(), data.size_bytes());
+    // An amiibo dump with a signature is longer than the tag model; the
+    // signature tail does not fit nfc_data and is not emulated, so only the
+    // bytes that fit are copied.
+    memcpy(nfc_data.data(), data.data(), (std::min)(data.size_bytes(), nfc_data.size()));
     memcpy(status.uuid.data(), nfc_data.data(), status.uuid_length);
     SetNfc(identifier, status);
     return Info::Success;
