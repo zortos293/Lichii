@@ -7,6 +7,7 @@
 #include <bit>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <ranges>
 #include "common/algorithm.h"
 #include "common/alignment.h"
@@ -317,7 +318,12 @@ void MaxwellDMA::CopyBlockLinearToPitch() {
     const size_t src_size =
         CalculateSize(true, bytes_per_pixel, width, height, depth, block_height, block_depth);
 
-    const size_t dst_size = dst_operand.pitch * regs.line_count;
+    const size_t dst_size = static_cast<size_t>(dst_operand.pitch) * regs.line_count;
+    if (src_size > std::numeric_limits<u32>::max() || dst_size > std::numeric_limits<u32>::max()) {
+        LOG_ERROR(HW_GPU, "Discarding DMA copy with oversized staging (src {} bytes, dst {} bytes)",
+                  src_size, dst_size);
+        return;
+    }
 
     Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead> tmp_read_buffer(
         memory_manager, src_operand.address, src_size, &read_buffer);
@@ -380,6 +386,11 @@ void MaxwellDMA::CopyPitchToBlockLinear() {
     const size_t dst_size =
         CalculateSize(true, bytes_per_pixel, width, height, depth, block_height, block_depth);
     const size_t src_size = static_cast<size_t>(regs.pitch_in) * regs.line_count;
+    if (src_size > std::numeric_limits<u32>::max() || dst_size > std::numeric_limits<u32>::max()) {
+        LOG_ERROR(HW_GPU, "Discarding DMA copy with oversized staging (src {} bytes, dst {} bytes)",
+                  src_size, dst_size);
+        return;
+    }
 
     GPUVAddr src_addr = regs.offset_in;
     GPUVAddr dst_addr = regs.offset_out;
@@ -432,8 +443,22 @@ void MaxwellDMA::CopyBlockLinearToBlockLinear() {
     const size_t dst_size = CalculateSize(true, bytes_per_pixel, dst_width, dst.height, dst.depth,
                                           dst.block_size.height, dst.block_size.depth);
 
-    const u32 pitch = x_elements * bytes_per_pixel;
-    const size_t mid_buffer_size = pitch * regs.line_count;
+    // x_elements, bytes_per_pixel and line_count are full guest u32 values; keep each
+    // product in 64 bits and reject a copy whose staging cannot be represented rather
+    // than wrapping the intermediate buffer to less than the copy loop walks.
+    const u64 pitch64 = u64{x_elements} * bytes_per_pixel;
+    const u64 mid_buffer_size64 = pitch64 * regs.line_count;
+    if (src_size > std::numeric_limits<u32>::max() ||
+        dst_size > std::numeric_limits<u32>::max() ||
+        mid_buffer_size64 > std::numeric_limits<u32>::max()) {
+        LOG_ERROR(HW_GPU,
+                  "Discarding DMA copy with oversized staging (src {} bytes, dst {} bytes, "
+                  "intermediate {} bytes)",
+                  src_size, dst_size, mid_buffer_size64);
+        return;
+    }
+    const u32 pitch = static_cast<u32>(pitch64);
+    const size_t mid_buffer_size = static_cast<size_t>(mid_buffer_size64);
 
     intermediate_buffer.resize_destructive(mid_buffer_size);
 
