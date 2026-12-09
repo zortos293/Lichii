@@ -999,16 +999,30 @@ public:
         Arrange();
     }
 
+    void SetAvailableWidth(int width_) {
+        if (available_width == width_) {
+            return;
+        }
+        available_width = width_;
+        Arrange();
+    }
+
     /// Shows the second column only while a section in it is shown, so a tab without one
     /// spans the whole width.
     void UpdateColumns() {
-        columns[1]->parentWidget()->setVisible(
-            two && std::any_of(sections.cbegin(), sections.cend(), [](const auto& entry) {
-                return entry.second == 1 && !entry.first->isHidden();
-            }));
+        Arrange();
+        UpdateSecondColumn();
     }
 
 protected:
+    bool event(QEvent* event) override {
+        const bool handled = QWidget::event(event);
+        if (event->type() == QEvent::LayoutRequest && !arranging) {
+            Arrange();
+        }
+        return handled;
+    }
+
     void resizeEvent(QResizeEvent* event) override {
         QWidget::resizeEvent(event);
         Arrange();
@@ -1023,22 +1037,57 @@ private:
         target->insertWidget(target->count() - 1, section);
     }
 
+    void UpdateSecondColumn() {
+        columns[1]->parentWidget()->setVisible(
+            two && std::any_of(sections.cbegin(), sections.cend(), [](const auto& entry) {
+                return entry.second == 1 && !entry.first->isHidden();
+            }));
+    }
+
+    int TwoColumnMinWidth() const {
+        int left = 0;
+        int right = 0;
+        bool has_right = false;
+        for (const auto& [section, column] : sections) {
+            if (section->isHidden()) {
+                continue;
+            }
+            const int min_width = section->minimumSizeHint().width();
+            if (column == 1) {
+                has_right = true;
+                right = std::max(right, min_width);
+            } else {
+                left = std::max(left, min_width);
+            }
+        }
+        if (!has_right) {
+            return 740;
+        }
+        const int spacing = static_cast<QHBoxLayout*>(layout())->spacing();
+        return std::max(740, left + spacing + right);
+    }
+
     void Arrange() {
-        const bool wanted = !single && width() >= 740;
+        const int effective_width = available_width > 0 ? available_width : width();
+        const bool wanted = !single && effective_width >= TwoColumnMinWidth();
         if (wanted == two) {
             return;
         }
+        arranging = true;
         two = wanted;
         for (const auto& [section, column] : sections) {
             Place(section, two ? column : 0);
         }
-        UpdateColumns();
+        UpdateSecondColumn();
+        arranging = false;
     }
 
     std::array<QVBoxLayout*, 2> columns{};
     std::vector<std::pair<QWidget*, int>> sections;
+    int available_width = 0;
     bool two = true;
     bool single = false;
+    bool arranging = false;
 };
 
 class Elbow final : public QWidget {
@@ -1455,6 +1504,11 @@ void SettingsPage::resizeEvent(QResizeEvent* event) {
 }
 
 bool SettingsPage::eventFilter(QObject* watched, QEvent* event) {
+    if (scroll != nullptr && content != nullptr && watched == scroll->viewport() &&
+        event->type() == QEvent::Resize) {
+        UpdateActiveColumns();
+        return false;
+    }
     if (event->type() != QEvent::Wheel && event->type() != QEvent::Show) {
         return QWidget::eventFilter(watched, event);
     }
@@ -2412,8 +2466,12 @@ bool SettingsPage::RefreshCategory(int index) {
         }
         any |= visible;
     }
+    const int available = AvailableColumnsWidth();
     if (entry.basic_columns != nullptr) {
-        static_cast<SectionColumns*>(entry.basic_columns)->SetSingle(filtering);
+        auto* basic = static_cast<SectionColumns*>(entry.basic_columns);
+        basic->SetAvailableWidth(available);
+        basic->SetSingle(filtering);
+        basic->UpdateColumns();
     }
     if (entry.columns != nullptr) {
         bool sections = false;
@@ -2448,11 +2506,36 @@ bool SettingsPage::RefreshCategory(int index) {
         }
         chips->setVisible(!filtering && shown_groups.size() > 1);
         chips->Relayout();
-        static_cast<SectionColumns*>(entry.columns)->SetSingle(filtering);
-        static_cast<SectionColumns*>(entry.columns)->UpdateColumns();
+        auto* columns = static_cast<SectionColumns*>(entry.columns);
+        columns->SetAvailableWidth(available);
+        columns->SetSingle(filtering);
+        columns->UpdateColumns();
         entry.columns->parentWidget()->setVisible(sections);
     }
     return any;
+}
+
+int SettingsPage::AvailableColumnsWidth() const {
+    if (scroll == nullptr || content == nullptr) {
+        return 0;
+    }
+    const auto margins = content->contentsMargins();
+    return std::max(0, scroll->viewport()->width() - margins.left() - margins.right());
+}
+
+void SettingsPage::UpdateActiveColumns() {
+    const int available = AvailableColumnsWidth();
+    for (const auto& entry : categories) {
+        if (entry.panel == nullptr || entry.panel->isHidden()) {
+            continue;
+        }
+        if (entry.basic_columns != nullptr) {
+            static_cast<SectionColumns*>(entry.basic_columns)->SetAvailableWidth(available);
+        }
+        if (entry.columns != nullptr) {
+            static_cast<SectionColumns*>(entry.columns)->SetAvailableWidth(available);
+        }
+    }
 }
 
 QString SettingsPage::SearchContext(const Category& entry, const QWidget* row,

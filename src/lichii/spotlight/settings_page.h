@@ -283,16 +283,18 @@ private:
     bool ShowsAdvanced(int category) const;
     bool RefreshCategory(int category);
     void UpdateSearch();
+    int AvailableColumnsWidth() const;
+    void UpdateActiveColumns();
 
     QWidget* navigation;
     QWidget* edges = nullptr;
     QWidget* banner = nullptr;
     QList<int> banner_categories;
     QVBoxLayout* sidebar;
-    QVBoxLayout* content;
+    QVBoxLayout* content = nullptr;
     QHBoxLayout* header_row;
     QVBoxLayout* main_column;
-    QScrollArea* scroll;
+    QScrollArea* scroll = nullptr;
     QLineEdit* search;
     QWidget* parent_link;
     QLabel* parent_name;

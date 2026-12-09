@@ -222,27 +222,6 @@ private:
     QProgressBar* source;
 };
 
-class VisibilityFollower final : public QObject {
-public:
-    VisibilityFollower(QWidget* source_, QWidget* target_)
-        : QObject(target_), source{source_}, target{target_} {
-        target->setVisible(!source->isHidden());
-        source->installEventFilter(this);
-    }
-
-protected:
-    bool eventFilter(QObject* watched, QEvent* event) override {
-        if (event->type() == QEvent::ShowToParent || event->type() == QEvent::HideToParent) {
-            target->setVisible(!source->isHidden());
-        }
-        return QObject::eventFilter(watched, event);
-    }
-
-private:
-    QWidget* source;
-    QWidget* target;
-};
-
 class ToggleSegments final : public QWidget {
 public:
     explicit ToggleSegments(QList<std::pair<QString, QCheckBox*>> options_)
@@ -950,7 +929,9 @@ void ConfigureDialog::SetupGraphics(int graphics) {
                 tr("Frame generation"),
                 {},
                 1,
-                {QStringLiteral("frame_gen"),
+                {QStringLiteral("frame_gen|%1").arg(tr("Frame generation")),
+                 QStringLiteral("frame_gen_type|%1").arg(tr("Type")),
+                 QStringLiteral("frame_gen_multiplier|%1").arg(tr("Multiplier")),
                  QStringLiteral("frame_gen_target_rate|%1|%2")
                      .arg(tr("Target frame rate"), tr("Off uses the multiplier")),
                  QStringLiteral("frame_gen_flow_scale_auto|%1|%2")
@@ -2367,33 +2348,6 @@ void ConfigureDialog::BuildGraphics(int graphics) {
             graphics, QStringLiteral("game_upscaling"), tr("Game upscaling"),
             tr("Replaces the upscaler a game ships with. Only what this PC supports."),
             new ToggleSegments(upscalers));
-    }
-
-    if (auto* frame = SettingsPage::Editor(gfx, values.frame_gen); frame && frame->checkbox) {
-        auto* control = new QWidget;
-        auto* layout = new QHBoxLayout(control);
-        layout->setContentsMargins(0, 0, 0, 0);
-        layout->setSpacing(10);
-        for (const auto& [setting, name] :
-             {std::pair<const Settings::BasicSetting*, QString>{&values.frame_gen_type, tr("Type")},
-              {&values.frame_gen_multiplier, tr("Multiplier")}}) {
-            auto* editor = SettingsPage::Editor(gfx, *setting);
-            if (editor == nullptr) {
-                continue;
-            }
-            auto* column = new QWidget;
-            column->setProperty("spotlightTransparent", true);
-            auto* column_layout = new QVBoxLayout(column);
-            column_layout->setContentsMargins(0, 0, 0, 0);
-            column_layout->setSpacing(6);
-            column_layout->addWidget(SettingsPage::Text(name, 12, 600, true));
-            column_layout->addWidget(SettingsPage::BindSetting(editor));
-            new VisibilityFollower(editor, column);
-            layout->addWidget(column, 0, Qt::AlignBottom);
-        }
-        layout->addWidget(SettingsPage::BindSetting(frame), 0, Qt::AlignBottom);
-        settings_page->AddAdvancedRow(graphics, QStringLiteral("frame_gen"), tr("Frame generation"),
-                                      {}, control);
     }
 }
 
