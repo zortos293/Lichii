@@ -1424,12 +1424,13 @@ TEST_CASE("A clear refreshes a target bound at a slot it does not name and a 3D 
     CHECK(clear(volume_bound, 0) == std::vector<GPUVAddr>{volume_addr});
 }
 
-TEST_CASE("The Xenoblade GOB selector covers XC2, DE and X",
+TEST_CASE("The Xenoblade GOB selector covers XC2, DE, X and XC3",
           "[video_core][texture_cache][gob_layout]") {
     CHECK(VideoCommon::UsesXenobladeLutLayout(0x0400E95004038001ULL));
     CHECK(VideoCommon::UsesXenobladeLutLayout(0x0400FF500E34A001ULL));
     CHECK(VideoCommon::UsesXenobladeLutLayout(0x0400453019AA8001ULL));
     CHECK(VideoCommon::UsesXenobladeLutLayout(0x0100453019AA8000ULL));
+    CHECK(VideoCommon::UsesXenobladeLutLayout(0x040074F013262001ULL));
     CHECK_FALSE(VideoCommon::UsesXenobladeLutLayout(0x0400C3F00006E000ULL));
 }
 
@@ -1523,6 +1524,7 @@ TEST_CASE("Xenoblade hints the rest of its colour formats in the Maxwell GOB ord
     CHECK(IsXenobladeSwitch2Title(0x0400FF500E34A001ULL));
     CHECK(IsXenobladeSwitch2Title(0x0400E95004038001ULL));
     CHECK(IsXenobladeSwitch2Title(0x0400453019AA8001ULL));
+    CHECK(IsXenobladeSwitch2Title(0x040074F013262001ULL));
     CHECK_FALSE(IsXenobladeSwitch2Title(0x0400C3F00006E000ULL));
 
     // A render target the GPU drew stays native only for the whole range the descriptor asks for,

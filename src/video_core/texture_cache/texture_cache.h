@@ -63,11 +63,12 @@ inline constexpr u64 DkbProgramId = 0x040074A01BF12000ULL;
 
 [[nodiscard]] inline bool UsesXenobladeLutLayout(u64 program_id) {
     return program_id == 0x0400E95004038001ULL || program_id == 0x0400FF500E34A001ULL ||
-           program_id == 0x0400453019AA8001ULL || program_id == 0x0100453019AA8000ULL;
+           program_id == 0x0400453019AA8001ULL || program_id == 0x0100453019AA8000ULL ||
+           program_id == 0x040074F013262001ULL;
 }
 
-/// The three Monolith Switch 2 Editions that hint the Maxwell GOB order on their colour textures:
-/// DE and XC2 (the LUT titles) and X.
+/// The Monolith Switch 2 Editions that hint the Maxwell GOB order on their colour textures: DE,
+/// XC2 and XC3 (the LUT titles) and X.
 [[nodiscard]] inline bool IsXenobladeSwitch2Title(u64 program_id) {
     return UsesXenobladeLutLayout(program_id) || program_id == 0x0400453019AA8001ULL;
 }
