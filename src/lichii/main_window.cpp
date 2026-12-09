@@ -2834,14 +2834,15 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         LOG_INFO(Frontend, "Waiting for the game list scan before booting {}",
                  filename.toStdString());
         const auto boot_token = std::make_shared<bool>(false);
-        const auto boot_once = [this, filename, params, type, boot_token] {
+        const auto boot_once = [this, filename, params, type, boot_token](bool stalled) {
             if (*boot_token) {
                 return;
             }
             *boot_token = true;
             boot_wait_timer.stop();
             disconnect(library_launch_connection);
-            if (game_list->IsPopulating()) {
+            boot_scan_stalled = stalled && game_list->IsPopulating();
+            if (boot_scan_stalled) {
                 LOG_WARNING(Frontend,
                             "The game list scan is still running; booting without waiting for "
                             "its update and DLC entries");
@@ -2849,8 +2850,10 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
             BootGame(filename, params, type, BootScanWait::None);
         };
         library_launch_connection = connect(game_list, &GameList::PopulatingCompleted, this,
-                                            boot_once, Qt::SingleShotConnection);
-        connect(&boot_wait_timer, &QTimer::timeout, this, boot_once, Qt::SingleShotConnection);
+                                            [boot_once] { boot_once(false); },
+                                            Qt::SingleShotConnection);
+        connect(&boot_wait_timer, &QTimer::timeout, this, [boot_once] { boot_once(true); },
+                Qt::SingleShotConnection);
         boot_wait_timer.start(30000);
         return;
     }
@@ -2894,7 +2897,14 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     }
     disconnect(startup_qlaunch_connection);
     boot_in_progress = true;
-    game_list->SetScanEnabled(false);
+    if (boot_scan_stalled) {
+        // The worker only notices a stop between filesystem calls, so let it finish in the
+        // background instead of holding the GUI on a scan that is already past its deadline.
+        boot_scan_stalled = false;
+        game_list->DetachWorker();
+    } else {
+        game_list->SetScanEnabled(false);
+    }
     QElapsedTimer boot_timer;
     boot_timer.start();
     SCOPE_EXIT {

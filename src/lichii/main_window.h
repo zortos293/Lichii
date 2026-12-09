@@ -691,6 +691,9 @@ private:
     bool emulation_running = false;
     std::optional<CompatibilityReporting::Session> report_session;
     bool boot_in_progress = false;
+    /// The boot failsafe fired while the scan was still running: it must not be stopped
+    /// synchronously, or a scan blocked in a filesystem call would freeze the GUI.
+    bool boot_scan_stalled = false;
     bool mod_store_open = false;
     QMetaObject::Connection startup_qlaunch_connection;
     QMetaObject::Connection library_launch_connection;
