@@ -28,6 +28,7 @@
 #include "common/nextendo.h"
 #include "common/nextendo_game_catalog.h"
 #include "common/settings_enums.h"
+#include "lichii/boot_scan_wait.h"
 #include "core/file_sys/nup_writer.h"
 #include "frontend_common/content_manager.h"
 #include "input_common/drivers/tas_input.h"
@@ -169,16 +170,6 @@ enum class EmulatedDirectoryTarget {
 namespace VkDeviceInfo {
 class Record;
 }
-
-/// How BootGame waits for the game list scan before booting.
-/// Direct launches wait for the whole scan because updates and DLC only reach the content
-/// provider through it. Library selections keep their old visible-row behaviour, and a launch
-/// that already made the decision passes None so it is not gated again.
-enum class BootScanWait {
-    None,
-    VisibleRows,
-    FullScan,
-};
 
 class MainWindow : public QMainWindow {
     Q_OBJECT

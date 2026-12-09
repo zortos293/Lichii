@@ -2828,9 +2828,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     // failsafe below boots even when the scan never finishes, and passes None so the wait gate
     // is not entered again.
     const bool wait_for_scan =
-        scan_wait == BootScanWait::FullScan
-            ? game_list->IsPopulating()
-            : scan_wait == BootScanWait::VisibleRows && game_list->IsVerifyingVisibleRows();
+        WaitsForScan(scan_wait, game_list->IsPopulating(), game_list->IsVerifyingVisibleRows());
     if (wait_for_scan) {
         disconnect(startup_qlaunch_connection);
         LOG_INFO(Frontend, "Waiting for the game list scan before booting {}",
