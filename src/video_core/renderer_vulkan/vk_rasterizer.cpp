@@ -4755,7 +4755,7 @@ void RasterizerVulkan::FlushRegion(DAddr addr, u64 size, VideoCommon::CacheType 
             texture_cache.DownloadMemory(addr, size);
         }
         if (True(which & VideoCommon::CacheType::QueryCache)) {
-            query_cache.FlushRegion(addr, size);
+            FlushQueryResults(addr, size);
         }
         return;
     }
@@ -4782,7 +4782,7 @@ void RasterizerVulkan::FlushRegion(DAddr addr, u64 size, VideoCommon::CacheType 
         buffer_cache.DownloadMemory(addr, size);
     }
     if ((True(which & VideoCommon::CacheType::QueryCache))) {
-        query_cache.FlushRegion(addr, size);
+        FlushQueryResults(addr, size);
     }
 }
 
@@ -4811,7 +4811,7 @@ void RasterizerVulkan::FlushRegionForRead(DAddr addr, u64 size) {
                                  texture_cache.DownloadMemory(addr, size);
                              }
                              if (query_cache.page_filter.Any(addr, size)) {
-                                 query_cache.FlushRegion(addr, size);
+                                 FlushQueryResults(addr, size);
                              }
                              buffer_cache.PlayUnlentReadDownload(unlent);
                          });
@@ -4837,7 +4837,7 @@ void RasterizerVulkan::FlushRegionForRead(DAddr addr, u64 size) {
         std::scoped_lock lock{buffer_cache.mutex};
         buffer_cache.DownloadMemoryForRead(addr, size);
     }
-    query_cache.FlushRegion(addr, size);
+    FlushQueryResults(addr, size);
 }
 
 void RasterizerVulkan::FinishRead(DAddr addr, u64 size) {
@@ -5585,6 +5585,32 @@ void RasterizerVulkan::KickPendingFences() {
     }
     RENDER_LEND(KickPendingFences())
     fence_manager.KickPendingFences();
+}
+
+bool RasterizerVulkan::WaitForSemaphoreRelease(DAddr addr) {
+    using VideoCommon::GpuSplit;
+    if (!query_cache.page_filter.Any(addr, sizeof(u32))) {
+        return false;
+    }
+    bool waited = false;
+    auto& split = GpuSplit::Get();
+    split.Run(
+        [this, addr, &split, &waited] {
+            auto wait_on_owner = [this, addr, &waited] {
+                if (query_cache.HoldsQueries(addr, sizeof(u32))) {
+                    fence_manager.WaitPendingFences(true, true);
+                    waited = true;
+                }
+            };
+            if (GpuSplit::LendsToRender()) {
+                NoteSyncLent();
+                split.LendRender(wait_on_owner);
+            } else {
+                wait_on_owner();
+            }
+        },
+        VideoCommon::DrainSite::FenceRelease);
+    return waited;
 }
 
 void RasterizerVulkan::FlushQueryResults(DAddr addr, u64 size) {
