@@ -447,13 +447,14 @@ TEST_CASE("nx2:gpu 216 maps cacheable uncompressed 64 KiB tiles into lazily-back
     {
         std::scoped_lock lk{event_mutex};
         REQUIRE(maps.size() == 1);
-        CHECK(maps[0] == std::make_tuple(RegionStart + 0x10000, PoolBase + 0x30000, 0x10000ULL));
+        CHECK(maps[0] ==
+              std::tuple<u64, u64, u64>{RegionStart + 0x10000, PoolBase + 0x30000, u64{0x10000}});
     }
 
     send_216({RegionStart + 0x10000, 0x10000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
     {
         std::scoped_lock lk{event_mutex};
         REQUIRE(unmaps.size() == 1);
-        CHECK(unmaps[0] == std::make_pair(RegionStart + 0x10000, 0x10000ULL));
+        CHECK(unmaps[0] == std::pair<u64, u64>{RegionStart + 0x10000, u64{0x10000}});
     }
 }
