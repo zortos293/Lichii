@@ -46,7 +46,9 @@ jobs:
             fi
           elif [ "$GITHUB_EVENT_NAME" = "push" ] && [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
             files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$GITHUB_SHA" --jq '.files[].filename')
-            if printf '%s\n' "$files" | grep -qE '^(src/core/arm/|src/core/memory\.(cpp|h)$|src/tests/core/arm_cpu_guest)'; then
+            # GitHub's compare API caps the returned file list at 300 entries; fall back to
+            # running ARM checks when truncated so an ARM/memory change past 300 isn't missed.
+            if [ "$(printf '%s\n' "$files" | wc -l)" -ge 300 ] || printf '%s\n' "$files" | grep -qE '^(src/core/arm/|src/core/memory\.(cpp|h)$|src/tests/core/arm_cpu_guest)'; then
               arm=true
             fi
           fi

@@ -1033,25 +1033,64 @@ jobs:
             -always-overwrite -verbose=1
           # Qt's virtual keyboard input plugin pulls in the QML stack, which the emulator doesn't use.
           rm -f "$app/Contents/PlugIns/platforminputcontexts/libqtvirtualkeyboardplugin.dylib"
+          # macdeployqt occasionally leaves transitive Homebrew dylibs (such as libbrotlicommon)
+          # with an unrewritten install name or external LC_LOAD_DYLIB. Bundle any missed dylibs
+          # into Contents/Frameworks and rewrite their IDs/references to @rpath before checking.
+          while :; do
+            added=0
+            binaries=$(find "$app/Contents" -type f \( -perm -u+x -o -name '*.dylib' \) \
+              -exec sh -c 'file -b "$1" | grep -q Mach-O' _ {} \; -print)
+            while IFS= read -r binary; do
+              [ -n "$binary" ] || continue
+              chmod u+w "$binary"
+              dylib_id=$(otool -D "$binary" | sed -n '2p')
+              case "$dylib_id" in
+                /opt/homebrew/*|/usr/local/*)
+                  install_name_tool -id "@rpath/$(basename "$binary")" "$binary"
+                  ;;
+              esac
+              while IFS= read -r dep; do
+                [ -n "$dep" ] || continue
+                base=$(basename "$dep")
+                dest="$app/Contents/Frameworks/$base"
+                if [ ! -e "$dest" ] && [ -f "$dep" ]; then
+                  cp -L "$dep" "$dest"
+                  chmod u+w "$dest"
+                  install_name_tool -id "@rpath/$base" "$dest"
+                  added=1
+                fi
+                if [ -e "$dest" ]; then
+                  install_name_tool -change "$dep" "@rpath/$base" "$binary"
+                fi
+              done < <(otool -L "$binary" | tail -n +2 | awk '{print $1}' | { grep -E '^/(opt/homebrew|usr/local)/.*\.dylib$' || true; })
+            done <<< "$binaries"
+            if [ "$added" -eq 0 ]; then
+              break
+            fi
+          done
           binaries=$(find "$app/Contents" -type f \( -perm -u+x -o -name '*.dylib' \) \
             -exec sh -c 'file -b "$1" | grep -q Mach-O' _ {} \; -print)
-          for binary in $binaries; do
+          while IFS= read -r binary; do
+            [ -n "$binary" ] || continue
             otool -l "$binary" | awk '/cmd LC_RPATH/ {getline; getline; print $2}' |
               { grep -E -e '^/(opt/homebrew|usr/local)/' -e "^$GITHUB_WORKSPACE/" || true; } |
               while read -r rpath; do
                 install_name_tool -delete_rpath "$rpath" "$binary" 2> /dev/null
               done
-          done
+          done <<< "$binaries"
           # Libraries that load their dependencies through @rpath find them in the bundle.
           for program in lichii eden-cli; do
             install_name_tool -add_rpath @executable_path/../Frameworks \
               "$app/Contents/MacOS/$program" 2> /dev/null
           done
-          leaks=$(for binary in $binaries; do
-            otool -L "$binary" | grep -E -e '^\s+/(opt/homebrew|usr/local)/' -e "^\s+$GITHUB_WORKSPACE/"
+          leaks=$(while IFS= read -r binary; do
+            [ -n "$binary" ] || continue
+            otool -L "$binary" | { grep -E -e '^\s+/(opt/homebrew|usr/local)/' -e "^\s+$GITHUB_WORKSPACE/" || true; } |
+              sed "s|^|$binary: |"
             otool -l "$binary" | awk '/cmd LC_RPATH/ {getline; getline; print $2}' |
-              grep -E -e '^/(opt/homebrew|usr/local)/' -e "^$GITHUB_WORKSPACE/"
-          done || true)
+              { grep -E -e '^/(opt/homebrew|usr/local)/' -e "^$GITHUB_WORKSPACE/" || true; } |
+              sed "s|^|$binary (rpath): |"
+          done <<< "$binaries")
           if [ -n "$leaks" ]; then
             echo "References still pointing outside the bundle:"
             echo "$leaks" | sort -u
@@ -1059,9 +1098,12 @@ jobs:
           fi
           # dyld refuses to start the app when a linked system library is missing, and libhvf.dylib
           # ships only with macOS 15.4 and later, newer than the 15.0 deployment target (#892).
-          hvf=$(for binary in $binaries; do
-            otool -L "$binary" | grep -F /usr/lib/libhvf.dylib > /dev/null && echo "$binary"
-          done || true)
+          hvf=$(while IFS= read -r binary; do
+            [ -n "$binary" ] || continue
+            if otool -L "$binary" | grep -F /usr/lib/libhvf.dylib > /dev/null; then
+              echo "$binary"
+            fi
+          done <<< "$binaries")
           if [ -n "$hvf" ]; then
             echo "::error::these link /usr/lib/libhvf.dylib, which macOS 15.0 to 15.3 lack: $hvf"
             exit 1
