@@ -507,7 +507,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/cmake-probes.cmake
-          key: cmake-probes-v1-${{ matrix.platform }}-${{ steps.runner-env.outputs.image_version }}-${{ hashFiles('cpmfile.json', 'CMakeLists.txt', 'externals/CMakeLists.txt', 'tools/windows/install-llvm.ps1', 'tools/ci/cmake_probe_cache.py') }}
+          key: cmake-probes-v1-${{ matrix.platform }}-img-${{ steps.runner-env.outputs.image_version }}-${{ hashFiles('cpmfile.json', 'CMakeLists.txt', 'externals/CMakeLists.txt', 'tools/windows/install-llvm.ps1', 'tools/ci/cmake_probe_cache.py') }}
 
       - name: Restore compiler objects
         id: compiler-cache
@@ -615,6 +615,10 @@ jobs:
       - name: Configure Windows
         if: startsWith(matrix.platform, 'windows')
         shell: bash
+        env:
+          # Prevent Git Bash / MSYS2 from rewriting clang-cl/lld flags like /Z7 or -fprofile-use=D:/...
+          MSYS_NO_PATHCONV: 1
+          MSYS2_ARG_CONV_EXCL: "*"
         run: |
           set -euo pipefail
           probe_args=()
@@ -625,7 +629,7 @@ jobs:
           # Scope embedded debug info, GHASH, ThinLTO, and PGO to src/ (including dynarmic) so
           # bundled externals compile as cached native objects instead of entering ThinLTO or PDB
           # type merging, and serialize linking so eden-cli and lichii don't thrash runner RAM.
-          src_flags="/Z7 -gcodeview-ghash -flto=thin"
+          src_flags="-Z7 -gcodeview-ghash -flto=thin"
           if [ '${{ matrix.pgo }}' = true ]; then
             root=$(cygpath -m "$PWD")
             strip_n=$(( $(printf '%s' "$root" | tr -cd / | wc -c) + 1 ))
@@ -695,7 +699,9 @@ jobs:
             -DLICHII_ROOM_STANDALONE=OFF \
             -DLICHII_USE_BUNDLED_QT=OFF \
             -DENABLE_QT_TRANSLATION=ON \
-            "-DCMAKE_PREFIX_PATH=$(brew --prefix qtbase);$(brew --prefix qttools);$(brew --prefix qtimageformats);$(brew --prefix zlib)" \
+            "-DCMAKE_PREFIX_PATH=$(brew --prefix);$(brew --prefix zlib)" \
+            "-DQT_HOST_PATH=$(brew --prefix)" \
+            "-DQt6LinguistTools_DIR=$(brew --prefix qttools)/lib/cmake/Qt6LinguistTools" \
             "-DOPENSSL_ROOT_DIR=$(brew --prefix openssl)" \
             -DVulkanHeaders_FORCE_BUNDLED=ON \
             -DVulkanUtilityLibraries_FORCE_BUNDLED=ON \
@@ -844,7 +850,7 @@ jobs:
             tools/ci/prune-caches.sh '^cpm-(${{ runner.os }}|${{ matrix.platform }})-v[0-9]+-' '${{ steps.cpm-cache.outputs.cache-primary-key }}'
           fi
           tools/ci/prune-caches.sh '^apt-${{ matrix.platform }}-v[0-9]+-' '${{ steps.apt-cache.outputs.cache-primary-key }}'
-          tools/ci/prune-caches.sh '^cmake-probes-v[0-9]+-${{ matrix.platform }}-' '${{ steps.probe-cache.outputs.cache-primary-key }}'
+          tools/ci/prune-caches.sh '^cmake-probes-v[0-9]+-${{ matrix.platform }}-img-' '${{ steps.probe-cache.outputs.cache-primary-key }}'
           if [[ '${{ matrix.platform }}' == windows* && '${{ matrix.pgo }}' != 'true' ]]; then
             tools/ci/prune-caches.sh '^llvm-win64-v[0-9]+-' '${{ steps.llvm-cache.outputs.cache-primary-key }}'
           fi
@@ -1078,7 +1084,13 @@ jobs:
           hdiutil create -volname "Lichii" -srcfolder "$dmgdir" -ov -format UDZO \
             "lichii-${GITHUB_SHA}-${{ matrix.platform }}.dmg" &
           dmg_pid=$!
-          wait "$zip_pid" "$dmg_pid"
+          zip_status=0
+          dmg_status=0
+          wait "$zip_pid" || zip_status=$?
+          wait "$dmg_pid" || dmg_status=$?
+          if [ "$zip_status" -ne 0 ] || [ "$dmg_status" -ne 0 ]; then
+            exit 1
+          fi
           ls -la "lichii-${GITHUB_SHA}-${{ matrix.platform }}.zip" "lichii-${GITHUB_SHA}-${{ matrix.platform }}.dmg"
 
       # The artifact is the bin folder itself: GitHub zips artifacts on download, and uploading a
