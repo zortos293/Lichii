@@ -140,7 +140,7 @@ jobs:
           host: linux
           target: desktop
           arch: linux_gcc_64
-          dir: ${{ runner.temp }}/Qt
+          dir: ${{ runner.temp }}
           modules: qtimageformats
           cache: false
 
@@ -193,7 +193,7 @@ jobs:
           if [ -s "$RUNNER_TEMP/cmake-probes.cmake" ]; then
             probe_args=(-C "$RUNNER_TEMP/cmake-probes.cmake")
           fi
-          cmake "${probe_args[@]}" -S . -B build -G Ninja \
+          cmake ${probe_args[@]+"${probe_args[@]}"} -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=gcc-13 \
             -DCMAKE_CXX_COMPILER=g++-13 \
@@ -501,7 +501,7 @@ jobs:
           host: windows
           target: desktop
           arch: win64_msvc2022_64
-          dir: ${{ runner.temp }}/Qt
+          dir: ${{ runner.temp }}
           modules: qtimageformats
           cache: false
 
@@ -570,7 +570,7 @@ jobs:
           if [ -s "$RUNNER_TEMP/cmake-probes.cmake" ]; then
             probe_args=(-C "$(cygpath -m "$RUNNER_TEMP/cmake-probes.cmake")")
           fi
-          cmake "${probe_args[@]}" -S . -B build -G Ninja \
+          cmake ${probe_args[@]+"${probe_args[@]}"} -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             "-DCMAKE_C_COMPILER=$LLVM_ROOT/bin/clang-cl.exe" \
             "-DCMAKE_CXX_COMPILER=$LLVM_ROOT/bin/clang-cl.exe" \

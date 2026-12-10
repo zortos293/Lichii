@@ -279,7 +279,7 @@ jobs:
           host: linux
           target: desktop
           arch: linux_gcc_64
-          dir: ${{ runner.temp }}/Qt
+          dir: ${{ runner.temp }}
           modules: qtimageformats
           cache: false
 
@@ -291,7 +291,7 @@ jobs:
           host: linux_arm64
           target: desktop
           arch: linux_gcc_arm64
-          dir: ${{ runner.temp }}/Qt
+          dir: ${{ runner.temp }}
           modules: qtimageformats
           cache: false
 
@@ -421,7 +421,7 @@ jobs:
           host: windows
           target: desktop
           arch: win64_msvc2022_64
-          dir: ${{ runner.temp }}/Qt
+          dir: ${{ runner.temp }}
           modules: qtimageformats
           cache: false
 
@@ -522,6 +522,7 @@ jobs:
           restore-keys: |
             objects-${{ matrix.platform }}${{ matrix.profile && format('-{0}', hashFiles(matrix.profile)) || '' }}-v4-${{ github.sha }}-
             objects-${{ matrix.platform }}${{ matrix.profile && format('-{0}', hashFiles(matrix.profile)) || '' }}-v4-
+            ${{ !startsWith(matrix.platform, 'windows') && format('objects-{0}{1}-v3-', matrix.platform, matrix.profile && format('-{0}', hashFiles(matrix.profile)) || '') || '' }}
 
       - name: Configure Linux
         if: startsWith(matrix.platform, 'linux')
@@ -601,7 +602,7 @@ jobs:
           else
             c++ -v 2>&1 | grep -E '^gcc version|Selected GCC' || true
           fi
-          cmake "${probe_args[@]}" -S . -B build/release -G Ninja "${flags[@]}"
+          cmake ${probe_args[@]+"${probe_args[@]}"} -S . -B build/release -G Ninja "${flags[@]}"
 
       # A profile older than the source only warns: functions changed since training lose their
       # profile data and are optimized as in the ThinLTO build. clang-cl 22 reads LLVM's indexed
@@ -647,7 +648,7 @@ jobs:
           if [ '${{ inputs.nsight_aftermath }}' = true ]; then
             aftermath=(-DENABLE_NSIGHT_AFTERMATH=ON)
           fi
-          cmake "${probe_args[@]}" -S . -B build/release -G Ninja "${aftermath[@]}" \
+          cmake ${probe_args[@]+"${probe_args[@]}"} -S . -B build/release -G Ninja "${aftermath[@]}" \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF \
             -DLICHII_TESTS=OFF \
@@ -685,7 +686,7 @@ jobs:
           if [ -s "$RUNNER_TEMP/cmake-probes.cmake" ]; then
             probe_args=(-C "$RUNNER_TEMP/cmake-probes.cmake")
           fi
-          cmake "${probe_args[@]}" -S . -B build/release -G Ninja \
+          cmake ${probe_args[@]+"${probe_args[@]}"} -S . -B build/release -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF \
             -DLICHII_TESTS=OFF \
