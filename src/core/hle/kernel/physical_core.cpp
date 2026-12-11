@@ -123,6 +123,22 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
         const bool data_abort = !step_completed && True(hr & Core::HaltReason::DataAbort);
         const bool interrupt = !step_completed && True(hr & Core::HaltReason::BreakLoop);
 
+        // A storm of unmapped accesses asks for the guest stacks (a loop on a bad pointer names none
+        // of its code otherwise); any JIT return can take them, and interrupts make one soon.
+        if (const auto dump = Nx2ThreadStats::TakeStackDump();
+            dump != Nx2ThreadStats::StackDump::None) {
+            if (dump == Nx2ThreadStats::StackDump::Storm && !supervisor_call) {
+                // The thread's saved context is only refreshed by the scheduler's unload, which has
+                // not run yet: read it from the JIT so the dump names this loop, not the last switch.
+                interface->GetContext(thread->GetContext());
+                // The registers of the thread that read beyond its object say what it walked (the
+                // base, the end it compares against); the addresses it reached say only where it
+                // went. Once per storm dump, three at most.
+                interface->LogBacktrace(process);
+            }
+            Nx2ThreadStats::DumpStacks(kernel, process, dump == Nx2ThreadStats::StackDump::Periodic);
+        }
+
         // Since scheduling may occur here, we cannot use any cached
         // state after returning from calls we make.
 
@@ -161,9 +177,6 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
 
         // Handle system calls.
         if (supervisor_call) {
-            if (Nx2ThreadStats::TakeStackDump()) {
-                Nx2ThreadStats::DumpStacks(kernel, process);
-            }
             // Perform call.
             Svc::Call(system, interface->GetSvcNumber());
             if (!m_is_single_core && !m_is_interrupted.load(std::memory_order_relaxed) &&
