@@ -83,6 +83,7 @@ void Proc(T& result, const DeviceDispatch& dld, const char* proc_name, VkDevice 
 
 void Load(VkDevice device, DeviceDispatch& dld) noexcept {
 #define X(name) Proc(dld.name, dld, #name, device)
+    X(vkAntiLagUpdateAMD);
     X(vkAcquireNextImageKHR);
     X(vkAllocateCommandBuffers);
     X(vkAllocateDescriptorSets);

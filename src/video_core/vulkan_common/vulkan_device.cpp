@@ -1012,7 +1012,26 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         }
     }
 #endif
-    logical = vk::Device::Create(physical, queue_cis, ExtensionListForVulkan(loaded_extensions), first_next, dld);
+    logical = vk::Device::Create(physical, queue_cis, ExtensionListForVulkan(loaded_extensions),
+                                 first_next, dld);
+
+    if (anti_lag_enabled) {
+        if (dld.vkAntiLagUpdateAMD != nullptr) {
+            const VkAntiLagDataAMD anti_lag_data{
+                .sType = VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD,
+                .pNext = nullptr,
+                .mode = VK_ANTI_LAG_MODE_ON_AMD,
+                .maxFPS = 0,
+                .pPresentationInfo = nullptr,
+            };
+            dld.vkAntiLagUpdateAMD(*logical, &anti_lag_data);
+            LOG_INFO(Render_Vulkan, "AMD Anti-Lag enabled");
+        } else {
+            anti_lag_enabled = false;
+            LOG_WARNING(Render_Vulkan,
+                        "AMD Anti-Lag: Vulkan driver did not expose its update command");
+        }
+    }
 
     graphics_queue = logical.GetQueue(graphics_family);
     present_queue = logical.GetQueue(present_family);
@@ -1785,6 +1804,14 @@ bool Device::GetSuitability(bool requires_swapchain) {
                            VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME);
     }
 
+    const bool wants_amd_anti_lag = Settings::values.amd_anti_lag.GetValue() &&
+                                    properties.properties.vendorID == 0x1002 &&
+                                    supported_extensions.contains(VK_AMD_ANTI_LAG_EXTENSION_NAME);
+    if (wants_amd_anti_lag) {
+        anti_lag_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD;
+        SetNext(next, anti_lag_features);
+    }
+
     // The features the driver reports are enabled through the same chain at device creation.
     if (loaded_extensions.contains(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME)) {
         portability_subset_features.sType = PORTABILITY_SUBSET_FEATURES_STYPE;
@@ -1793,6 +1820,13 @@ bool Device::GetSuitability(bool requires_swapchain) {
 
     // Perform the feature test.
     physical.GetFeatures2(features2);
+
+    anti_lag_enabled = wants_amd_anti_lag && anti_lag_features.antiLag == VK_TRUE;
+    if (anti_lag_enabled) {
+        loaded_extensions.insert(VK_AMD_ANTI_LAG_EXTENSION_NAME);
+    } else if (Settings::values.amd_anti_lag.GetValue()) {
+        LOG_INFO(Render_Vulkan, "AMD Anti-Lag: not supported by the selected Vulkan device");
+    }
 
     if (has_device_fault_extension) {
         loaded_extensions.insert(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);

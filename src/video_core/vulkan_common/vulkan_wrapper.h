@@ -19,6 +19,7 @@
 
 #include "common/common_types.h"
 #include "video_core/vulkan_common/vulkan.h"
+#include "video_core/vulkan_common/vulkan_amd_anti_lag.h"
 
 #ifdef _MSC_VER
 #pragma warning(disable : 26812) // Disable prefer enum class over enum
@@ -201,6 +202,7 @@ struct InstanceDispatch {
 
 /// Table holding Vulkan device function pointers.
 struct DeviceDispatch : InstanceDispatch {
+    PFN_vkAntiLagUpdateAMD vkAntiLagUpdateAMD{};
     PFN_vkAcquireNextImageKHR vkAcquireNextImageKHR{};
     PFN_vkAllocateCommandBuffers vkAllocateCommandBuffers{};
     PFN_vkAllocateDescriptorSets vkAllocateDescriptorSets{};

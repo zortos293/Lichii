@@ -49,6 +49,7 @@ void ForEachRecommendedSetting(Values& settings, Func&& func) {
     entry(settings.barrier_feedback_loops, true);
     entry(settings.enable_buffer_history, false);
     entry(settings.render_thread, true);
+    entry(settings.amd_anti_lag, false);
 
     // Graphics > Extras
     entry(settings.skip_cpu_inner_invalidation, false);
