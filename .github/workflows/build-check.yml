@@ -183,9 +183,6 @@ jobs:
         with:
           path: ${{ runner.temp }}/cmake-probes.cmake
           key: cmake-probes-v1-build-check-linux-${{ steps.runner-env.outputs.image_version }}-${{ hashFiles('cpmfile.json', 'CMakeLists.txt', 'externals/CMakeLists.txt', 'tools/ci/cmake_probe_cache.py') }}
-          restore-keys: |
-            cmake-probes-v1-build-check-linux-${{ steps.runner-env.outputs.image_version }}-
-            cmake-probes-v1-build-check-linux-
 
       # Objects are keyed by content, so nx2's newest cache always helps;
       # keying it on cpmfile.json threw the whole cache away whenever a dependency changed.
@@ -298,7 +295,8 @@ jobs:
         run: |
           tools/ci/prune-caches.sh '^gcc13-qt683-${{ runner.os }}-' 'gcc13-qt683-${{ runner.os }}-${{ github.sha }}'
           tools/ci/prune-caches.sh '^apt-build-check-linux-v[0-9]+-' '${{ steps.apt-cache.outputs.cache-primary-key }}'
-          tools/ci/prune-caches.sh '^cmake-probes-v[0-9]+-build-check-linux-' '${{ steps.probe-cache.outputs.cache-primary-key }}'
+          img_re=$(printf '%s' '${{ steps.runner-env.outputs.image_version }}' | sed 's/[][\\.^$*+?(){}|]/\\&/g')
+          tools/ci/prune-caches.sh "^cmake-probes-v[0-9]+-build-check-linux-${img_re}-" '${{ steps.probe-cache.outputs.cache-primary-key }}'
 
   linux-arm64-nce:
     name: Linux ARM64 NCE build and synthetic guests
@@ -564,9 +562,6 @@ jobs:
         with:
           path: ${{ runner.temp }}/cmake-probes.cmake
           key: cmake-probes-v1-build-check-windows-${{ steps.runner-env.outputs.image_version }}-${{ hashFiles('cpmfile.json', 'CMakeLists.txt', 'externals/CMakeLists.txt', 'tools/windows/install-llvm.ps1', 'tools/ci/cmake_probe_cache.py') }}
-          restore-keys: |
-            cmake-probes-v1-build-check-windows-${{ steps.runner-env.outputs.image_version }}-
-            cmake-probes-v1-build-check-windows-
 
       # Restore and save separately so a test failure still keeps the compiled objects.
       - name: Restore dependencies and compiler objects
@@ -675,5 +670,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tools/ci/prune-caches.sh '^clang-cl-ccache-qt683-${{ runner.os }}-' 'clang-cl-ccache-qt683-${{ runner.os }}-${{ github.sha }}'
-          tools/ci/prune-caches.sh '^cmake-probes-v[0-9]+-build-check-windows-' '${{ steps.probe-cache.outputs.cache-primary-key }}'
+          img_re=$(printf '%s' '${{ steps.runner-env.outputs.image_version }}' | sed 's/[][\\.^$*+?(){}|]/\\&/g')
+          tools/ci/prune-caches.sh "^cmake-probes-v[0-9]+-build-check-windows-${img_re}-" '${{ steps.probe-cache.outputs.cache-primary-key }}'
           tools/ci/prune-caches.sh '^llvm-win64-v[0-9]+-' '${{ steps.llvm-cache.outputs.cache-primary-key }}'
