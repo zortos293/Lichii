@@ -44,6 +44,7 @@
 #include "core/file_sys/registered_cache.h"
 #include "frontend_common/content_manager.h"
 #include "lichii/game/carousel.h"
+#include "lichii/game/favorite_order.h"
 #include "lichii/game/game_grid.h"
 #include "lichii/game/game_list.h"
 #include "lichii/game/game_tree.h"
@@ -89,8 +90,9 @@ public:
         return !query.isEmpty() || platform_filter != Lichii::LibraryPlatform::All;
     }
 
-    void SortLibrary(int column, Qt::SortOrder order, bool recent) {
+    void SortLibrary(int column, Qt::SortOrder order, bool recent, bool favorites) {
         recent_first = recent;
+        favorites_first = favorites;
         if (sortColumn() == column && sortOrder() == order) {
             invalidate();
         } else {
@@ -129,6 +131,15 @@ protected:
             return sortOrder() == Qt::AscendingOrder ? left.row() < right.row()
                                                      : left.row() > right.row();
         }
+        if (favorites_first) {
+            const auto is_favorite = [](const QModelIndex& item) {
+                return UISettings::values.favorited_ids.contains(
+                    item.data(GameListItemPath::ProgramIdRole).toULongLong());
+            };
+            if (const auto order = Lichii::FavoritesFirstOrder(is_favorite(lhs), is_favorite(rhs))) {
+                return *order;
+            }
+        }
         if (recent_first) {
             const auto rank = [](const QModelIndex& item) {
                 const auto& recent = UISettings::values.recent_files;
@@ -151,6 +162,7 @@ private:
     QString query;
     Lichii::LibraryPlatform platform_filter = Lichii::LibraryPlatform::All;
     bool recent_first = true;
+    bool favorites_first = false;
 };
 
 GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvider* provider_,
@@ -256,7 +268,10 @@ void GameList::SetupViews() {
     grid_view->setModel(library_model);
     carousel_view->setModel(library_model);
 
-    connect(tree_view->header(), &QHeaderView::sortIndicatorChanged, this, &GameList::ApplySort);
+    connect(tree_view->header(), &QHeaderView::sortIndicatorChanged, this, [this] {
+        favorites_first = false;
+        ApplySort();
+    });
 
     for (auto* view : std::array<QAbstractItemView*, 3>{tree_view, grid_view, carousel_view}) {
         view->installEventFilter(this);
@@ -321,6 +336,7 @@ void GameList::SetPlatform(Lichii::LibraryPlatform new_platform) {
 
 void GameList::SetLibrarySort(Lichii::LibrarySort sort) {
     using enum Lichii::LibrarySort;
+    favorites_first = sort == FavoritesFirst;
     int column = sort == Recent ? -1 : GameListModel::COLUMN_NAME;
     if (sort == PlayTime) {
         column = GameListModel::COLUMN_PLAY_TIME;
@@ -339,9 +355,12 @@ void GameList::SetLibrarySort(Lichii::LibrarySort sort) {
 void GameList::ApplySort() {
     const auto* header = tree_view->header();
     const int column = header->sortIndicatorSection();
-    library_model->SortLibrary(std::max(0, column), header->sortIndicatorOrder(), column < 0);
-    emit LibrarySortChanged(
-        column < 0 ? QString{} : library_model->headerData(column, Qt::Horizontal).toString());
+    library_model->SortLibrary(std::max(0, column), header->sortIndicatorOrder(), column < 0,
+                               favorites_first);
+    emit LibrarySortChanged(favorites_first ? tr("Favorites first")
+                            : column < 0    ? QString{}
+                                            : library_model->headerData(column, Qt::Horizontal)
+                                                  .toString());
     UpdateLibrary();
 }
 
@@ -986,6 +1005,9 @@ void GameList::ValidateEntry(const QModelIndex& item) {
 void GameList::ToggleFavorite(u64 program_id) {
     item_model->ToggleFavorite(program_id);
     ApplyFilter();
+    if (favorites_first) {
+        RefreshLibraryOrder();
+    }
     m_currentView->viewport()->update();
 }
 
@@ -1147,6 +1169,9 @@ void GameList::AddGamePopup(Spotlight::Menu& context_menu, u64 program_id, const
     clear_favorites->setVisible(!UISettings::values.favorited_ids.empty());
     connect(clear_favorites, &QAction::triggered, this, [this] {
         UISettings::values.favorited_ids.clear();
+        if (favorites_first) {
+            RefreshLibraryOrder();
+        }
         m_currentView->viewport()->update();
         emit SaveConfig();
     });
