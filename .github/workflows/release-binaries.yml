@@ -508,6 +508,9 @@ jobs:
         with:
           path: ${{ runner.temp }}/cmake-probes.cmake
           key: cmake-probes-v1-${{ matrix.platform }}-img-${{ steps.runner-env.outputs.image_version }}-${{ hashFiles('cpmfile.json', 'CMakeLists.txt', 'externals/CMakeLists.txt', 'tools/windows/install-llvm.ps1', 'tools/ci/cmake_probe_cache.py') }}
+          restore-keys: |
+            cmake-probes-v1-${{ matrix.platform }}-img-${{ steps.runner-env.outputs.image_version }}-
+            cmake-probes-v1-${{ matrix.platform }}-img-
 
       - name: Restore compiler objects
         id: compiler-cache

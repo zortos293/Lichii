@@ -183,6 +183,9 @@ jobs:
         with:
           path: ${{ runner.temp }}/cmake-probes.cmake
           key: cmake-probes-v1-build-check-linux-${{ steps.runner-env.outputs.image_version }}-${{ hashFiles('cpmfile.json', 'CMakeLists.txt', 'externals/CMakeLists.txt', 'tools/ci/cmake_probe_cache.py') }}
+          restore-keys: |
+            cmake-probes-v1-build-check-linux-${{ steps.runner-env.outputs.image_version }}-
+            cmake-probes-v1-build-check-linux-
 
       # Objects are keyed by content, so nx2's newest cache always helps;
       # keying it on cpmfile.json threw the whole cache away whenever a dependency changed.
@@ -561,6 +564,9 @@ jobs:
         with:
           path: ${{ runner.temp }}/cmake-probes.cmake
           key: cmake-probes-v1-build-check-windows-${{ steps.runner-env.outputs.image_version }}-${{ hashFiles('cpmfile.json', 'CMakeLists.txt', 'externals/CMakeLists.txt', 'tools/windows/install-llvm.ps1', 'tools/ci/cmake_probe_cache.py') }}
+          restore-keys: |
+            cmake-probes-v1-build-check-windows-${{ steps.runner-env.outputs.image_version }}-
+            cmake-probes-v1-build-check-windows-
 
       # Restore and save separately so a test failure still keeps the compiled objects.
       - name: Restore dependencies and compiler objects
