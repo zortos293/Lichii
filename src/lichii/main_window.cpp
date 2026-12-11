@@ -1473,7 +1473,7 @@ void MainWindow::InitializeWidgets() {
                             ScalingFilter::Gaussian, ScalingFilter::Lanczos,
                             ScalingFilter::ScaleForce, ScalingFilter::Fsr, ScalingFilter::Area,
                             ScalingFilter::Mmpx, ScalingFilter::Sgsr, ScalingFilter::SgsrEdge,
-                            ScalingFilter::Fsr3}),
+                            ScalingFilter::Fsr3, ScalingFilter::Nis}),
         Settings::values.scaling_filter,
         [this](auto value) {
             Settings::values.scaling_filter.SetValue(value);

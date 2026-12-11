@@ -117,6 +117,7 @@ void BlitScreen::CreateWindowAdapt() {
     case Settings::ScalingFilter::Fsr3:
     case Settings::ScalingFilter::Sgsr:
     case Settings::ScalingFilter::SgsrEdge:
+    case Settings::ScalingFilter::Nis:
     case Settings::ScalingFilter::Bilinear:
     default:
         window_adapt = MakeBilinear(device);

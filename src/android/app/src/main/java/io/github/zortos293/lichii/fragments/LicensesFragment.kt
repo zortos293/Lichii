@@ -59,6 +59,13 @@ class LicensesFragment : Fragment() {
                 R.string.license_fidelityfx_fsr_text
             ),
             License(
+                R.string.license_nvidia_image_scaling,
+                R.string.license_nvidia_image_scaling_description,
+                R.string.license_nvidia_image_scaling_link,
+                R.string.license_nvidia_image_scaling_copyright,
+                R.string.license_nvidia_image_scaling_text
+            ),
+            License(
                 R.string.license_cubeb,
                 R.string.license_cubeb_description,
                 R.string.license_cubeb_link,

@@ -548,8 +548,8 @@
     <string name="renderer_resolution_locked">Resolution: Locked to 1x so turf points and the special gauge count correctly.</string>
     <string name="renderer_vsync">VSync mode</string>
     <string name="renderer_scaling_filter">Window adapting filter</string>
-    <string name="fsr_sharpness">FSR/SGSR sharpness</string>
-    <string name="fsr_sharpness_description">Determines how sharpened the image will look while using FSR or SGSR filters</string>
+    <string name="fsr_sharpness">FSR/SGSR/NIS sharpness</string>
+    <string name="fsr_sharpness_description">Determines how sharpened the image will look while using FSR, SGSR, or NVIDIA Image Scaling filters</string>
     <string name="renderer_anti_aliasing">Anti-aliasing method</string>
     <string name="oot_anti_aliasing">Ocarina of Time anti-aliasing</string>
     <string name="oot_anti_aliasing_description">The Legend of Zelda: Ocarina of Time only. Game: the game\'s own anti-aliasing network, which sharpens heavily. No sharpening: the image as the game renders it, without the network (faster; pairs well with a higher resolution). Takes effect when the game starts.</string>
@@ -1180,6 +1180,7 @@
     <string name="scaling_filter_mmpx" translatable="false">MMPX</string>
     <string name="scaling_filter_sgsr" translatable="false">Snapdragon GSR</string>
     <string name="scaling_filter_sgsr_edge" translatable="false">Snapdragon GSR EdgeDir</string>
+    <string name="scaling_filter_nis" translatable="false">NVIDIA Image Scaling (NIS)</string>
 
     <!-- Anti-Aliasing -->
     <string name="anti_aliasing_none">None</string>
@@ -1401,6 +1402,28 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+    </string>
+    <string name="license_nvidia_image_scaling" translatable="false">NVIDIA Image Scaling</string>
+    <string name="license_nvidia_image_scaling_description">Spatial upscaling and directional adaptive sharpening from NVIDIA</string>
+    <string name="license_nvidia_image_scaling_link" translatable="false">https://github.com/NVIDIAGameWorks/NVIDIAImageScaling</string>
+    <string name="license_nvidia_image_scaling_copyright" translatable="false">Copyright © 2022 NVIDIA CORPORATION &amp; AFFILIATES. All rights reserved.</string>
+    <string name="license_nvidia_image_scaling_text" translatable="false">
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the \"Software\"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and / or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:\n\n
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.\n\n
+
+THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     </string>
     <string name="license_cubeb" translatable="false">cubeb</string>
     <string name="license_cubeb_description" translatable="false">Cross platform audio library</string>

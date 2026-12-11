@@ -2866,6 +2866,8 @@ QString SettingsPage::ClosedSettingLabel(const QComboBox* source, u32 setting_id
             return tr("SGSR");
         case Settings::ScalingFilter::SgsrEdge:
             return tr("SGSR EdgeDir");
+        case Settings::ScalingFilter::Nis:
+            return tr("NIS");
         default:
             break;
         }

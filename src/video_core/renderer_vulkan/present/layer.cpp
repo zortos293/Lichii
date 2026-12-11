@@ -15,6 +15,7 @@
 #include "video_core/framebuffer_config.h"
 #include "video_core/renderer_vulkan/present/fsr.h"
 #include "video_core/renderer_vulkan/present/fsr3.h"
+#include "video_core/renderer_vulkan/present/nis.h"
 #include "video_core/renderer_vulkan/present/sgsr.h"
 #include "video_core/renderer_vulkan/present/fxaa.h"
 #include "video_core/renderer_vulkan/present/layer.h"
@@ -81,6 +82,8 @@ Layer::Layer(const Device& device, MemoryAllocator& memory_allocator_, Scheduler
         sr_filter.emplace<SGSR>(device, memory_allocator, image_count, output_size, true);
     } else if (filters.get_scaling_filter() == Settings::ScalingFilter::Fsr3) {
         sr_filter.emplace<FSR3>(device, memory_allocator, image_count, output_size);
+    } else if (filters.get_scaling_filter() == Settings::ScalingFilter::Nis) {
+        sr_filter.emplace<NIS>(device, memory_allocator, image_count, output_size);
     }
 }
 
@@ -128,6 +131,7 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
     VkImage source_image = texture_info ? texture_info->image : *raw_images[image_index];
     VkImageView source_image_view =
         texture_info ? texture_info->image_view : *raw_image_views[image_index];
+    VkExtent2D sampled_extent{scaled_width, scaled_height};
 
     const HdrConvertParams convert = MakeHdrConvertParams(framebuffer, output);
     if (NeedsHdrConvert(convert)) {
@@ -149,14 +153,20 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
     if (!anti_aliased && !hdr_output) {
         if (auto* fxaa = std::get_if<FXAA>(&anti_alias)) {
             fxaa->Draw(device, scheduler, image_index, &source_image, &source_image_view);
+            sampled_extent = anti_alias_extent;
         } else if (auto* smaa = std::get_if<SMAA>(&anti_alias)) {
             smaa->Draw(device, scheduler, image_index, &source_image, &source_image_view);
+            sampled_extent = anti_alias_extent;
         }
     }
 
 #ifdef HAS_RESHADE
     if (!already_upscaled && post_process.has_value()) {
+        const VkImageView prev_image_view = source_image_view;
         post_process->Draw(device, scheduler, image_index, &source_image, &source_image_view);
+        if (source_image_view != prev_image_view) {
+            sampled_extent = post_process_extent;
+        }
     }
 #endif
 
@@ -180,6 +190,9 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
             source_image_view = fsr3->Draw(device, scheduler, image_index, source_image,
                                            source_image_view, render_extent, crop_rect);
             crop_rect = {0, 0, 1, 1};
+        } else if (auto* nis = std::get_if<NIS>(&sr_filter)) {
+            source_image_view = nis->Draw(device, scheduler, image_index, source_image,
+                                          source_image_view, sampled_extent, crop_rect);
         }
     }
 
@@ -245,6 +258,7 @@ void Layer::RefreshResources(const Device& device, const Tegra::FramebufferConfi
     raw_height = framebuffer.height;
     pixel_format = framebuffer.pixel_format;
     anti_alias.emplace<std::monostate>();
+    anti_alias_extent = {};
 
     ReleaseRawImages();
     CreateStagingBuffer(device, framebuffer);
@@ -265,12 +279,15 @@ void Layer::SetAntiAliasPass(const Device& device) {
     switch (anti_alias_setting) {
     case Settings::AntiAliasing::Fxaa:
         anti_alias.emplace<FXAA>(device, memory_allocator, image_count, render_area);
+        anti_alias_extent = render_area;
         break;
     case Settings::AntiAliasing::Smaa:
         anti_alias.emplace<SMAA>(device, memory_allocator, image_count, render_area);
+        anti_alias_extent = render_area;
         break;
     default:
         anti_alias.emplace<std::monostate>();
+        anti_alias_extent = {};
         break;
     }
 }

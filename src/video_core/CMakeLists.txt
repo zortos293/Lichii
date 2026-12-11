@@ -70,6 +70,8 @@ add_library(video_core STATIC
     fsr.cpp
     fsr.h
     fsr4_support.h
+    nis.cpp
+    nis.h
     ocarina_camera.h
     game_dlss_status.cpp
     game_dlss_status.h
@@ -193,6 +195,8 @@ add_library(video_core STATIC
     renderer_vulkan/present/fsr.h
     renderer_vulkan/present/fsr3.cpp
     renderer_vulkan/present/fsr3.h
+    renderer_vulkan/present/nis.cpp
+    renderer_vulkan/present/nis.h
     renderer_vulkan/present/fxaa.cpp
     renderer_vulkan/present/fxaa.h
     renderer_vulkan/present/hdr_convert.cpp
@@ -525,6 +529,8 @@ if (ENABLE_OPENGL)
         renderer_opengl/present/filters.h
         renderer_opengl/present/fsr.cpp
         renderer_opengl/present/fsr.h
+        renderer_opengl/present/nis.cpp
+        renderer_opengl/present/nis.h
         renderer_opengl/present/fxaa.cpp
         renderer_opengl/present/fxaa.h
         renderer_opengl/present/layer.cpp
@@ -579,6 +585,7 @@ if (ENABLE_OPENGL)
 endif()
 
 target_link_libraries(video_core PUBLIC common core)
+target_include_directories(video_core SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/externals/NVIDIAImageScaling/NIS")
 if(WIN32)
     target_link_libraries(video_core PRIVATE advapi32)
 endif()

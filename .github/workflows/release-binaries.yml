@@ -1108,6 +1108,7 @@ jobs:
             echo "::error::these link /usr/lib/libhvf.dylib, which macOS 15.0 to 15.3 lack: $hvf"
             exit 1
           fi
+          cp externals/NVIDIAImageScaling/licence.txt "$app/Contents/Resources/NVIDIA_Image_Scaling_licence.txt"
           # macdeployqt invalidates the signatures. The programs get the entitlements when the
           # tree has them (the Hypervisor CPU backend needs com.apple.security.hypervisor).
           codesign --force --deep --sign - "$app"

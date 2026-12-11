@@ -94,6 +94,7 @@ void BlitScreen::SetWindowAdaptPass(const Device& device) {
     case Settings::ScalingFilter::Fsr3:
     case Settings::ScalingFilter::Sgsr:
     case Settings::ScalingFilter::SgsrEdge:
+    case Settings::ScalingFilter::Nis:
     case Settings::ScalingFilter::Bilinear:
     default:
         window_adapt = MakeBilinear(device, swapchain_view_format);
@@ -166,8 +167,19 @@ void BlitScreen::DrawToFrame(const Device& device, RasterizerVulkan& rasterizer,
         .height = layout.screen.GetHeight(),
     };
 
+    const bool screen_extent_changed =
+        screen_extent.width != window_size.width || screen_extent.height != window_size.height;
+    if (screen_extent_changed) {
+        if (!layers.empty() && !resource_update_required) {
+            WaitIdle(device);
+        }
+        layers.clear();
+        screen_extent = window_size;
+    }
+
     if (layers.size() != framebuffers.size()) {
         layers.clear();
+        screen_extent = window_size;
         for (size_t i = 0; i < framebuffers.size(); ++i) {
             layers.emplace_back(device, memory_allocator, scheduler, device_memory, image_count,
                                 window_size, window_adapt->GetDescriptorSetLayout(), filters);

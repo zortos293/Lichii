@@ -13,6 +13,7 @@
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #include "video_core/renderer_vulkan/present/fsr.h"
 #include "video_core/renderer_vulkan/present/fsr3.h"
+#include "video_core/renderer_vulkan/present/nis.h"
 #include "video_core/renderer_vulkan/present/sgsr.h"
 #include "video_core/renderer_vulkan/present/fxaa.h"
 #include "video_core/renderer_vulkan/present/hdr_convert.h"
@@ -105,8 +106,9 @@ private:
 
     Settings::AntiAliasing anti_alias_setting{};
     std::variant<std::monostate, FXAA, SMAA> anti_alias{};
+    VkExtent2D anti_alias_extent{};
     std::optional<HdrConvert> hdr_convert{};
-    std::variant<std::monostate, SGSR, FSR, FSR3> sr_filter{};
+    std::variant<std::monostate, SGSR, FSR, FSR3, NIS> sr_filter{};
 #ifdef HAS_RESHADE
     std::optional<PostProcessChain> post_process{};
     u64 post_process_generation{};

@@ -8,12 +8,20 @@ set(FIDELITYFX_FILES
     ${FIDELITYFX_INCLUDE_DIR}/ffx_fsr1.h
 )
 
+set(NIS_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/externals/NVIDIAImageScaling/NIS)
+
+set(NIS_FILES
+    ${NIS_INCLUDE_DIR}/NIS_Scaler.h
+)
+
 set(ASTC_DECODE_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/astc_decode.glsl)
 set(BCN_ENCODE_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/bcn_encode.glsl)
 
 set(GLSL_INCLUDES
     fidelityfx_fsr.frag
+    nis_common.glsl
     ${FIDELITYFX_FILES}
+    ${NIS_FILES}
     ${ASTC_DECODE_INCLUDE}
     ${BCN_ENCODE_INCLUDE}
 )
@@ -58,6 +66,8 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/opengl_fidelityfx_fsr_easu.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/opengl_fidelityfx_fsr_rcas.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/opengl_lmem_warmup.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/opengl_nis_scaler.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/opengl_nis_sharpen.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/opengl_present.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/opengl_present.vert
     ${CMAKE_CURRENT_SOURCE_DIR}/opengl_present_scaleforce.frag
@@ -94,6 +104,9 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_fidelityfx_fsr_rcas_fp16.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_fidelityfx_fsr_rcas_fp32.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_hdr_convert.frag
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_nis_scaler_fp16.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_nis_scaler_fp32.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_nis_sharpen.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_present.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_present.vert
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_present_scaleforce_fp16.frag
@@ -203,6 +216,8 @@ foreach(SOURCE_FILE IN ITEMS ${SHADER_FILES})
             list(APPEND SPIRV_DEPENDENCIES ${BCN_ENCODE_INCLUDE})
         elseif (FILENAME STREQUAL "astc_bc.comp")
             list(APPEND SPIRV_DEPENDENCIES ${ASTC_DECODE_INCLUDE} ${BCN_ENCODE_INCLUDE})
+        elseif (FILENAME MATCHES "^vulkan_nis_")
+            list(APPEND SPIRV_DEPENDENCIES ${CMAKE_CURRENT_SOURCE_DIR}/nis_common.glsl ${NIS_FILES})
         endif()
         string(TOUPPER ${SHADER_NAME}_SPV SPIRV_VARIABLE_NAME)
         set(SPIRV_HEADER_FILE ${SHADER_DIR}/${SHADER_NAME}_spv.h)
@@ -210,7 +225,7 @@ foreach(SOURCE_FILE IN ITEMS ${SHADER_FILES})
             OUTPUT
                 ${SPIRV_HEADER_FILE}
             COMMAND
-                ${GLSLANGVALIDATOR} -V ${QUIET_FLAG} -I"${FIDELITYFX_INCLUDE_DIR}" ${GLSL_FLAGS} --variable-name ${SPIRV_VARIABLE_NAME} -o ${SPIRV_HEADER_FILE} ${SOURCE_FILE} --target-env ${SPIR_V_VERSION}
+                ${GLSLANGVALIDATOR} -V ${QUIET_FLAG} -I"${FIDELITYFX_INCLUDE_DIR}" -I"${NIS_INCLUDE_DIR}" ${GLSL_FLAGS} --variable-name ${SPIRV_VARIABLE_NAME} -o ${SPIRV_HEADER_FILE} ${SOURCE_FILE} --target-env ${SPIR_V_VERSION}
             MAIN_DEPENDENCY
                 ${SOURCE_FILE}
             DEPENDS
@@ -341,9 +356,10 @@ foreach(VARIANT IN ITEMS ${FSR3_VARIANTS})
 endforeach()
 endforeach()
 
-foreach(FILEPATH IN ITEMS ${FIDELITYFX_FILES})
+foreach(FILEPATH IN ITEMS ${FIDELITYFX_FILES} ${NIS_FILES} ${CMAKE_CURRENT_SOURCE_DIR}/nis_common.glsl)
     get_filename_component(FILENAME ${FILEPATH} NAME)
     string(REPLACE "." "_" HEADER_NAME ${FILENAME})
+    string(TOLOWER "${HEADER_NAME}" HEADER_NAME)
     set(SOURCE_FILE ${FILEPATH})
     set(SOURCE_HEADER_FILE ${SHADER_DIR}/${HEADER_NAME}.h)
     add_custom_command(
