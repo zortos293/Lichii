@@ -5,7 +5,10 @@
 
 #pragma once
 
+#include <array>
 #include <optional>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <sirit/sirit.h>
@@ -663,5 +666,10 @@ bool UsesCooperativeHmma(const Profile& profile, const IR::Program& program);
 /// Appends the shared memory of the 16x16x16 HMMA path to a program that runs it, and returns the
 /// word where it starts.
 std::optional<u32> ReserveCooperativeHmmaScratch(const Profile& profile, IR::Program& program);
+std::unordered_set<const IR::Inst*> FindChainedHmmaResults(const IR::Program& program);
+std::unordered_map<const IR::Inst*, const IR::Inst*> FindHmmaPairs(
+    const IR::Program& program, const std::unordered_set<const IR::Inst*>& chained_results);
+std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>> FindHmmaOperandSources(
+    const IR::Program& program, const std::unordered_map<const IR::Inst*, const IR::Inst*>& pairs);
 
 } // namespace Shader::Backend::SPIRV

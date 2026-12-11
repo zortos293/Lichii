@@ -703,6 +703,14 @@ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_in
                                 UsesCooperativeHmma(profile, program)};
     EmitContext ctx{profile, runtime_info, program, bindings, cooperative_hmma};
     ctx.tensor_scratch_word = tensor_scratch_word;
+    if (tensor_scratch_word) {
+        ctx.hmma_chained_results = FindChainedHmmaResults(program);
+        ctx.hmma_pairs = FindHmmaPairs(program, ctx.hmma_chained_results);
+        for (const auto& [first, second] : ctx.hmma_pairs) {
+            ctx.hmma_pair_seconds.insert(second);
+        }
+        ctx.hmma_operand_sources = FindHmmaOperandSources(program, ctx.hmma_pairs);
+    }
     DefineSoftwareMatrixFunctions(ctx, program);
     const Id main{DefineMain(ctx, program)};
     DefineEntryPoint(program, ctx, main);

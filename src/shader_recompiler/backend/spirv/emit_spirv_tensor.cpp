@@ -5,6 +5,8 @@
 #include <array>
 #include <functional>
 #include <optional>
+#include <string_view>
+#include <map>
 #include <span>
 #include <vector>
 
@@ -13,6 +15,7 @@
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #include "common/common_types.h"
 #include "shader_recompiler/frontend/ir/program.h"
+
 
 namespace Shader::Backend::SPIRV {
 namespace {
@@ -167,43 +170,152 @@ void SubgroupBarrier(EmitContext& ctx) {
                                               spv::MemorySemanticsMask::WorkgroupMemory));
 }
 
+// The multiply-add whose D an HMMA takes as its C, when the C words are exactly that D's (in
+// order) and nothing else reads them: C = (D.0, D.1) of a TensorMulAdd that has no other uses.
+const IR::Inst* ChainedAccumulatorSource(const IR::Inst& inst) {
+    const IR::Value c{inst.Arg(2)};
+    if (c.IsImmediate()) {
+        return nullptr;
+    }
+    const IR::Inst* const construct{c.InstRecursive()};
+    if (construct->GetOpcode() != IR::Opcode::CompositeConstructU32x2 ||
+        construct->UseCount() != 1) {
+        return nullptr;
+    }
+    const IR::Inst* source{};
+    for (u32 word = 0; word < 2; ++word) {
+        const IR::Value element{construct->Arg(word)};
+        if (element.IsImmediate()) {
+            return nullptr;
+        }
+        const IR::Inst* const extract{element.InstRecursive()};
+        if (extract->GetOpcode() != IR::Opcode::CompositeExtractU32x2 ||
+            extract->UseCount() != 1 || !extract->Arg(1).IsImmediate() ||
+            extract->Arg(1).U32() != word || extract->Arg(0).IsImmediate()) {
+            return nullptr;
+        }
+        const IR::Inst* const result{extract->Arg(0).InstRecursive()};
+        if (result->GetOpcode() != IR::Opcode::TensorMulAdd || (source && source != result)) {
+            return nullptr;
+        }
+        source = result;
+    }
+    // Its two extracts are its only uses.
+    return source->UseCount() == 2 ? source : nullptr;
+}
+
+// Whether an HMMA's C is all zeros (a fresh accumulator).
+bool HasZeroAccumulator(const IR::Inst& inst) {
+    const IR::Value c{inst.Arg(2)};
+    if (c.IsImmediate()) {
+        return false;
+    }
+    const IR::Inst* const construct{c.InstRecursive()};
+    if (construct->GetOpcode() != IR::Opcode::CompositeConstructU32x2) {
+        return false;
+    }
+    for (u32 word = 0; word < 2; ++word) {
+        const IR::Value element{construct->Arg(word)};
+        if (!element.IsImmediate() || element.U32() != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Words between rows (columns of B) of a 16x16 fp16 scratch tile. 8 would be dense, but rows 8 apart
+// then share LDS banks and the cooperative loads and stores conflict; 10 keeps the 16 rows in
+// distinct banks and 8-byte aligned (on a 780M, 20-35% off the HMMA shaders of Metroid Prime 4).
+constexpr u32 HmmaTileStride = 10;
+
 // One HMMA.16816.F16 (or .1688 with zero upper halves) of a 32-lane warp on 16x16x16 matrices: the
 // NVIDIA fragments go to row-major A, column-major B (columns 8-15 zero) and row-major C tiles in
 // shared memory, one cooperative-matrix multiply-add replaces the per-lane emulation, and each lane
 // reads its two D words back from where it wrote C.
 Id EmitCooperativeTensorMulAdd(EmitContext& ctx, const CooperativeHmmaTypes& types,
-                               u32 scratch_word, Id a, Id b, Id c) {
+                               u32 scratch_word, const IR::Inst& inst, Id a, Id b, Id c) {
+    // A chained accumulator stays a matrix (its source kept D as one), and a zero accumulator is a
+    // constant matrix: neither goes through the C tile. A D that only feeds the next C is not
+    // stored and read back.
+    const IR::Inst* chained_source{ChainedAccumulatorSource(inst)};
+    if (chained_source && !ctx.hmma_chained_results.contains(chained_source)) {
+        chained_source = nullptr;
+    }
+    const bool zero_c{!chained_source && HasZeroAccumulator(inst)};
+    const bool keep_d_matrix{ctx.hmma_chained_results.contains(&inst)};
+    // The second of a pair was computed with the first.
+    if (const auto paired = ctx.hmma_paired_results.find(&inst);
+        paired != ctx.hmma_paired_results.end()) {
+        return paired->second;
+    }
+    if (ctx.hmma_pair_seconds.contains(&inst)) {
+        throw LogicError("Second HMMA of a pair emitted before its first");
+    }
+    const IR::Inst* partner{};
+    if (const auto pair = ctx.hmma_pairs.find(&inst); pair != ctx.hmma_pairs.end()) {
+        partner = pair->second;
+    }
     const Id u32ty = ctx.U32[1];
     const auto imm = [&](u32 value) { return ctx.Const(value); };
     const auto add = [&](Id lhs, Id rhs) { return ctx.OpIAdd(u32ty, lhs, rhs); };
     const Id lane = ctx.OpBitwiseAnd(u32ty, ctx.OpLoad(u32ty, ctx.subgroup_local_invocation_id),
                                      imm(31));
     const Id subgroup = ctx.OpLoad(u32ty, ctx.tensor_subgroup_id);
-    const Id base = add(imm(scratch_word), ctx.OpIMul(u32ty, subgroup, imm(384)));
+    const u32 row = HmmaTileStride;
+    const Id base = add(imm(scratch_word), ctx.OpIMul(u32ty, subgroup, imm(48 * row)));
     const Id tile_a = base;
-    const Id tile_b = add(base, imm(128));
-    const Id tile_c = add(base, imm(256));
+    const Id tile_b = add(base, imm(16 * row));
+    const Id tile_c = add(base, imm(32 * row));
     const Id g = ctx.OpShiftRightLogical(u32ty, lane, imm(2));
     const Id t = ctx.OpBitwiseAnd(u32ty, lane, imm(3));
     // Word of (row, first column pair) in a 16x16 fp16 tile with 8 words a row/column.
-    const Id row_lo = add(ctx.OpShiftLeftLogical(u32ty, g, imm(3)), t);  // row g,   cols 2t
-    const Id row_hi = add(row_lo, imm(64));                                // row g+8, cols 2t
+    const Id row_lo = add(ctx.OpIMul(u32ty, g, imm(row)), t); // row g,   cols 2t
+    const Id row_hi = add(row_lo, imm(8 * row));               // row g+8, cols 2t
     const auto store = [&](Id tile, Id word, Id value) {
         ctx.StoreShared(SharedWord(ctx, add(tile, word)), value);
     };
-    store(tile_a, row_lo, ctx.OpCompositeExtract(u32ty, a, 0));
-    store(tile_a, row_hi, ctx.OpCompositeExtract(u32ty, a, 1));
-    store(tile_a, add(row_lo, imm(4)), ctx.OpCompositeExtract(u32ty, a, 2));
-    store(tile_a, add(row_hi, imm(4)), ctx.OpCompositeExtract(u32ty, a, 3));
-    // B column g holds k pairs t (b0) and t+4 (b1); columns 8-15 (words 64-127) are zero.
-    store(tile_b, row_lo, ctx.OpCompositeExtract(u32ty, b, 0));
-    store(tile_b, add(row_lo, imm(4)), ctx.OpCompositeExtract(u32ty, b, 1));
-    store(tile_b, add(lane, imm(64)), ctx.u32_zero_value);
-    store(tile_b, add(lane, imm(96)), ctx.u32_zero_value);
-    store(tile_c, row_lo, ctx.OpCompositeExtract(u32ty, c, 0));
-    store(tile_c, row_hi, ctx.OpCompositeExtract(u32ty, c, 1));
+    // An operand holding the same data as an earlier multiply-add's (FindHmmaOperandSources) takes
+    // that one's matrix.
+    std::array<std::optional<Id>, 2> reused{};
+    if (const auto found = ctx.hmma_operand_sources.find(&inst);
+        found != ctx.hmma_operand_sources.end()) {
+        for (size_t operand = 0; operand < 2; ++operand) {
+            if (const IR::Inst* const source = found->second[operand]) {
+                const auto matrices = ctx.hmma_operand_matrices.find(source);
+                if (matrices == ctx.hmma_operand_matrices.end()) {
+                    throw LogicError("HMMA operand reused before its source was emitted");
+                }
+                reused[operand] = matrices->second[operand];
+            }
+        }
+    }
+    if (!reused[0]) {
+        store(tile_a, row_lo, ctx.OpCompositeExtract(u32ty, a, 0));
+        store(tile_a, row_hi, ctx.OpCompositeExtract(u32ty, a, 1));
+        store(tile_a, add(row_lo, imm(4)), ctx.OpCompositeExtract(u32ty, a, 2));
+        store(tile_a, add(row_hi, imm(4)), ctx.OpCompositeExtract(u32ty, a, 3));
+    }
+    if (!reused[1]) {
+        // B column g holds k pairs t (b0) and t+4 (b1); columns 8-15 (words 64-127) are zero.
+        store(tile_b, row_lo, ctx.OpCompositeExtract(u32ty, b, 0));
+        store(tile_b, add(row_lo, imm(4)), ctx.OpCompositeExtract(u32ty, b, 1));
+        if (partner) {
+            // Columns 8-15 hold the partner's B, column g + 8 as column g above.
+            const IR::Inst* const partner_b{partner->Arg(1).InstRecursive()};
+            store(tile_b, row_hi, ctx.Def(partner_b->Arg(0)));
+            store(tile_b, add(row_hi, imm(4)), ctx.Def(partner_b->Arg(1)));
+        } else {
+            store(tile_b, row_hi, ctx.u32_zero_value);
+            store(tile_b, add(row_hi, imm(4)), ctx.u32_zero_value);
+        }
+    }
+    const bool c_from_tile{!chained_source && !zero_c};
+    if (c_from_tile) {
+        store(tile_c, row_lo, ctx.OpCompositeExtract(u32ty, c, 0));
+        store(tile_c, row_hi, ctx.OpCompositeExtract(u32ty, c, 1));
+    }
     SubgroupBarrier(ctx);
-    const Id stride = imm(8);
+    const Id stride = imm(row);
     const auto visible = ctx.SharedMemoryAccess(spv::MemoryAccessMask::MakePointerVisible);
     const auto available = ctx.SharedMemoryAccess(spv::MemoryAccessMask::MakePointerAvailable);
     // OpCooperativeMatrixLoadKHR %type %pointer %layout %stride %memory_operands after
@@ -214,12 +326,37 @@ Id EmitCooperativeTensorMulAdd(EmitContext& ctx, const CooperativeHmmaTypes& typ
         return ctx.OpLoad(type, SharedWord(ctx, tile),
                           std::span<const Sirit::MemoryAccessLiteral>(operands));
     };
-    const Id matrix_a = load(types.matrix_a, tile_a, LayoutRowMajor);
-    const Id matrix_b = load(types.matrix_b, tile_b, LayoutColumnMajor);
-    const Id matrix_c = load(types.matrix_c, tile_c, LayoutRowMajor);
+    const Id matrix_a = reused[0] ? *reused[0] : load(types.matrix_a, tile_a, LayoutRowMajor);
+    const Id matrix_b = reused[1] ? *reused[1] : load(types.matrix_b, tile_b, LayoutColumnMajor);
+    ctx.hmma_operand_matrices.insert_or_assign(&inst, std::array<Id, 2>{matrix_a, matrix_b});
+    Id matrix_c;
+    if (chained_source) {
+        const auto found{ctx.hmma_result_matrices.find(chained_source)};
+        if (found == ctx.hmma_result_matrices.end()) {
+            throw LogicError("Chained HMMA accumulator emitted before its source");
+        }
+        matrix_c = found->second;
+    } else if (zero_c) {
+        const Id zero_half{ctx.OpCompositeExtract(
+            types.float16, ctx.OpBitcast(types.float16x2, ctx.u32_zero_value), 0U)};
+        // A cooperative matrix constructed from one scalar holds it in every element.
+        matrix_c = ctx.OpCompositeConstruct(types.matrix_c, zero_half);
+    } else {
+        matrix_c = load(types.matrix_c, tile_c, LayoutRowMajor);
+    }
     // OpCooperativeMatrixMulAddKHR and OpCooperativeMatrixStoreKHR %pointer %object %layout
     // %stride %memory_operands after PatchCooperativeHmma.
     const Id matrix_d = ctx.OpSelect(types.matrix_c, matrix_a, matrix_b, matrix_c);
+    if (keep_d_matrix) {
+        // A pair's matrix holds both accumulators: its continuations are a pair as well.
+        ctx.hmma_result_matrices.emplace(&inst, matrix_d);
+        if (partner) {
+            ctx.hmma_paired_results.emplace(partner, ctx.OpUndef(ctx.U32[2]));
+        }
+        // The next multiply-add's stores must not overtake this one's loads.
+        SubgroupBarrier(ctx);
+        return ctx.OpUndef(ctx.U32[2]);
+    }
     const std::array<Sirit::MemoryAccessLiteral, 4> store_operands{
         imm(LayoutRowMajor).value, stride.value, available[0], available[1]};
     ctx.OpStore(SharedWord(ctx, tile_c), matrix_d,
@@ -227,6 +364,12 @@ Id EmitCooperativeTensorMulAdd(EmitContext& ctx, const CooperativeHmmaTypes& typ
     SubgroupBarrier(ctx);
     const Id d0 = ctx.LoadShared(u32ty, SharedWord(ctx, add(tile_c, row_lo)));
     const Id d1 = ctx.LoadShared(u32ty, SharedWord(ctx, add(tile_c, row_hi)));
+    if (partner) {
+        // The partner's D is in columns 8-15.
+        const Id p0 = ctx.LoadShared(u32ty, SharedWord(ctx, add(tile_c, add(row_lo, imm(4)))));
+        const Id p1 = ctx.LoadShared(u32ty, SharedWord(ctx, add(tile_c, add(row_hi, imm(4)))));
+        ctx.hmma_paired_results.emplace(partner, ctx.OpCompositeConstruct(ctx.U32[2], p0, p1));
+    }
     return ctx.OpCompositeConstruct(ctx.U32[2], d0, d1);
 }
 
@@ -376,7 +519,7 @@ std::optional<u32> ReserveCooperativeHmmaScratch(const Profile& profile, IR::Pro
                             program.workgroup_size[2];
     const u32 subgroups = invocations / GUEST_WARP_LANES;
     const u32 scratch_offset = (program.shared_memory_size + 15U) & ~15U;
-    const u32 total = scratch_offset + subgroups * (tiles ? TileScratchWords : 384U) * 4U;
+    const u32 total = scratch_offset + subgroups * (tiles ? TileScratchWords : 48U * HmmaTileStride) * 4U;
     // Past the device limit the pipeline would fail to build: keep the emulation.
     if (profile.max_compute_shared_memory_size != 0 &&
         total > profile.max_compute_shared_memory_size) {
@@ -384,6 +527,239 @@ std::optional<u32> ReserveCooperativeHmmaScratch(const Profile& profile, IR::Pro
     }
     program.shared_memory_size = total;
     return scratch_offset / 4U;
+}
+
+namespace {
+bool WritesSharedMemoryOrSynchronizes(IR::Opcode opcode) {
+    const std::string_view name{IR::NameOf(opcode)};
+    return name.starts_with("WriteShared") || name.starts_with("SharedAtomic") ||
+           name.starts_with("Barrier") || name.ends_with("MemoryBarrier");
+}
+
+// What an HMMA operand word holds, as far as can be proven equal across instructions: a word of
+// a multiply-add's D, a shared-memory word read at the same address with no shared-memory write
+// or barrier since (epoch), a constant, or else the instruction itself.
+using OperandWordKey = std::array<u64, 4>;
+
+OperandWordKey KeyOfOperandWord(const IR::Value& word, u64 epoch) {
+    if (word.IsImmediate()) {
+        return {0, word.U32(), 0, 0};
+    }
+    const IR::Inst* const inst{word.InstRecursive()};
+    if (inst->GetOpcode() == IR::Opcode::CompositeExtractU32x2 && !inst->Arg(0).IsImmediate() &&
+        inst->Arg(1).IsImmediate()) {
+        const IR::Inst* const source{inst->Arg(0).InstRecursive()};
+        if (source->GetOpcode() == IR::Opcode::TensorMulAdd) {
+            return {1, reinterpret_cast<u64>(source), inst->Arg(1).U32(), 0};
+        }
+    }
+    if (inst->GetOpcode() == IR::Opcode::LoadSharedU32) {
+        const IR::Value address{inst->Arg(0)};
+        return address.IsImmediate()
+                   ? OperandWordKey{2, address.U32(), epoch, 0}
+                   : OperandWordKey{3, reinterpret_cast<u64>(address.InstRecursive()), epoch, 0};
+    }
+    return {4, reinterpret_cast<u64>(inst), 0, 0};
+}
+
+std::optional<std::vector<OperandWordKey>> KeyOfOperand(const IR::Value& operand, size_t words,
+                                                        u64 epoch) {
+    if (operand.IsImmediate()) {
+        return std::nullopt;
+    }
+    const IR::Inst* const construct{operand.InstRecursive()};
+    const IR::Opcode expected{words == 4 ? IR::Opcode::CompositeConstructU32x4
+                                         : IR::Opcode::CompositeConstructU32x2};
+    if (construct->GetOpcode() != expected) {
+        return std::nullopt;
+    }
+    std::vector<OperandWordKey> key;
+    for (size_t word = 0; word < words; ++word) {
+        key.push_back(KeyOfOperandWord(construct->Arg(word), epoch));
+    }
+    return key;
+}
+} // Anonymous namespace
+
+std::unordered_map<const IR::Inst*, const IR::Inst*> FindHmmaPairs(
+    const IR::Program& program, const std::unordered_set<const IR::Inst*>& chained_results) {
+    std::unordered_map<const IR::Inst*, const IR::Inst*> pairs;
+    // A chained accumulator's source and the multiply-add that continues it.
+    std::unordered_map<const IR::Inst*, const IR::Inst*> chained_source_of, continuation_of;
+    for (const auto* block : program.blocks) {
+        for (const auto& inst : block->Instructions()) {
+            if (inst.GetOpcode() != IR::Opcode::TensorMulAdd) {
+                continue;
+            }
+            if (const IR::Inst* const source = ChainedAccumulatorSource(inst);
+                source && chained_results.contains(source)) {
+                chained_source_of.emplace(&inst, source);
+                continuation_of.emplace(source, &inst);
+            }
+        }
+    }
+    for (const auto* block : program.blocks) {
+        std::unordered_map<const IR::Inst*, size_t> position;
+        std::map<std::vector<OperandWordKey>, std::vector<const IR::Inst*>> waiting;
+        size_t index{};
+        u64 epoch{};
+        for (const auto& inst : block->Instructions()) {
+            position.emplace(&inst, index++);
+            if (WritesSharedMemoryOrSynchronizes(inst.GetOpcode())) {
+                ++epoch;
+                continue;
+            }
+            if (inst.GetOpcode() != IR::Opcode::TensorMulAdd || inst.Flags<u32>() != 16 ||
+                inst.Arg(1).IsImmediate()) {
+                continue;
+            }
+            const auto key{KeyOfOperand(inst.Arg(0), 4, epoch)};
+            if (!key) {
+                continue;
+            }
+            const auto source = chained_source_of.find(&inst);
+            const bool zero_c{source == chained_source_of.end() && HasZeroAccumulator(inst)};
+            if (source == chained_source_of.end() && !zero_c) {
+                // Its C goes through the tile, one accumulator a tile.
+                continue;
+            }
+            const bool keeps_d{chained_results.contains(&inst)};
+            auto& candidates = waiting[*key];
+            const IR::Inst* const b_construct{inst.Arg(1).InstRecursive()};
+            for (auto it = candidates.begin(); it != candidates.end(); ++it) {
+                const IR::Inst* const first{*it};
+                // Both start from zero, or continue the two halves of one pair.
+                const auto first_source = chained_source_of.find(first);
+                if (zero_c != (first_source == chained_source_of.end())) {
+                    continue;
+                }
+                if (!zero_c) {
+                    const auto pair = pairs.find(first_source->second);
+                    if (pair == pairs.end() || pair->second != source->second) {
+                        continue;
+                    }
+                }
+                // Both keep D as a matrix (their continuations must pair too), or neither.
+                if (keeps_d != chained_results.contains(first)) {
+                    continue;
+                }
+                // The first emits both, so this one's B words must be defined before it: earlier
+                // in the block, or in a block that dominates it.
+                const size_t first_position{position.at(first)};
+                bool defined_before{b_construct->GetOpcode() ==
+                                    IR::Opcode::CompositeConstructU32x2};
+                for (u32 word = 0; defined_before && word < 2; ++word) {
+                    const IR::Value value{b_construct->Arg(word)};
+                    if (value.IsImmediate()) {
+                        continue;
+                    }
+                    const auto at = position.find(value.InstRecursive());
+                    defined_before = at == position.end() || at->second < first_position;
+                }
+                if (!defined_before) {
+                    continue;
+                }
+                pairs.emplace(first, &inst);
+                candidates.erase(it);
+                goto paired;
+            }
+            candidates.push_back(&inst);
+        paired:;
+        }
+    }
+    // A pair that keeps D as a matrix needs its continuations paired with each other; drop pairs
+    // whose continuations aren't (and then the pairs that continue those), until none change.
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (auto it = pairs.begin(); it != pairs.end();) {
+            const auto [first, second] = *it;
+            bool keep{true};
+            if (chained_results.contains(first)) {
+                const auto next = pairs.find(continuation_of.at(first));
+                keep = next != pairs.end() && next->second == continuation_of.at(second);
+            }
+            if (const auto source = chained_source_of.find(first);
+                keep && source != chained_source_of.end()) {
+                const auto previous = pairs.find(source->second);
+                keep = previous != pairs.end() && previous->second == chained_source_of.at(second);
+            }
+            if (keep) {
+                ++it;
+            } else {
+                it = pairs.erase(it);
+                changed = true;
+            }
+        }
+    }
+    return pairs;
+}
+
+std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>> FindHmmaOperandSources(
+    const IR::Program& program, const std::unordered_map<const IR::Inst*, const IR::Inst*>& pairs) {
+    std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>> sources;
+    std::unordered_set<const IR::Inst*> seconds;
+    for (const auto& [first, second] : pairs) {
+        seconds.insert(second);
+    }
+    for (const auto* block : program.blocks) {
+        // Operands repeat within a block: the first multiply-add with each A and each B.
+        std::array<std::map<std::vector<OperandWordKey>, const IR::Inst*>, 2> first;
+        u64 epoch{};
+        for (const auto& inst : block->Instructions()) {
+            if (WritesSharedMemoryOrSynchronizes(inst.GetOpcode())) {
+                ++epoch;
+                continue;
+            }
+            if (inst.GetOpcode() != IR::Opcode::TensorMulAdd) {
+                continue;
+            }
+            if (seconds.contains(&inst)) {
+                // Computed with the first of its pair.
+                continue;
+            }
+            const auto pair = pairs.find(&inst);
+            for (size_t operand = 0; operand < 2; ++operand) {
+                auto key{KeyOfOperand(inst.Arg(operand), operand == 0 ? 4 : 2, epoch)};
+                if (!key) {
+                    continue;
+                }
+                if (operand == 1) {
+                    // A pair's B matrix holds both B: it matches only the same two.
+                    if (pair == pairs.end()) {
+                        key->push_back({5, 0, 0, 0});
+                    } else {
+                        const auto partner_key{KeyOfOperand(pair->second->Arg(1), 2, epoch)};
+                        if (!partner_key) {
+                            continue;
+                        }
+                        key->insert(key->end(), partner_key->begin(), partner_key->end());
+                    }
+                }
+                const auto [it, inserted] = first[operand].try_emplace(*key, &inst);
+                if (!inserted && it->second->Flags<u32>() == inst.Flags<u32>()) {
+                    auto& entry = sources.try_emplace(&inst, std::array<const IR::Inst*, 2>{})
+                                      .first->second;
+                    entry[operand] = it->second;
+                }
+            }
+        }
+    }
+    return sources;
+}
+
+std::unordered_set<const IR::Inst*> FindChainedHmmaResults(const IR::Program& program) {
+    std::unordered_set<const IR::Inst*> results;
+    for (const auto* block : program.blocks) {
+        for (const auto& inst : block->Instructions()) {
+            if (inst.GetOpcode() != IR::Opcode::TensorMulAdd) {
+                continue;
+            }
+            if (const IR::Inst* const source = ChainedAccumulatorSource(inst)) {
+                results.insert(source);
+            }
+        }
+    }
+    return results;
 }
 
 namespace {
@@ -752,8 +1128,8 @@ Id EmitTensorMulAdd(EmitContext& ctx, IR::Inst* inst, Id a, Id b, Id c) {
         return EmitCooperativeTileMulAdd(ctx, *ctx.cooperative_hmma, scratch, a, b, c);
     }
     if (ctx.tensor_scratch_word) {
-        return EmitCooperativeTensorMulAdd(ctx, *ctx.cooperative_hmma, *ctx.tensor_scratch_word, a,
-                                           b, c);
+        return EmitCooperativeTensorMulAdd(ctx, *ctx.cooperative_hmma, *ctx.tensor_scratch_word,
+                                           *inst, a, b, c);
     }
     if ((depth == 8 || depth == 16) && ctx.cooperative_hmma) {
         return EmitCooperativeHmma(ctx, *ctx.cooperative_hmma, ctx.U32[1], ctx.U32[2], a, b, c,
