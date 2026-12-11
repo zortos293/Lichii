@@ -21,6 +21,7 @@ layout (push_constant) uniform Params {
     float peak;            // nits an SDR output rolls highlights off to
     float nits_per_unit;   // nits of linear 1.0 in a scRGB input
     uint premultiplied;    // colour is premultiplied by alpha
+    vec4 source_crop;      // the sampled region: offset (xy) and size (zw), in texture coordinates
 };
 
 const float PQ_M1 = 0.1593017578125;
@@ -88,7 +89,13 @@ vec3 Encode(vec3 nits) {
 }
 
 void main() {
-    vec4 src = texture(input_texture, posPos.xy);
+    vec4 src = texture(input_texture, source_crop.xy + posPos.xy * source_crop.zw);
+    if (input_encoding == output_encoding &&
+        (input_encoding != 2 || nits_per_unit == SCRGB_NITS)) {
+        // Already in the output's encoding: only scaled.
+        frag_color = src;
+        return;
+    }
     if (premultiplied != 0) {
         vec3 color = src.a > 0.0 ? src.rgb / src.a : vec3(0.0);
         frag_color = vec4(Encode(Decode(color)) * src.a, src.a);

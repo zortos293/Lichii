@@ -214,6 +214,29 @@ void BlitScreen::DrawHdr10(const Device& device, RasterizerVulkan& rasterizer, F
                            std::span<const Tegra::FramebufferConfig> framebuffers,
                            const Layout::FramebufferLayout& layout, const HdrPresent& output) {
     const VkExtent2D extent{frame->width, frame->height};
+    // One opaque layer has nothing to blend in linear light: it is converted to PQ and scaled
+    // into the frame in one draw, without the linear composite (two 4K passes fewer).
+    if (framebuffers.size() == 1 && layers.size() == 1 &&
+        framebuffers[0].blending == Tegra::BlendMode::Opaque) {
+        const Tegra::FramebufferConfig& framebuffer = framebuffers[0];
+        const Layer::DirectSource source =
+            layers.front().PrepareDirectSource(device, rasterizer, image_index, framebuffer);
+        HdrConvertParams params = MakeHdrConvertParams(framebuffer, output);
+        params.output = HdrEncoding::Pq;
+        const auto& screen = layout.screen;
+        const HdrConvertPass::Region region{
+            .source = source.region,
+            .destination =
+                {
+                    .offset = {static_cast<s32>(screen.left), static_cast<s32>(screen.top)},
+                    .extent = {screen.GetWidth(), screen.GetHeight()},
+                },
+        };
+        hdr10_encode->Record(device, scheduler, image_index, params, source.image,
+                             source.image_view, *frame->image, *frame->framebuffer, extent,
+                             region);
+        return;
+    }
     if (hdr10_composite.size() != image_count || hdr10_composite_extent.width != extent.width ||
         hdr10_composite_extent.height != extent.height) {
         for (const auto& composite : hdr10_composite) {
