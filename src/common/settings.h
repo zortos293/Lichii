@@ -793,6 +793,8 @@ struct Values {
     // EDEN_NX2_RENDER_FOLLOWER overrides it either way.
     SwitchableSetting<bool> render_thread{linkage, true, "render_thread",
                                           Category::RendererAdvanced};
+    SwitchableSetting<bool> amd_anti_lag{linkage, false, "amd_anti_lag",
+                                         Category::RendererAdvanced};
 
 #ifdef __ANDROID__
     SwitchableSetting<bool> use_optimized_vertex_buffers{linkage,

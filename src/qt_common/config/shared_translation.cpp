@@ -490,6 +490,9 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     INSERT(Settings, render_thread, tr("Render thread"),
            tr("The GPU render thread records Vulkan commands off the GPU back thread, so the two "
               "run side by side on Switch 2 games.\nTakes effect after restarting the game."));
+    INSERT(Settings, amd_anti_lag, tr("AMD Antilag 2.0 (AMD Only)"),
+           tr("Enables AMD's Vulkan Anti-Lag driver pacing on supported GPUs.\n"
+              "Takes effect after restarting the game."));
     INSERT(Settings, fix_bloom_effects, tr("Fix bloom effects"), tr("Removes bloom in Burnout."));
 
     // Renderer (Extensions)

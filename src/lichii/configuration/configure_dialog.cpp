@@ -836,15 +836,20 @@ void ConfigureDialog::SetupGraphics(int graphics) {
                  QStringLiteral("enable_compute_pipelines|%1|%2")
                      .arg(tr("Compute pipelines"), tr("Intel Vulkan driver only"))},
                 advanced},
-            AdvancedSection{tr("Performance"),
-                            {},
-                            1,
-                            {QStringLiteral("force_max_clock|%1|%2")
-                                 .arg(tr("Force maximum GPU clocks"), tr("Uses more power")),
-                             QStringLiteral("render_thread|%1|%2")
-                                 .arg(tr("Render thread"),
-                                      tr("Splits Vulkan recording onto a separate core"))},
-                            advanced},
+            AdvancedSection{
+                tr("Performance"),
+                {},
+                1,
+                {QStringLiteral("force_max_clock|%1|%2")
+                     .arg(tr("Force maximum GPU clocks"), tr("Uses more power")),
+                 QStringLiteral("render_thread|%1|%2")
+                     .arg(tr("Render thread"), tr("Splits Vulkan recording onto a separate core")),
+                 QStringLiteral("amd_anti_lag|%1|%2")
+                     .arg(tr("AMD Antilag 2.0 (AMD Only)"),
+                          tr("Enables AMD's Vulkan Anti-Lag driver pacing on "
+                             "supported GPUs. Takes effect after restarting the "
+                             "game."))},
+                advanced},
             AdvancedSection{
                 tr("Hacks"),
                 tr("Changing these from their default may cause issues"),

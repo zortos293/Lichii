@@ -1042,7 +1042,10 @@ void ConfigurePerGame::BuildSettings() {
          1,
          {row("force_max_clock", tr("Force maximum GPU clocks"), tr("Vulkan")),
           row("render_thread", tr("Render thread"),
-              tr("Splits Vulkan recording onto a separate core"))},
+              tr("Splits Vulkan recording onto a separate core")),
+          row("amd_anti_lag", tr("AMD Antilag 2.0 (AMD Only)"),
+              tr("Enables AMD's Vulkan Anti-Lag driver pacing on supported GPUs. Takes effect "
+                 "after restarting the game."))},
          advanced_chip},
         {tr("Hacks"),
          tr("Changing these from their default may cause issues"),

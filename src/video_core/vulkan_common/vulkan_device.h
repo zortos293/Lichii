@@ -1535,6 +1535,8 @@ private:
     VkPhysicalDevicePresentWaitFeaturesKHR present_wait_features{};
     VkPhysicalDevicePresentId2FeaturesKHR present_id2_features{};
     VkPhysicalDevicePresentWait2FeaturesKHR present_wait2_features{};
+    VkPhysicalDeviceAntiLagFeaturesAMD anti_lag_features{};
+    bool anti_lag_enabled{};
     /// Enabled as the driver reports them (VK_KHR_portability_subset devices only).
     VkPhysicalDevicePortabilitySubsetFeaturesKHR portability_subset_features{};
     VkPhysicalDeviceProperties2 properties2{};
