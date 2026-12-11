@@ -24,27 +24,13 @@
 
 #include "common/settings.h"
 #include "core/core_timing.h"
+#include "core/guest_clock_scale.h"
 #include "core/hardware_properties.h"
 #include "core/host_wait_margin.h"
 
 namespace Core::Timing {
 
 constexpr s64 MAX_SLICE_LENGTH = 10000;
-
-constexpr u32 CPU_CLOCK_BASE_MHZ = 1020;
-constexpr u32 CPU_CLOCK_BOOST_MHZ = 1734;
-constexpr u32 CPU_CLOCK_OVERCLOCK_MHZ = 2040;
-
-constexpr u32 CpuClockTargetMhz(Settings::CpuClock clock) {
-    switch (clock) {
-    case Settings::CpuClock::Boost:
-        return CPU_CLOCK_BOOST_MHZ;
-    case Settings::CpuClock::Overclock:
-        return CPU_CLOCK_OVERCLOCK_MHZ;
-    default:
-        return CPU_CLOCK_BASE_MHZ;
-    }
-}
 
 #if defined(ARCHITECTURE_x86_64)
 constexpr u32 CntpctSyncSpeed = 1;
@@ -452,15 +438,7 @@ u64 CoreTiming::GetClockTicksIn(std::chrono::nanoseconds ahead) const {
         clock = Settings::GuestCpuClock();
         sync_core_speed = Settings::SyncCoreSpeedEnabled();
     }
-    if (const u32 target = CpuClockTargetMhz(clock); target != CPU_CLOCK_BASE_MHZ) {
-        fres = fres * target / CPU_CLOCK_BASE_MHZ;
-    }
-    if (sync_core_speed) {
-        auto const ticks = f64(fres);
-        auto const speed_limit = f64(Settings::SpeedLimit()) * 0.01;
-        return u64(ticks / speed_limit);
-    }
-    return fres;
+    return ScaleTicksToGuest(fres, clock, sync_core_speed, f64(Settings::SpeedLimit()) * 0.01);
 }
 
 u64 CoreTiming::GetGPUTicks() const {
@@ -572,6 +550,37 @@ std::chrono::nanoseconds CoreTiming::GetGlobalTimeNs() const noexcept {
     return is_multicore
         ? Common::g_wall_clock.GetTimeNS()
         : std::chrono::nanoseconds{Common::WallClock::CPUTickToNS(cpu_ticks)};
+}
+
+s64 CoreTiming::ScaleGuestTimeoutNs(s64 timeout_ns) const {
+    Settings::CpuClock clock;
+    bool sync_core_speed;
+#if defined(ARCHITECTURE_x86_64)
+    // Read the same applied pair as GetClockTicksIn: a Normal-to-Overclock
+    // update writes the setting before RefreshInlineCntpct, and deadlines
+    // computed against live settings would sit in a time base the counter
+    // does not use until the refresh.
+    const u32 mode = inline_cntpct_mode.load(std::memory_order_relaxed);
+    if (mode != InlineCntpctDisabled) {
+        clock = static_cast<Settings::CpuClock>(mode >> 1);
+        sync_core_speed = (mode & CntpctSyncSpeed) != 0;
+    } else
+#endif
+    {
+        clock = Settings::GuestCpuClock();
+        sync_core_speed = Settings::SyncCoreSpeedEnabled();
+    }
+    if (Settings::IsNceEnabled()) {
+        // NCE's patched CNTPCT read (arm/nce/patcher.cpp) applies only the
+        // guest-frequency factor: overclock and core-speed sync never reach
+        // the counter the guest observes. Scaling its timeouts by them would
+        // move every wait out of that counter's time base (a 2x overclock
+        // would halve each sleep), so NCE timeouts stay unscaled.
+        clock = Settings::CpuClock::Normal;
+        sync_core_speed = false;
+    }
+    return ScaleTimeoutNsFromGuest(timeout_ns, clock, sync_core_speed,
+                                   f64(Settings::SpeedLimit()) * 0.01);
 }
 
 /// @brief Returns current time in microseconds.

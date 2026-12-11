@@ -143,6 +143,12 @@ public:
     [[nodiscard]] std::chrono::microseconds GetGlobalTimeUs() const noexcept;
     [[nodiscard]] std::chrono::nanoseconds GetGlobalTimeNs() const noexcept;
 
+    /// Converts a guest-supplied timeout in nanoseconds (svcSleepThread,
+    /// WaitSynchronization, arbiter/condvar/IPC waits) into hardware-timer
+    /// nanoseconds, undoing the guest counter scaling so waits share the
+    /// time base the guest observes (GetClockTicks).
+    [[nodiscard]] s64 ScaleGuestTimeoutNs(s64 timeout_ns) const;
+
     /// Global time (GetGlobalTimeNs) at which emulation last resumed from a pause.
     [[nodiscard]] std::chrono::nanoseconds GetPauseEndTime() const noexcept {
         return std::chrono::nanoseconds{pause_end_time.load(std::memory_order_relaxed)};

@@ -6,6 +6,8 @@
 #include "common/scope_exit.h"
 #include "common/scratch_buffer.h"
 #include "core/core.h"
+#include "core/core_timing.h"
+#include "core/guest_clock_scale.h"
 #include "core/hle/kernel/k_hardware_timer.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_readable_event.h"
@@ -84,11 +86,9 @@ Result WaitSynchronization(Core::System& system, int32_t* out_index, u64 user_ha
     // Convert the timeout from nanoseconds to ticks.
     s64 timeout;
     if (timeout_ns > 0) {
-        u64 ticks = system.Kernel().HardwareTimer().GetTick();
-        ticks += timeout_ns;
-        ticks += 2;
-
-        timeout = ticks;
+        timeout = Core::Timing::SaturatingAddDeadline(
+            system.Kernel().HardwareTimer().GetTick(),
+            system.CoreTiming().ScaleGuestTimeoutNs(timeout_ns), 2);
     } else {
         timeout = timeout_ns;
     }

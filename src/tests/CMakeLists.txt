@@ -42,6 +42,7 @@ add_executable(tests
     video_core/host_vsync.cpp
     video_core/wait_stall.cpp
     video_core/present_recovery.cpp
+    core/guest_clock_scale.cpp
     core/mii_model.cpp
     core/address_space.cpp
     core/nx2_streamplay.cpp

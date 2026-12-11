@@ -9,6 +9,7 @@
 #include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/core_timing.h"
+#include "core/guest_clock_scale.h"
 #include "core/hle/kernel/k_hardware_timer.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_scheduler.h"
@@ -174,10 +175,8 @@ void SleepThread(Core::System& system, s64 ns) {
 
         const s64 offset_tick(ns);
         if (offset_tick > 0) {
-            timeout = kernel.HardwareTimer().GetTick() + offset_tick + 2;
-            if (timeout <= 0) {
-                timeout = (std::numeric_limits<s64>::max)();
-            }
+            timeout = Core::Timing::SaturatingAddDeadline(kernel.HardwareTimer().GetTick(),
+                                                            kernel.System().CoreTiming().ScaleGuestTimeoutNs(offset_tick), 2);
         } else {
             timeout = (std::numeric_limits<s64>::max)();
         }
