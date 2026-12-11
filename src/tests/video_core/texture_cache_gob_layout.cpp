@@ -82,7 +82,7 @@ struct TestImage;
 
 struct TestRuntime {
     TestAsyncBuffer DownloadStagingBuffer(size_t size, bool deferred = false) {
-        REQUIRE(deferred);
+        REQUIRE((deferred || sync_downloads));
         ++downloads;
         if (separate_downloads) {
             // Several held at once (the collector's write-back batch): one buffer each, as many
@@ -198,6 +198,8 @@ struct TestRuntime {
     /// buffers.
     bool allow_finish{};
     u32 finishes{};
+    /// DownloadMemory's staging, which is not deferred.
+    bool sync_downloads{};
     bool separate_downloads{};
     std::deque<std::vector<u8>> download_buffers;
     size_t reserved_downloads{};
@@ -1952,6 +1954,80 @@ TEST_CASE("A render target's guest bytes are all pixels only without tiling padd
     info.size = {1536, 1408, 1};
     info.resources.levels = 2;
     CHECK_FALSE(VideoCommon::GuestBytesArePixels(info));
+}
+
+TEST_CASE("A DMA copy is accelerated only into an image level its rectangle fits",
+          "[video_core][texture_cache][dma]") {
+    using namespace VideoCommon;
+
+    // lichii#3133 (Sonic Frontiers): an 8x2 upload at an 8x1 RGBA16F image's address. Both are
+    // one GOB tall, so FindDMAImage matches them, and the upload's second row would be copied
+    // past the image's last row (VUID-vkCmdCopyBufferToImage-imageSubresource-07972).
+    Fixture f;
+    f.runtime.allow_finish = true;
+    f.runtime.sync_downloads = true;
+    constexpr GPUVAddr gpu_addr = 0x100000;
+    auto info = MakeInfo();
+    info.format = PixelFormat::R16G16B16A16_FLOAT;
+    info.size = {8, 1, 1};
+    const auto id = Access::Insert(*f.cache, info, gpu_addr, 0x10000);
+    std::vector<u8> texels(64);
+    for (size_t i = 0; i < texels.size(); ++i) {
+        texels[i] = static_cast<u8>(i + 1);
+    }
+    Access::WriteGpu(*f.cache, id, texels);
+
+    const auto operand = [](u32 bytes_per_pixel, u32 width, u32 height, u32 x, u32 y) {
+        Tegra::DMA::ImageOperand result{};
+        result.bytes_per_pixel = bytes_per_pixel;
+        result.params.width = width;
+        result.params.height = height;
+        result.params.depth = 1;
+        result.params.origin.x.Assign(x);
+        result.params.origin.y.Assign(y);
+        result.address = gpu_addr;
+        return result;
+    };
+    const auto target = [&](const Tegra::DMA::ImageOperand& image, u32 length_x, u32 length_y) {
+        return f.cache->DmaImageId(image, Tegra::DMA::ImageCopy{length_x, length_y}, true);
+    };
+
+    // CopyPitchToBlockLinear's operand: one byte a texel, so 64 of them are the image's 8.
+    CHECK(target(operand(1, 64, 1, 0, 0), 64, 1) == id);
+    CHECK(target(operand(1, 64, 2, 0, 0), 64, 2) == NULL_IMAGE_ID);
+    CHECK(target(operand(1, 72, 1, 0, 0), 72, 1) == NULL_IMAGE_ID);
+    CHECK(target(operand(8, 8, 1, 0, 0), 8, 1) == id);
+    CHECK(target(operand(8, 8, 1, 4, 0), 4, 1) == id);
+    // Those that cover the whole image need nothing from it.
+    CHECK(f.runtime.downloads == 0);
+
+    // One that writes only part of it leaves the guest copy the rest: the image's texels.
+    std::vector<u8> expected(CalculateGuestSizeInBytes(info));
+    Tegra::Texture::SwizzleTexture(expected, texels, 8, 8, 1, 1, 0, 0, 0, info.native_tiling);
+    for (const u32 y : {0U, 1U}) {
+        CAPTURE(y);
+        Access::WriteGpu(*f.cache, id, texels);
+        // Past the right edge from the middle of the row, then below the image.
+        const u32 x = y == 0 ? 4 : 0;
+        CHECK(target(operand(8, 8, 2, x, y), y == 0 ? 5 : 8, 1) == NULL_IMAGE_ID);
+        CHECK(False(Access::Image(*f.cache, id).flags & ImageFlagBits::GpuModified));
+        std::vector<u8> guest(expected.size());
+        f.memory->ReadBlockUnsafe(gpu_addr, guest.data(), guest.size());
+        CHECK(guest == expected);
+    }
+    CHECK(f.runtime.downloads == 2);
+
+    // A copy as tall as the image from an operand one row tall writes only that row.
+    constexpr GPUVAddr tall_addr = 0x101000;
+    info.size = {8, 3, 1};
+    const auto tall = Access::Insert(*f.cache, info, tall_addr, 0x11000);
+    std::vector<u8> tall_texels(8 * 3 * 8, 0x5a);
+    Access::WriteGpu(*f.cache, tall, tall_texels);
+    auto short_operand = operand(8, 8, 1, 0, 0);
+    short_operand.address = tall_addr;
+    CHECK(target(short_operand, 8, 4) == NULL_IMAGE_ID);
+    CHECK(False(Access::Image(*f.cache, tall).flags & ImageFlagBits::GpuModified));
+    CHECK(f.runtime.downloads == 3);
 }
 
 TEST_CASE("NativeOrderRanges balances page traps across sub-page and full-page transitions",
