@@ -403,6 +403,15 @@ Result InfoUpdater::UpdateMixes(MixContext& mix_context, const u32 mix_buffer_co
     for (s32 i = 0; i < mix_count; i++) {
         const auto& params{in_params[i]};
 
+        // A dirty record's mix_id comes from the guest and is used to index the mix
+        // context below; keep it inside the context's array.
+        if (behaviour.IsMixInParameterDirtyOnlyUpdateSupported() &&
+            (params.mix_id < 0 || params.mix_id >= mix_context.GetCount())) {
+            LOG_ERROR(Service_Audio, "Invalid mix id in dirty mix update: id={}, count={}",
+                      params.mix_id, mix_context.GetCount());
+            return Service::Audio::ResultInvalidUpdateInfo;
+        }
+
         if (params.in_use) {
             total_buffer_count += params.buffer_count;
             if (params.dest_mix_id > static_cast<s32>(mix_context.GetCount()) &&
