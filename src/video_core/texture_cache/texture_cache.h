@@ -3328,17 +3328,65 @@ void TextureCache<P>::DownloadMemory(DAddr cpu_addr, size_t size) {
         // (waiting as the downloads below do, on the flushing thread with the cache's lock).
         FinishAsyncOverlapDownloads(true);
     }
-    boost::container::small_vector<ImageId, 16> images;
-    ForEachImageInRegion(cpu_addr, size, [this, &images](ImageId image_id, ImageBase& image) {
-        if (!IsDownloadable(image)) {
-            return;
+    boost::container::small_vector<ImageId, 16> candidates;
+    ForEachImageInRegion(cpu_addr, size, [this, &candidates](ImageId image_id, ImageBase& image) {
+        if (IsDownloadable(image)) {
+            candidates.push_back(image_id);
         }
+    });
+    if (candidates.empty()) {
+        return;
+    }
+    // A re-sized render target leaves the older size registered over the same memory. Copies run
+    // oldest first, so a newer image whose download writes every byte an older one's would leaves
+    // the read with the same bytes either way (DownloadCovers). Layouts whose footprints cannot be
+    // shown to nest keep both downloads: MP4's Switch 2 Edition depth targets are tiled, and its
+    // 3840x2160 and 2048x1152 registrations over one address write different rows.
+    const auto download_range = [this](ImageId image_id) {
+        const ImageBase& image = slot_images[image_id];
+        const ImageInfo& info = image.info;
+        const bool tiled = info.native_tiling || info.maxwell_gob_layout;
+        return DownloadRange{
+            .cpu_addr = image.cpu_addr,
+            .size = image.guest_size_bytes,
+            .tick = image.modification_tick,
+            .format = info.format,
+            .type = info.type,
+            .extent = info.size,
+            .block = tiled ? info.block : Extent3D{},
+            .pitch = tiled ? 0u : info.pitch,
+            .levels = static_cast<u32>(info.resources.levels),
+            .layers = static_cast<u32>(info.resources.layers),
+            .tiled = tiled,
+            .maxwell_gob = info.maxwell_gob_layout,
+            .sparse = info.is_sparse,
+        };
+    };
+    boost::container::small_vector<ImageId, 16> images;
+    boost::container::small_vector<ImageId, 16> superseded;
+    for (const ImageId image_id : candidates) {
+        const DownloadRange older_range = download_range(image_id);
+        const bool covered = std::ranges::any_of(candidates, [&](ImageId other_id) {
+            if (other_id == image_id) {
+                return false;
+            }
+            return SupersedesDownload(download_range(other_id), older_range);
+        });
+        if (covered) {
+            superseded.push_back(image_id);
+            continue;
+        }
+        ImageBase& image = slot_images[image_id];
         image.flags &= ~ImageFlagBits::GpuModified;
         if (False(image.flags & ImageFlagBits::Sparse)) {
             ForgetReadTraps(image.cpu_addr, image.guest_size_bytes);
         }
         images.push_back(image_id);
-    });
+    }
+    if (!superseded.empty() && TextureCacheTrace()) {
+        LOG_WARNING(HW_GPU, "TCTRACE download set read=0x{:x}+0x{:x}: {} images, {} superseded",
+                    cpu_addr, size, images.size(), superseded.size());
+    }
     if (images.empty()) {
         return;
     }
@@ -3359,6 +3407,7 @@ void TextureCache<P>::DownloadMemory(DAddr cpu_addr, size_t size) {
     };
     boost::container::small_vector<Pending, 16> pending;
     size_t pending_bytes = 0;
+    bool landed_bytes = false;
     const auto flush_pending = [&] {
         if (pending.empty()) {
             return;
@@ -3380,6 +3429,7 @@ void TextureCache<P>::DownloadMemory(DAddr cpu_addr, size_t size) {
                 });
             }
             if (WriteBackImage(image, entry.copies, entry.map.mapped_span, keep)) {
+                landed_bytes = true;
                 NoteFlushed(image);
             }
         }
@@ -3398,6 +3448,19 @@ void TextureCache<P>::DownloadMemory(DAddr cpu_addr, size_t size) {
         pending.push_back(Pending{image_id, map, std::move(copies)});
     }
     flush_pending();
+    if (!landed_bytes) {
+        return;
+    }
+    // The covering downloads landed, so guest memory holds the superseded images' bytes as the
+    // covering images wrote them. Left dirty, a later flush over the range would find only them (a
+    // covering image is clean now) and write their stale contents over those bytes.
+    for (const ImageId image_id : superseded) {
+        ImageBase& image = slot_images[image_id];
+        image.flags &= ~ImageFlagBits::GpuModified;
+        if (False(image.flags & ImageFlagBits::Sparse)) {
+            ForgetReadTraps(image.cpu_addr, image.guest_size_bytes);
+        }
+    }
 }
 
 template <class P>
