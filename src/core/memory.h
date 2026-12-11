@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -27,6 +28,8 @@ namespace Core {
 class HvVm;
 class System;
 class GPUDirtyMemoryManager;
+template <typename Traits>
+class DeviceMemoryManager;
 } // namespace Core
 
 namespace Kernel {
@@ -38,6 +41,11 @@ enum class CreateProcessFlag : u32;
 
 namespace Tegra {
 class MemoryManager;
+struct MaxwellDeviceTraits;
+} // namespace Tegra
+
+namespace VideoCore {
+struct RasterizerDownloadArea;
 }
 
 namespace Core::Memory {
@@ -499,6 +507,19 @@ public:
      * (fastmem only), so that the read reaches the GPU's reactive flush once.
      */
     void RasterizerArmReadTraps(Common::ProcessAddress vaddr, u64 size);
+
+    /**
+     * The guest submitted GPU work: arms the software read traps of the pages whose reads took a
+     * trap or found GPU data, so that the next read of each reaches the GPU after the submitted
+     * work.
+     */
+    void RearmGpuReadBacks();
+
+    /// Tests: guest reads of cached pages translate through `device_memory` and ask `on_read`
+    /// instead of Host1x's device memory and System::GPU().
+    void SetGpuReadsForTest(
+        Core::DeviceMemoryManager<Tegra::MaxwellDeviceTraits>* device_memory,
+        std::function<VideoCore::RasterizerDownloadArea(DAddr, u64)> on_read);
 
     /// Whether any page in `[vaddr, vaddr + size)` currently has an armed software or hardware
     /// rasterizer read trap.

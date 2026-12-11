@@ -3443,9 +3443,33 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
         area->start_address = (std::min)(area->start_address, download.cpu_addr);
         area->end_address = (std::max)(area->end_address, download.cpu_addr + download.size);
     }
-    if (area) {
-        ForgetReadTraps(area->start_address, area->end_address - area->start_address);
-    }
+    // The core consumed the read's traps before asking: forget them even when no image here holds
+    // GPU writes, or the next modification here would count them armed and not arm the core.
+    const DAddr forget_start = area ? area->start_address : cpu_addr;
+    const DAddr forget_end = area ? area->end_address : cpu_addr + size;
+    ForgetReadTraps(forget_start, forget_end - forget_start);
+    // The core's traps cover whole pages: other images on them whose GPU writes no read has
+    // flushed yet need theirs again, since their next modifications do not arm them.
+    const DAddr page_start = Common::AlignDown(forget_start, Core::DEVICE_PAGESIZE);
+    const DAddr page_end = Common::AlignUp(forget_end, Core::DEVICE_PAGESIZE);
+    ForEachImageInRegion(page_start, page_end - page_start, [&](ImageId id, ImageBase& image) {
+        if (False(image.flags & ImageFlagBits::GpuModified) || image.info.forced_flushed ||
+            False(image.flags & ImageFlagBits::Tracked)) {
+            return;
+        }
+        if (False(image.flags & ImageFlagBits::Sparse)) {
+            ArmReadTraps(image.cpu_addr, image.guest_size_bytes);
+            return;
+        }
+        // As TrackImage: through the mappings it registered, which do not depend on the channel
+        // bound now.
+        if (const auto it = sparse_views.find(id); it != sparse_views.end()) {
+            for (const auto map_view_id : it->second) {
+                const auto& map = slot_map_views[map_view_id];
+                ArmReadTraps(map.cpu_addr, map.size);
+            }
+        }
+    });
     return area;
 }
 
