@@ -3814,6 +3814,12 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
         }
         case 0x819: { // SHF.HI, immediate shift
             const bool is_signed = insn.Bits(73, 2) == 2;
+            const bool wrapped_right_u32_hi = (insn.words[2] & ~0xffU) == 0x00011e00U;
+            if (wrapped_right_u32_hi && insn.Bits(24, 8) == 255) {
+                emit(base(0x3828000000000000ULL) | (u64{insn.Bits(64, 8)} << 8) |
+                     (u64{insn.words[1] & 31U} << 20));
+                break;
+            }
             if (!insn.Bits(80, 1) && insn.Bits(76, 1) && insn.Bits(73, 2) == 1 &&
                 !insn.Bits(75, 1) && insn.words[1] <= 32) {
                 // SHF.R.U64 funnel: the translator reads bits 20-38 as the immediate, so the U64
