@@ -170,6 +170,20 @@ void SubgroupBarrier(EmitContext& ctx) {
                                               spv::MemorySemanticsMask::WorkgroupMemory));
 }
 
+// The instruction a value names, through copies (Identity), when each copy on the way has no other
+// user: a register copy (MOV) that also feeds a store keeps its value needed elsewhere.
+const IR::Inst* ExclusiveSource(const IR::Value& value) {
+    IR::Value current{value};
+    while (current.IsIdentity()) {
+        const IR::Inst* const copy{current.Inst()};
+        if (copy->UseCount() != 1) {
+            return nullptr;
+        }
+        current = copy->Arg(0);
+    }
+    return current.IsImmediate() ? nullptr : current.Inst();
+}
+
 // The multiply-add whose D an HMMA takes as its C, when the C words are exactly that D's (in
 // order) and nothing else reads them: C = (D.0, D.1) of a TensorMulAdd that has no other uses.
 const IR::Inst* ChainedAccumulatorSource(const IR::Inst& inst) {
@@ -188,8 +202,8 @@ const IR::Inst* ChainedAccumulatorSource(const IR::Inst& inst) {
         if (element.IsImmediate()) {
             return nullptr;
         }
-        const IR::Inst* const extract{element.InstRecursive()};
-        if (extract->GetOpcode() != IR::Opcode::CompositeExtractU32x2 ||
+        const IR::Inst* const extract{ExclusiveSource(element)};
+        if (!extract || extract->GetOpcode() != IR::Opcode::CompositeExtractU32x2 ||
             extract->UseCount() != 1 || !extract->Arg(1).IsImmediate() ||
             extract->Arg(1).U32() != word || extract->Arg(0).IsImmediate()) {
             return nullptr;
@@ -224,9 +238,10 @@ bool HasZeroAccumulator(const IR::Inst& inst) {
 }
 
 // Words between rows (columns of B) of a 16x16 fp16 scratch tile. 8 would be dense, but rows 8 apart
-// then share LDS banks and the cooperative loads and stores conflict; 10 keeps the 16 rows in
-// distinct banks and 8-byte aligned (on a 780M, 20-35% off the HMMA shaders of Metroid Prime 4).
-constexpr u32 HmmaTileStride = 10;
+// then share LDS banks and the cooperative loads and stores conflict. Cooperative matrix loads and
+// stores need a stride that is a multiple of 16 bytes (VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-
+// 08986), so 12: 48 bytes, rows spread over 8 bank groups instead of 4.
+constexpr u32 HmmaTileStride = 12;
 
 // One HMMA.16816.F16 (or .1688 with zero upper halves) of a 32-lane warp on 16x16x16 matrices: the
 // NVIDIA fragments go to row-major A, column-major B (columns 8-15 zero) and row-major C tiles in
@@ -530,18 +545,69 @@ std::optional<u32> ReserveCooperativeHmmaScratch(const Profile& profile, IR::Pro
 }
 
 namespace {
+// Every opcode that writes shared memory or synchronizes the workgroup: a shared-memory word read
+// before one of these may differ from the same word read after it.
 bool WritesSharedMemoryOrSynchronizes(IR::Opcode opcode) {
-    const std::string_view name{IR::NameOf(opcode)};
-    return name.starts_with("WriteShared") || name.starts_with("SharedAtomic") ||
-           name.starts_with("Barrier") || name.ends_with("MemoryBarrier");
+    switch (opcode) {
+    case IR::Opcode::WriteSharedU8:
+    case IR::Opcode::WriteSharedU16:
+    case IR::Opcode::WriteSharedU32:
+    case IR::Opcode::WriteSharedU64:
+    case IR::Opcode::WriteSharedU128:
+    case IR::Opcode::SharedAtomicIAdd32:
+    case IR::Opcode::SharedAtomicSMin32:
+    case IR::Opcode::SharedAtomicUMin32:
+    case IR::Opcode::SharedAtomicSMax32:
+    case IR::Opcode::SharedAtomicUMax32:
+    case IR::Opcode::SharedAtomicInc32:
+    case IR::Opcode::SharedAtomicDec32:
+    case IR::Opcode::SharedAtomicAnd32:
+    case IR::Opcode::SharedAtomicOr32:
+    case IR::Opcode::SharedAtomicXor32:
+    case IR::Opcode::SharedAtomicExchange32:
+    case IR::Opcode::SharedAtomicCompareExchange32:
+    case IR::Opcode::SharedAtomicExchange64:
+    case IR::Opcode::SharedAtomicExchange32x2:
+    case IR::Opcode::Barrier:
+    case IR::Opcode::VotedBarrier:
+    case IR::Opcode::BarrierVoteInit:
+    case IR::Opcode::BarrierVote:
+    case IR::Opcode::WorkgroupMemoryBarrier:
+    case IR::Opcode::DeviceMemoryBarrier:
+    case IR::Opcode::WarpSharedMemoryBarrier:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Each shared-memory load's epoch: loads of one address with the same epoch read the same word
+// (same block, no shared-memory write or barrier between them). Keyed by when the load executes,
+// not by when the multiply-add that uses it does.
+using LoadEpochs = std::unordered_map<const IR::Inst*, u64>;
+
+LoadEpochs FindLoadEpochs(const IR::Program& program) {
+    LoadEpochs epochs;
+    u64 epoch{};
+    for (const auto* block : program.blocks) {
+        ++epoch; // loads in different blocks never match
+        for (const auto& inst : block->Instructions()) {
+            if (WritesSharedMemoryOrSynchronizes(inst.GetOpcode())) {
+                ++epoch;
+            } else if (inst.GetOpcode() == IR::Opcode::LoadSharedU32) {
+                epochs.emplace(&inst, epoch);
+            }
+        }
+    }
+    return epochs;
 }
 
 // What an HMMA operand word holds, as far as can be proven equal across instructions: a word of
-// a multiply-add's D, a shared-memory word read at the same address with no shared-memory write
-// or barrier since (epoch), a constant, or else the instruction itself.
+// a multiply-add's D, a shared-memory word read at the same address in the same load epoch, a
+// constant, or else the instruction itself.
 using OperandWordKey = std::array<u64, 4>;
 
-OperandWordKey KeyOfOperandWord(const IR::Value& word, u64 epoch) {
+OperandWordKey KeyOfOperandWord(const IR::Value& word, const LoadEpochs& load_epochs) {
     if (word.IsImmediate()) {
         return {0, word.U32(), 0, 0};
     }
@@ -555,6 +621,7 @@ OperandWordKey KeyOfOperandWord(const IR::Value& word, u64 epoch) {
     }
     if (inst->GetOpcode() == IR::Opcode::LoadSharedU32) {
         const IR::Value address{inst->Arg(0)};
+        const u64 epoch{load_epochs.at(inst)};
         return address.IsImmediate()
                    ? OperandWordKey{2, address.U32(), epoch, 0}
                    : OperandWordKey{3, reinterpret_cast<u64>(address.InstRecursive()), epoch, 0};
@@ -563,7 +630,7 @@ OperandWordKey KeyOfOperandWord(const IR::Value& word, u64 epoch) {
 }
 
 std::optional<std::vector<OperandWordKey>> KeyOfOperand(const IR::Value& operand, size_t words,
-                                                        u64 epoch) {
+                                                        const LoadEpochs& load_epochs) {
     if (operand.IsImmediate()) {
         return std::nullopt;
     }
@@ -575,7 +642,7 @@ std::optional<std::vector<OperandWordKey>> KeyOfOperand(const IR::Value& operand
     }
     std::vector<OperandWordKey> key;
     for (size_t word = 0; word < words; ++word) {
-        key.push_back(KeyOfOperandWord(construct->Arg(word), epoch));
+        key.push_back(KeyOfOperandWord(construct->Arg(word), load_epochs));
     }
     return key;
 }
@@ -583,6 +650,7 @@ std::optional<std::vector<OperandWordKey>> KeyOfOperand(const IR::Value& operand
 
 std::unordered_map<const IR::Inst*, const IR::Inst*> FindHmmaPairs(
     const IR::Program& program, const std::unordered_set<const IR::Inst*>& chained_results) {
+    const LoadEpochs load_epochs{FindLoadEpochs(program)};
     std::unordered_map<const IR::Inst*, const IR::Inst*> pairs;
     // A chained accumulator's source and the multiply-add that continues it.
     std::unordered_map<const IR::Inst*, const IR::Inst*> chained_source_of, continuation_of;
@@ -602,18 +670,13 @@ std::unordered_map<const IR::Inst*, const IR::Inst*> FindHmmaPairs(
         std::unordered_map<const IR::Inst*, size_t> position;
         std::map<std::vector<OperandWordKey>, std::vector<const IR::Inst*>> waiting;
         size_t index{};
-        u64 epoch{};
         for (const auto& inst : block->Instructions()) {
             position.emplace(&inst, index++);
-            if (WritesSharedMemoryOrSynchronizes(inst.GetOpcode())) {
-                ++epoch;
-                continue;
-            }
             if (inst.GetOpcode() != IR::Opcode::TensorMulAdd || inst.Flags<u32>() != 16 ||
                 inst.Arg(1).IsImmediate()) {
                 continue;
             }
-            const auto key{KeyOfOperand(inst.Arg(0), 4, epoch)};
+            const auto key{KeyOfOperand(inst.Arg(0), 4, load_epochs)};
             if (!key) {
                 continue;
             }
@@ -696,6 +759,7 @@ std::unordered_map<const IR::Inst*, const IR::Inst*> FindHmmaPairs(
 
 std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>> FindHmmaOperandSources(
     const IR::Program& program, const std::unordered_map<const IR::Inst*, const IR::Inst*>& pairs) {
+    const LoadEpochs load_epochs{FindLoadEpochs(program)};
     std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>> sources;
     std::unordered_set<const IR::Inst*> seconds;
     for (const auto& [first, second] : pairs) {
@@ -704,12 +768,7 @@ std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>> FindHmmaOper
     for (const auto* block : program.blocks) {
         // Operands repeat within a block: the first multiply-add with each A and each B.
         std::array<std::map<std::vector<OperandWordKey>, const IR::Inst*>, 2> first;
-        u64 epoch{};
         for (const auto& inst : block->Instructions()) {
-            if (WritesSharedMemoryOrSynchronizes(inst.GetOpcode())) {
-                ++epoch;
-                continue;
-            }
             if (inst.GetOpcode() != IR::Opcode::TensorMulAdd) {
                 continue;
             }
@@ -719,7 +778,7 @@ std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>> FindHmmaOper
             }
             const auto pair = pairs.find(&inst);
             for (size_t operand = 0; operand < 2; ++operand) {
-                auto key{KeyOfOperand(inst.Arg(operand), operand == 0 ? 4 : 2, epoch)};
+                auto key{KeyOfOperand(inst.Arg(operand), operand == 0 ? 4 : 2, load_epochs)};
                 if (!key) {
                     continue;
                 }
@@ -728,7 +787,7 @@ std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>> FindHmmaOper
                     if (pair == pairs.end()) {
                         key->push_back({5, 0, 0, 0});
                     } else {
-                        const auto partner_key{KeyOfOperand(pair->second->Arg(1), 2, epoch)};
+                        const auto partner_key{KeyOfOperand(pair->second->Arg(1), 2, load_epochs)};
                         if (!partner_key) {
                             continue;
                         }
@@ -745,6 +804,51 @@ std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>> FindHmmaOper
         }
     }
     return sources;
+}
+
+bool HmmaEmissionOrderHolds(
+    const IR::Program& program, const std::unordered_set<const IR::Inst*>& chained_results,
+    const std::unordered_map<const IR::Inst*, const IR::Inst*>& pairs,
+    const std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>>& operand_sources) {
+    std::unordered_set<const IR::Inst*> seconds;
+    for (const auto& [first, second] : pairs) {
+        seconds.insert(second);
+    }
+    // In emission order (Traverse): what each multiply-add takes from another must be emitted
+    // first. The second of a pair is emitted with its first.
+    std::unordered_set<const IR::Inst*> emitted;
+    for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
+        if (node.type != IR::AbstractSyntaxNode::Type::Block) {
+            continue;
+        }
+        for (const IR::Inst& inst : node.data.block->Instructions()) {
+            if (inst.GetOpcode() != IR::Opcode::TensorMulAdd) {
+                continue;
+            }
+            if (seconds.contains(&inst)) {
+                if (!emitted.contains(&inst)) {
+                    return false;
+                }
+                continue;
+            }
+            if (const IR::Inst* const source = ChainedAccumulatorSource(inst);
+                source && chained_results.contains(source) && !emitted.contains(source)) {
+                return false;
+            }
+            if (const auto found = operand_sources.find(&inst); found != operand_sources.end()) {
+                for (const IR::Inst* const source : found->second) {
+                    if (source && !emitted.contains(source)) {
+                        return false;
+                    }
+                }
+            }
+            emitted.insert(&inst);
+            if (const auto pair = pairs.find(&inst); pair != pairs.end()) {
+                emitted.insert(pair->second);
+            }
+        }
+    }
+    return true;
 }
 
 std::unordered_set<const IR::Inst*> FindChainedHmmaResults(const IR::Program& program) {

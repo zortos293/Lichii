@@ -671,5 +671,11 @@ std::unordered_map<const IR::Inst*, const IR::Inst*> FindHmmaPairs(
     const IR::Program& program, const std::unordered_set<const IR::Inst*>& chained_results);
 std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>> FindHmmaOperandSources(
     const IR::Program& program, const std::unordered_map<const IR::Inst*, const IR::Inst*>& pairs);
+/// Whether every multiply-add is emitted after the ones it takes a matrix from (the analyses above
+/// assume it; when it does not hold the shader keeps the plain cooperative path).
+bool HmmaEmissionOrderHolds(
+    const IR::Program& program, const std::unordered_set<const IR::Inst*>& chained_results,
+    const std::unordered_map<const IR::Inst*, const IR::Inst*>& pairs,
+    const std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>>& operand_sources);
 
 } // namespace Shader::Backend::SPIRV

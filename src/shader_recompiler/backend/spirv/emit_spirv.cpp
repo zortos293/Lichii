@@ -710,6 +710,16 @@ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_in
             ctx.hmma_pair_seconds.insert(second);
         }
         ctx.hmma_operand_sources = FindHmmaOperandSources(program, ctx.hmma_pairs);
+        if (!HmmaEmissionOrderHolds(program, ctx.hmma_chained_results, ctx.hmma_pairs,
+                                    ctx.hmma_operand_sources)) {
+            LOG_WARNING(Shader_SPIRV,
+                        "HMMA matrix reuse would precede its source; shader keeps the plain "
+                        "cooperative path");
+            ctx.hmma_chained_results.clear();
+            ctx.hmma_pairs.clear();
+            ctx.hmma_pair_seconds.clear();
+            ctx.hmma_operand_sources.clear();
+        }
     }
     DefineSoftwareMatrixFunctions(ctx, program);
     const Id main{DefineMain(ctx, program)};
