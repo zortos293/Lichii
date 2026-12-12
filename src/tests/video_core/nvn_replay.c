@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +25,25 @@ int vka_host_tick_done(uint64_t tick);
 unsigned vka_rc_stage_keys(int stage, uint64_t** out);
 uint64_t vka_fence_next(void);
 void vka_fence_cpu(uint64_t fence, void* ops, int n, void (*run)(void*, int));
+void vka_draw_stats(uint64_t* draws, uint64_t* skipped, uint64_t* dispatches, uint64_t* pipelines);
+
+static _Atomic unsigned profiled_draws;
+
+void dm_log(const char* file, int line, const char* func, const char* fmt, ...);
+void dm_log(const char* file, int line, const char* func, const char* fmt, ...) {
+    if (!strstr(fmt, "gpu prof: step")) {
+        return;
+    }
+    char text[512];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(text, sizeof(text), fmt, args);
+    va_end(args);
+    if (strstr(text, " first vp=")) {
+        CHECK(strstr(text, " sc=13x15 "));
+        ++profiled_draws;
+    }
+}
 
 static int tick_done(void* context, uint64_t tick) {
     CHECK(tick == 42);
@@ -115,6 +136,40 @@ static void free_shader(void* context, nvn_direct_shader* shader) {
     }
 }
 
+static void profile_indexed_draw(uint8_t* arena, uint64_t commands, uint64_t pool, uint64_t queue,
+                                 uint64_t storage) {
+    enum { Handle = 0x8000 };
+    const uint64_t indices = storage + 0x80000;
+    const uint64_t args = indices + 32;
+    const uint16_t elements[] = {1, 2, 3, 4, 5};
+    const uint32_t indirect[] = {5, 1, 0, 0, 0};
+    memcpy(arena + indices, elements, sizeof(elements));
+    memcpy(arena + args, indirect, sizeof(indirect));
+    NVN(CommandBufferAddCommandMemory, commands, pool, 0, 0x40000);
+    NVN(CommandBufferBeginRecording, commands);
+    NVN(CommandBufferSetScissor, commands, 0, 0, 7, 9);
+    NVN(CommandBufferDrawElementsIndirect, commands, NVN_DRAW_PRIMITIVE_POINTS,
+        NVN_INDEX_TYPE_UNSIGNED_BYTE, indices, args);
+    NVN(CommandBufferSetScissor, commands, 0, 0, 13, 15);
+    NVN(CommandBufferDrawElementsIndirect, commands, NVN_DRAW_PRIMITIVE_POINTS,
+        NVN_INDEX_TYPE_UNSIGNED_SHORT, indices, args);
+    const uint64_t handle = NVN(CommandBufferEndRecording, commands);
+    CHECK(handle != 0);
+    memcpy(arena + Handle, &handle, sizeof(handle));
+    uint64_t draws, skipped, draws_after, skipped_after;
+    vka_draw_stats(&draws, &skipped, NULL, NULL);
+    profiled_draws = 0;
+    for (unsigned frame = 1; frame <= 2; ++frame) {
+        mtl_set_frame(frame);
+        NVN(QueueSubmitCommands, queue, 1, Handle);
+        NVN(QueueFinish, queue);
+    }
+    vka_draw_stats(&draws_after, &skipped_after, NULL, NULL);
+    CHECK(skipped_after - skipped == 2);
+    CHECK(draws_after - draws == 2);
+    CHECK(profiled_draws == 1);
+}
+
 static void reset_draw(uint8_t* arena, uint64_t device, uint64_t pool, uint64_t queue,
                        uint64_t commands, uint64_t storage) {
     enum { Program = 0x9000, Data = 0xa000, Control = 0xb000, Handle = 0x8000 };
@@ -177,6 +232,7 @@ static void reset_draw(uint8_t* arena, uint64_t device, uint64_t pool, uint64_t 
     mtl_create_stats(NULL, &after);
     CHECK(memcmp(arena + record, expected, sizeof(expected)) == 0);
     CHECK(after == before);
+    profile_indexed_draw(arena, commands, pool, queue, storage);
     NVN(ProgramFinalize, Program);
 }
 
@@ -647,6 +703,8 @@ static uint64_t boot(uint8_t* arena, uint32_t value, uint32_t host_import, int d
 }
 
 int main(void) {
+    CHECK(setenv("DM_VK_GPUPROF", "120", 1) == 0);
+    CHECK(setenv("DM_VK_GPUPROF_LIST", "1", 1) == 0);
     uint8_t* arena = aligned_alloc(65536, ArenaSize);
     CHECK(arena != NULL);
     const uint64_t guarded = boot(arena, 0xa5b6c7d1, 1, 0);

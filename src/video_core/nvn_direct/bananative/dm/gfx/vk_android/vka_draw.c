@@ -1771,7 +1771,6 @@ static void draw_one(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scis
     { int xs = VKA_ENV("DM_VK_XP_SCISSOR", 0);   // experiment (wrong picture): every draw's scissor cut to xs x xs pixels, to split a pass's GPU time into per-pixel and per-draw work
       if (xs > 0) { if (scr.extent.width > (uint32_t)xs) scr.extent.width = (uint32_t)xs; if (scr.extent.height > (uint32_t)xs) scr.extent.height = (uint32_t)xs; } }
     DY_SET(sc, scr, vk.vkCmdSetScissor(g_cb, 0, 1, &scr));
-    if (vka_gp_active) vka_gp_draw(&vp, &scr, mesh ? sh[7]->key : sh[0]->key, fs ? fs->key : 0);
     if (k.excl) {   // (Lichii: VK_NV_scissor_exclusive, set at every such draw: other pipelines do not keep it)
         int64_t ex[4] = {d->excl[0][0], d->excl[0][1], (int64_t)d->excl[0][0] + d->excl[0][2], (int64_t)d->excl[0][1] + d->excl[0][3]};
         if (R.scaled) for (int i = 0; i < 4; i++) ex[i] = ex[i] * vka_scale_up >> vka_scale_shift;
@@ -1841,7 +1840,8 @@ static void draw_one(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scis
         else {
             if (dw->mdi_cnt) { uint32_t c = 0; if (!cpu_read(dw->mdi_cnt, &c, 4)) SKIP("indirect-count mesh draw: count at %#llx not readable: skipped", (unsigned long long)dw->mdi_cnt);
                                if (c < n) n = c; VRED_ONCE("indirect-count mesh draws read their count on the CPU at replay"); }
-            if (n == 1 || V.multi_draw_indirect) { if (n) vk.vkCmdDrawMeshTasksIndirectEXT(g_cb, b, o, n, st); }
+            if (!n) return;
+            if (n == 1 || V.multi_draw_indirect) vk.vkCmdDrawMeshTasksIndirectEXT(g_cb, b, o, n, st);
             else for (uint32_t i = 0; i < n; i++) vk.vkCmdDrawMeshTasksIndirectEXT(g_cb, b, o + (VkDeviceSize)i * st, 1, 12);
         }
     } else if (expand) {   // quads or a line loop: the indices made here, 32-bit, in scratch memory
@@ -1885,6 +1885,7 @@ static void draw_one(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scis
                    else vk.vkCmdDrawIndexedIndirect(g_cb, b, o, 1, 20); }
         else vk.vkCmdDrawIndexed(g_cb, (uint32_t)di->count, inst, 0, di->base_vertex, binst);
     }
+    if (vka_gp_active) vka_gp_draw(&vp, &scr, mesh ? sh[7]->key : sh[0]->key, fs ? fs->key : 0);
     g_draws++;
     PT(8);
     if (vka_nan_on() >= 2 && vka_nan_split(R.cim, R.nci)) vka_rp_end();   // DM_VK_NANSCAN=2: a scan inside the game's pass
