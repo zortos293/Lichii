@@ -106,6 +106,7 @@ private:
     Spotlight::SegmentedControl* console_mode = nullptr;
     QWidget* mapping_page = nullptr;
     QWidget* direct_joycon_actions = nullptr;
+    int pending_direct_layout = -1;
     std::size_t player_count = 8;
 
     Core::System& system;

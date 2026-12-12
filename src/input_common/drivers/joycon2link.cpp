@@ -49,6 +49,25 @@ PadIdentifier Identifier(int side) {
 
 } // namespace
 
+void NotifyJoyCon2LinkLayout(bool split) {
+    using boost::asio::ip::udp;
+    boost::asio::io_context context;
+    udp::socket socket{context};
+    boost::system::error_code error;
+    socket.open(udp::v4(), error);
+    if (error) {
+        return;
+    }
+    socket.non_blocking(true, error);
+    if (error) {
+        return;
+    }
+    const std::array<std::uint8_t, 6> packet{'J', '2', 'L', 'F', 1,
+                                            static_cast<std::uint8_t>(split)};
+    socket.send_to(boost::asio::buffer(packet),
+                   {boost::asio::ip::address_v4::loopback(), 26772}, 0, error);
+}
+
 JoyCon2Link::JoyCon2Link(std::string engine) : InputEngine(std::move(engine)) {
     for (int side = 0; side < 2; ++side) {
         const auto id = Identifier(side);

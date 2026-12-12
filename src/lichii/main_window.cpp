@@ -7,6 +7,7 @@
 // Static Qt on macOS doesn't use Vulkan
 // Other platforms do, and thus have conflicting VulkanMemoryAllocator symbols
 #include "core/launch_params.h"
+#include "input_common/drivers/joycon2link.h"
 #if defined(QT_STATICPLUGIN) && !defined(__APPLE__)
 #undef VMA_IMPLEMENTATION
 #endif
@@ -1970,6 +1971,11 @@ void MainWindow::InitializeHotkeys() {
             }
             bind(p1, direct_devices[2], Style::JoyconDual);
         }
+        if (!p1->IsConnected() || (split && !p2->IsConnected())) {
+            statusBar()->showMessage(tr("Could not apply the requested Joy-Con layout."), 4000);
+            return;
+        }
+        InputCommon::NotifyJoyCon2LinkLayout(split);
         statusBar()->showMessage(split ? tr("Joy-Cons split across P1 and P2")
                                        : tr("Joy-Cons joined on P1"), 3000);
     });

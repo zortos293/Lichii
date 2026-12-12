@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include "input_common/drivers/joycon2link.h"
 #include <memory>
 #include <thread>
 
@@ -224,6 +225,7 @@ void ConfigureInput::Initialize(InputCommon::InputSubsystem* input_subsystem,
             if (!player_controllers[0]->CanSelectDirectJoyCon(2)) {
                 return;
             }
+            pending_direct_layout = 0;
             player_controllers[0]->SelectDirectJoyCon(2);
             connected_controller_checkboxes[0]->setChecked(true);
             if (player_controllers[1]->UsesDirectJoyCon()) {
@@ -239,6 +241,7 @@ void ConfigureInput::Initialize(InputCommon::InputSubsystem* input_subsystem,
                 !player_controllers[1]->CanSelectDirectJoyCon(1)) {
                 return;
             }
+            pending_direct_layout = 1;
             player_controllers[0]->SelectDirectJoyCon(0);
             player_controllers[1]->SelectDirectJoyCon(1);
             connected_controller_checkboxes[0]->setChecked(true);
@@ -375,9 +378,24 @@ void ConfigureInput::ApplyConfiguration() {
     Settings::values.vibration_enabled.SetValue(ui->vibrationGroup->isChecked());
     Settings::values.motion_enabled.SetValue(ui->motionGroup->isChecked());
     Settings::values.players.SetGlobal(was_global);
+
+    if (pending_direct_layout >= 0) {
+        const bool split = pending_direct_layout == 1;
+        pending_direct_layout = -1;
+        const auto* p1 = system.HIDCore().GetEmulatedControllerByIndex(0);
+        const auto* p2 = system.HIDCore().GetEmulatedControllerByIndex(1);
+        using Style = Core::HID::NpadStyleIndex;
+        if (p1->IsConnected() && player_controllers[0]->UsesDirectJoyCon() &&
+            p1->GetNpadStyleIndex() == (split ? Style::JoyconLeft : Style::JoyconDual) &&
+            (!split || (p2->IsConnected() && player_controllers[1]->UsesDirectJoyCon() &&
+                        p2->GetNpadStyleIndex() == Style::JoyconRight))) {
+            InputCommon::NotifyJoyCon2LinkLayout(split);
+        }
+    }
 }
 
 void ConfigureInput::RestoreConfiguration() {
+    pending_direct_layout = -1;
     for (auto* controller : player_controllers) {
         controller->RestoreConfiguration();
     }

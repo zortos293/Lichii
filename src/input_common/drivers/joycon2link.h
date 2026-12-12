@@ -8,6 +8,8 @@
 
 namespace InputCommon {
 
+void NotifyJoyCon2LinkLayout(bool split);
+
 class JoyCon2Link final : public InputEngine {
 public:
     explicit JoyCon2Link(std::string engine);
