@@ -154,6 +154,41 @@ TEST_CASE("Ampere DEPBAR.LE preserves shared visibility for SB0 wait lists", "[v
     }
 }
 
+TEST_CASE("Ampere SHF.R.U32.W.HI wraps the count before shifting the high word in place",
+          "[video_core][ampere]") {
+    constexpr std::array<Instruction, 2> logged{{
+        {{0xff0c7819, 8, 0x00011e0c, 0x008fc800}},
+        {{0xff0d7819, 8, 0x00011e0d, 0x008fc800}},
+    }};
+    for (auto shift : logged) {
+        const u32 reg = shift.Bits(16, 8);
+        for (const u32 count : {8U, 0U, 31U, 32U, 33U, 0xffffffffU}) {
+            shift.words[1] = count;
+            const auto lowered = LowerToMaxwell(std::array{shift, Exit});
+            INFO(lowered.error);
+            REQUIRE(lowered);
+            REQUIRE(lowered.instructions.size() == 2);
+            CHECK(lowered.instructions[0] ==
+                  (0x3828000000070000ULL | (u64{count % 32} << 20) | (u64{reg} << 8) | reg));
+        }
+    }
+
+    const Instruction guarded{{0xff039819, 33, 0x00011e0d, 0}};
+    const auto lowered = LowerToMaxwell(std::array{guarded, Exit});
+    REQUIRE(lowered);
+    CHECK(lowered.instructions.front() == 0x3828000000190d03ULL);
+
+    const Instruction clamp{{0xff0c7819, 32, 0x0001160c, 0}};
+    const auto clamped = LowerToMaxwell(std::array{clamp, Exit});
+    REQUIRE(clamped);
+    CHECK(clamped.instructions.front() == 0x3828000002070c0cULL);
+    for (const u32 bit : {31U, 73U, 76U, 80U, 81U}) {
+        auto other = logged[0];
+        other.words[bit / 32] ^= 1U << (bit % 32);
+        CHECK_FALSE(LowerToMaxwell(std::array{other, Exit}));
+    }
+}
+
 TEST_CASE("Ampere guarded USHF.R.U32.HI lowers to a guarded SHR", "[video_core][ampere]") {
     // @UP0 USHF.R.U32.HI UR7, URZ, 0x2, UR6 from Pokemon Pokopia's photo compute shaders.
     const std::array<Instruction, 2> guarded{{{{0x3f070899, 0x2, 0x08011606, 0x000fcc00}}, Exit}};
