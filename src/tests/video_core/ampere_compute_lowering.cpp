@@ -96,6 +96,36 @@ TEST_CASE("Ampere SHF.L.U32.HI immediate without .W lowers to a clamping SHL", "
     REQUIRE(std::find(out.begin(), out.end(), 0x5c48000000e7fa10ULL) != out.end());
 }
 
+TEST_CASE("Ampere BMSK clamps both shifts when the destination aliases either input",
+          "[video_core][ampere]") {
+    struct Operands {
+        u32 dest, start, width;
+    };
+    for (const auto [dest, start, width] :
+         {Operands{23, 23, 68}, Operands{20, 21, 20}, Operands{22, 19, 22}}) {
+        for (const u32 guard : {7U, 9U}) {
+            const Instruction mask{{0x21bU | (guard << 12) | (dest << 16) | (start << 24),
+                                    width, 0, 0}};
+            const auto lowered = LowerToMaxwell(std::array{mask, Exit});
+            INFO(lowered.error);
+            REQUIRE(lowered);
+            REQUIRE(lowered.instructions.size() == 5);
+            const u64 predicate = u64{guard} << 16;
+            CHECK(lowered.instructions[0] == (0x010ffffffff0f0faULL | predicate));
+            CHECK(lowered.instructions[1] ==
+                  (0x5c4800000000fafaULL | predicate | (u64{width} << 20)));
+            CHECK(lowered.instructions[2] == (0x044ffffffff0fafaULL | predicate));
+            CHECK(lowered.instructions[3] ==
+                  (0x5c4800000000fa00ULL | predicate | (u64{start} << 20) | dest));
+        }
+    }
+    for (const auto invalid : {Instruction{{0x1514721b, 20, 0x800, 0}},
+                               Instruction{{0x1514721b, 0x114, 0, 0}},
+                               Instruction{{0x15ff721b, 20, 0, 0}}}) {
+        CHECK_FALSE(LowerToMaxwell(std::array{invalid, Exit}));
+    }
+}
+
 TEST_CASE("Ampere guarded UIADD3 lowers to a guarded IADD32I or IADD", "[video_core][ampere]") {
     // @!UP0 UIADD3 UR6, UR14, 0x1c, URZ from Pokemon Pokopia's photo compute shaders.
     // @UP0 UIADD3 UR6, UR6, UR7, URZ from the same shaders (UR second source).
