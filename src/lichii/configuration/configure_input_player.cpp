@@ -107,6 +107,10 @@ QString GetButtonName(Common::Input::ButtonNames button_name) {
         return QObject::tr("Minus");
     case Common::Input::ButtonNames::ButtonHome:
         return QObject::tr("Home");
+    case Common::Input::ButtonNames::ButtonGL:
+        return QObject::tr("GL");
+    case Common::Input::ButtonNames::ButtonGR:
+        return QObject::tr("GR");
     case Common::Input::ButtonNames::ButtonCapture:
         return QObject::tr("Capture");
     case Common::Input::ButtonNames::L1:
@@ -1052,6 +1056,8 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
     if (debug) {
         ui->buttonScreenshot->setEnabled(false);
         ui->buttonHome->setEnabled(false);
+        index_controller_type_pairs.emplace_back(ui->comboControllerType->count(),
+                                                 Core::HID::NpadStyleIndex::Fullkey);
         ui->comboControllerType->addItem(tr("Pro Controller"));
     } else {
         SetConnectableControllers();
@@ -1767,9 +1773,63 @@ void ConfigureInputPlayer::UpdateControllerButtonNames() {
     }
 }
 
+namespace {
+Core::HID::NpadStyleIndex DirectJoyConStyle(int pad) {
+    constexpr std::array styles{Core::HID::NpadStyleIndex::JoyconLeft,
+                               Core::HID::NpadStyleIndex::JoyconRight,
+                               Core::HID::NpadStyleIndex::JoyconDual};
+    return styles.at(static_cast<std::size_t>(pad));
+}
+} // namespace
+
+int ConfigureInputPlayer::DirectJoyConDeviceIndex(int pad) const {
+    const auto it = std::find_if(input_devices.begin(), input_devices.end(),
+                                 [pad](const auto& device) {
+        return device.Get("engine", "") == "joycon2link" && device.Get("pad", -1) == pad;
+    });
+    return it == input_devices.end() ? -1 : static_cast<int>(it - input_devices.begin());
+}
+
+bool ConfigureInputPlayer::CanSelectDirectJoyCon(int pad) const {
+    return DirectJoyConDeviceIndex(pad) >= 0 &&
+           GetIndexFromControllerType(DirectJoyConStyle(pad)) >= 0;
+}
+
+void ConfigureInputPlayer::SelectDirectJoyCon(int pad) {
+    if (CanSelectDirectJoyCon(pad)) {
+        ui->comboDevices->setCurrentIndex(DirectJoyConDeviceIndex(pad));
+        UpdateMappingWithDefaults();
+    }
+}
+
+bool ConfigureInputPlayer::UsesDirectJoyCon() const {
+    const auto devices = emulated_controller->GetMappedDevices();
+    return !devices.empty() && std::all_of(devices.begin(), devices.end(), [](const auto& device) {
+        return device.Get("engine", "") == "joycon2link";
+    });
+}
+
 void ConfigureInputPlayer::UpdateMappingWithDefaults() {
     if (ui->comboDevices->currentIndex() == 0) {
         return;
+    }
+
+    const auto& device = input_devices[ui->comboDevices->currentIndex()];
+    if (device.Get("engine", "") == "joycon2link") {
+        const int pad = device.Get("pad", -1);
+        if (pad < 0 || pad > 2) {
+            UpdateUI();
+            return;
+        }
+        int style_index = GetIndexFromControllerType(DirectJoyConStyle(pad));
+        if (pad == 2 && style_index < 0) {
+            style_index = GetIndexFromControllerType(Core::HID::NpadStyleIndex::Fullkey);
+        }
+        if (style_index < 0) {
+            UpdateUI();
+            return;
+        }
+        ui->comboControllerType->setCurrentIndex(style_index);
     }
 
     for (int button_id = 0; button_id < Settings::NativeButton::NumButtons; ++button_id) {
@@ -1832,7 +1892,6 @@ void ConfigureInputPlayer::UpdateMappingWithDefaults() {
     }
 
     // Reset controller bindings
-    const auto& device = input_devices[ui->comboDevices->currentIndex()];
     auto button_mappings = input_subsystem->GetButtonMappingForDevice(device);
     auto analog_mappings = input_subsystem->GetAnalogMappingForDevice(device);
     auto motion_mappings = input_subsystem->GetMotionMappingForDevice(device);

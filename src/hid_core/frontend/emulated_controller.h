@@ -215,6 +215,8 @@ public:
 
     /// Sets the NpadStyleIndex for this controller
     void SetNpadStyleIndex(NpadStyleIndex npad_type_);
+    void CommitNpadStyleIndex(NpadStyleIndex style);
+    void SetInputReconnectBlocked(bool blocked);
 
     /**
      * Gets the NpadStyleIndex for this controller
@@ -654,6 +656,8 @@ private:
     /// before any other lock of the controller or of an input engine. A controller callback must
     /// not load input: it would wait on this lock while its own loader holds it.
     std::mutex load_mutex;
+    std::mutex input_reconnect_mutex;
+    bool input_reconnect_blocked{};
     /// Guards which devices motion_devices and output_devices hold (not the devices' state), for
     /// the threads that call them. Never held while a device is called or destroyed.
     mutable std::mutex device_mutex;

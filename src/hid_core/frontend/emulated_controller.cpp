@@ -669,7 +669,7 @@ void EmulatedController::DisableConfiguration() {
             Disconnect();
         }
         SetNpadStyleIndex(tmp_npad_type);
-        original_npad_type.store(tmp_npad_type);
+        CommitNpadStyleIndex(tmp_npad_type);
     }
 
     // Apply temporary connected status to the real controller
@@ -985,10 +985,12 @@ void EmulatedController::SetButton(const Common::Input::CallbackStatus& callback
         break;
     }
 
-    const auto player_index = Service::HID::NpadIdTypeToIndex(npad_id_type);
-    const auto& player = Settings::values.players.GetValue()[player_index];
-    if (player.connected) {
-        Connect();
+    {
+        std::scoped_lock reconnect_lock{input_reconnect_mutex};
+        const auto player_index = Service::HID::NpadIdTypeToIndex(npad_id_type);
+        if (!input_reconnect_blocked && Settings::values.players.GetValue()[player_index].connected) {
+            Connect();
+        }
     }
 
     TriggerOnChange(ControllerTriggerType::Button, true);
@@ -1807,6 +1809,15 @@ NpadStyleIndex EmulatedController::GetNpadStyleIndex(bool get_temporary_value) c
     if (get_temporary_value && is_configuring)
         return tmp_npad_type;
     return npad_type;
+}
+
+void EmulatedController::CommitNpadStyleIndex(NpadStyleIndex style) {
+    original_npad_type.store(style);
+}
+
+void EmulatedController::SetInputReconnectBlocked(bool blocked) {
+    std::scoped_lock reconnect_lock{input_reconnect_mutex};
+    input_reconnect_blocked = blocked;
 }
 
 void EmulatedController::SetNpadStyleIndex(NpadStyleIndex npad_type_) {
