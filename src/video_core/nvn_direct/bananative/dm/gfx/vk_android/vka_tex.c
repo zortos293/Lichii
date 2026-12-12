@@ -2255,7 +2255,8 @@ static void write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDes
     pthread_mutex_lock(&g_tmu);
     if (e->img) {
         vka_fmt f;
-        if (im && !vka_fmt_of(e->has_v && e->v.set_format ? e->v.format : e->t.d.format, &f)) f = im->f;
+        if (im && (!vka_fmt_of(e->has_v && e->v.set_format ? e->v.format : e->t.d.format, &f) ||
+                   !img_lists(im, f.vk))) f = im->f;
         g_image_kinds[id] = im && view != g_null_view ? f.kind : 0;
     }
     if (im && e->img) { pthread_mutex_unlock(&g_tmu); vka_img_written(im); pthread_mutex_lock(&g_tmu); }   // an image registration: shaders write it (vka_tex_id_view)

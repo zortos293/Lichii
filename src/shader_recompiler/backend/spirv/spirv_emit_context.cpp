@@ -2159,18 +2159,27 @@ void EmitContext::DefineTextures(const Info& info, u32& binding, u32& scaling_in
     }
 }
 
+static Id U32StorageBlock(EmitContext& ctx) {
+    auto& type = ctx.storage_types.U32;
+    if (!Sirit::ValidId(type.array)) {
+        const Id array{ctx.TypeRuntimeArray(ctx.U32[1])};
+        ctx.Decorate(array, spv::Decoration::ArrayStride, 4U);
+        const Id block{ctx.TypeStruct(array)};
+        ctx.Decorate(block, spv::Decoration::Block);
+        ctx.MemberDecorate(block, 0, spv::Decoration::Offset, 0U);
+        type.array = ctx.TypePointer(spv::StorageClass::StorageBuffer, block);
+        type.element = ctx.TypePointer(spv::StorageClass::StorageBuffer, ctx.U32[1]);
+    }
+    return type.array;
+}
+
 static void DefinePoolAccess(EmitContext& ctx, ImageDefinition& image, const ImageDescriptor& desc,
                              const Bindings& bindings, bool coherent) {
     const auto storage = spv::StorageClass::StorageBuffer;
     const auto uniform = spv::StorageClass::UniformConstant;
     const bool non_uniform = ctx.profile.support_storage_image_array_nonuniform_indexing;
     if (!ctx.pool_image_kinds.value) {
-        const Id array{ctx.TypeRuntimeArray(ctx.U32[1])};
-        ctx.Decorate(array, spv::Decoration::ArrayStride, 4U);
-        const Id block{ctx.TypeStruct(array)};
-        ctx.Decorate(block, spv::Decoration::Block);
-        ctx.MemberDecorate(block, 0, spv::Decoration::Offset, 0U);
-        ctx.pool_image_kinds = ctx.AddGlobalVariable(ctx.TypePointer(storage, block), storage);
+        ctx.pool_image_kinds = ctx.AddGlobalVariable(U32StorageBlock(ctx), storage);
         ctx.Decorate(ctx.pool_image_kinds, spv::Decoration::NonWritable);
         ctx.Decorate(ctx.pool_image_kinds, spv::Decoration::DescriptorSet, bindings.pool_set);
         ctx.Decorate(ctx.pool_image_kinds, spv::Decoration::Binding, bindings.pool_image_kinds_binding);
@@ -2697,16 +2706,7 @@ void EmitContext::DefineLoopGuard(const IR::Program& program) {
     // (Sirit shares identical types: the u32 storage buffer type of the program's own storage
     // buffers is decorated already, as in DefineMeshEmulationOutput)
     AddExtension("SPV_KHR_storage_buffer_storage_class");
-    Id struct_pointer{storage_types.U32.array};
-    if (!Sirit::ValidId(struct_pointer)) {
-        const Id array_type{TypeRuntimeArray(U32[1])};
-        Decorate(array_type, spv::Decoration::ArrayStride, 4U);
-        const Id struct_type{TypeStruct(array_type)};
-        Decorate(struct_type, spv::Decoration::Block);
-        MemberDecorate(struct_type, 0, spv::Decoration::Offset, 0U);
-        struct_pointer = TypePointer(spv::StorageClass::StorageBuffer, struct_type);
-    }
-    const Id buffer{AddGlobalVariable(struct_pointer, spv::StorageClass::StorageBuffer)};
+    const Id buffer{AddGlobalVariable(U32StorageBlock(*this), spv::StorageClass::StorageBuffer)};
     Decorate(buffer, spv::Decoration::Binding, runtime_info.loop_guard_binding);
     Decorate(buffer, spv::Decoration::DescriptorSet, 0U);
     Name(buffer, "loop_guard");
@@ -2731,15 +2731,7 @@ void EmitContext::DefineMeshEmulationOutput() {
     // Sirit shares identical types, so reuse the u32 storage buffer type when the program's own
     // storage buffers declared it: decorating it again would be invalid SPIR-V.
     AddExtension("SPV_KHR_storage_buffer_storage_class");
-    Id struct_pointer{storage_types.U32.array};
-    if (!Sirit::ValidId(struct_pointer)) {
-        const Id array_type{TypeRuntimeArray(U32[1])};
-        Decorate(array_type, spv::Decoration::ArrayStride, 4U);
-        const Id struct_type{TypeStruct(array_type)};
-        Decorate(struct_type, spv::Decoration::Block);
-        MemberDecorate(struct_type, 0, spv::Decoration::Offset, 0U);
-        struct_pointer = TypePointer(spv::StorageClass::StorageBuffer, struct_type);
-    }
+    const Id struct_pointer{U32StorageBlock(*this)};
     const auto define = [&](u32 binding, std::string_view name) {
         const Id buffer{AddGlobalVariable(struct_pointer, spv::StorageClass::StorageBuffer)};
         Decorate(buffer, spv::Decoration::Binding, binding);

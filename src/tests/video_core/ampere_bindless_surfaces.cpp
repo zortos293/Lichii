@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <span>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <spirv/unified1/spirv.hpp11>
 
 #include "shader_recompiler/backend/bindings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
@@ -239,10 +242,33 @@ TEST_CASE("Ampere register-handle surface stores read the image pool", "[video_c
     bindings.pool_texture_binding = 0;
     bindings.pool_sampler_binding = 1;
     bindings.pool_image_binding = 2;
+    const bool ssbo = GENERATE(false, true);
+    if (ssbo) {
+        program.info.storage_buffers_descriptors.push_back({.count = 1});
+        program.info.used_storage_buffer_types = Shader::IR::Type::U32;
+        bindings.storage_buffer = 7;
+        bindings.unified = 7;
+    }
     const auto spirv{Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, program, bindings)};
     REQUIRE(spirv.size() > 5);
     CHECK(DecoratesSetBinding(spirv, 1, 2));
     CHECK(DecoratesSetBinding(spirv, 1, 3));
     CHECK_FALSE(DecoratesSetBinding(spirv, 0, 0));
+    CHECK(DecoratesSetBinding(spirv, 0, 7) == ssbo);
+    std::vector<u32> strides;
+    for (size_t at = 5; at < spirv.size();) {
+        const u32 words = spirv[at] >> 16;
+        if (words == 0 || words > spirv.size() - at) {
+            FAIL("Invalid SPIR-V instruction length");
+        }
+        if (static_cast<spv::Op>(spirv[at] & 0xffff) == spv::Op::OpDecorate && words == 4 &&
+            static_cast<spv::Decoration>(spirv[at + 2]) == spv::Decoration::ArrayStride) {
+            const u32 target = spirv[at + 1];
+            CHECK(std::ranges::find(strides, target) == strides.end());
+            strides.push_back(target);
+        }
+        at += words;
+    }
+    CHECK_FALSE(strides.empty());
 }
 } // namespace
