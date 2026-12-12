@@ -18,8 +18,8 @@ def measure(emulator, seconds, refresh_hz):
             raise RuntimeError("game paused or stopped")
         return info
 
-    before = status()
     start = time.monotonic()
+    before = status()
     timings = emulator.call("frame_times", {"seconds": seconds, "refresh_hz": refresh_hz},
                             seconds + 10)
     after = status()
