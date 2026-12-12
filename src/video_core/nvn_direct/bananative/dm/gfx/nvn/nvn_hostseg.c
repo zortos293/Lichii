@@ -53,7 +53,17 @@ uint8_t *nvn_hostseg_take(const cmd_t *o, size_t n) {
     for (int i = 0; i < g_nhostseg && !m; i++)
         if (!g_hostseg[i].busy && g_hostseg[i].n == n) { g_hostseg[i] = (hostseg_t){ g_hostseg[i].mem, n, f, 1, lo, hi }; m = g_hostseg[i].mem; }
     if (!m && g_hostseg_bytes + n <= HOSTSEG_CAP && (m = malloc(n))) {
-        if (g_nhostseg == g_caphostseg) { g_caphostseg = g_caphostseg ? g_caphostseg * 2 : 64; g_hostseg = realloc(g_hostseg, sizeof *g_hostseg * (size_t)g_caphostseg); }
+        if (g_nhostseg == g_caphostseg) {
+            const int cap = g_caphostseg ? g_caphostseg * 2 : 64;
+            hostseg_t *segments = realloc(g_hostseg, sizeof *segments * (size_t)cap);
+            if (!segments) {
+                free(m);
+                pthread_mutex_unlock(&g_hostseg_mu);
+                die("NVN command memory: could not grow the host segment registry to %d entries", cap);
+            }
+            g_hostseg = segments;
+            g_caphostseg = cap;
+        }
         g_hostseg[g_nhostseg++] = (hostseg_t){ m, n, f, 1, lo, hi }; g_hostseg_bytes += n;
     }
     unsigned t = ++total; int ns = g_nhostseg; uint64_t bytes = g_hostseg_bytes;

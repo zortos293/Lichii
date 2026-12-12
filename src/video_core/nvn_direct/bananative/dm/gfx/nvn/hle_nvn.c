@@ -1104,11 +1104,17 @@ static uint8_t *cmd_alloc_keep(cmd_t *o, uint32_t size, uint32_t keep) {
         if (1) {   // Lichii: the game's callback is guest code, which a host call made from the JIT cannot run: a host-lent segment every time (upstream: !o->cb || tries == 2)
             static int once; if (!once++) LOG("[nvn] command memory: the game's callback did not add enough (cb=%p, need %u bytes), using a host-lent segment", (void *)o->cb, size + keep);
             const int callback = o->cb && !o->callback_disabled;
-            if (!callback && o->recording == 2 && o->cur && o->end - o->cur >= OP_RESERVE && nvn_hostseg_busy(o->seg) < 0) {
-                o->begin = o->cur;
-                o->recording = 1;
+            uintptr_t tail = 0;
+            if (!callback && o->recording == 2 && o->cur && nvn_hostseg_busy(o->seg) < 0) {
+                if (o->end - o->cur >= OP_RESERVE) {
+                    o->begin = o->cur;
+                    o->recording = 1;
+                } else if (o->end - o->cur >= (ptrdiff_t)sizeof(op_hdr)) {
+                    tail = (uintptr_t)o->cur;
+                }
             }
             size_t sz = nvn_hostseg_size(o, 0, size + keep); cmd_new_segment(o, nvn_hostseg_take(o, sz), sz);
+            if (tail) nvn_hostseg_adopt(o, tail, tail + sizeof(op_hdr));
             // Lichii: the callback runs once this call returns, and the memory it adds takes the next records. A game that adds command memory only from it (Orbitals) otherwise never
             // gave memory out again, so no lent segment was ever reclaimed (nvn_hostseg_release) and they reached HOSTSEG_CAP within half a minute
             if (callback) nvn_direct_guest_call_owe((uint64_t)(uintptr_t)o->cb, nvn_direct_guest_of((uint64_t)(uintptr_t)o), NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, size + keep,
@@ -1782,25 +1788,27 @@ static int vpool_map(struct vpool *v, const map_req *r) {   // caller holds g_vp
     if (((uint64_t)r->voff | r->size | (uint64_t)r->poff) & 0xFFF) { LOG("[RED] virtual pool %p: request %#llx+%#llx (physical offset %#llx) is not 4 KB aligned", (const void *)v->pool, (unsigned long long)r->voff, (unsigned long long)r->size, (unsigned long long)r->poff); return 0; }
     const pool_t *ph = (const pool_t *)r->phys;
     if (ph && (!ph->mem || r->poff < 0 || (uint64_t)r->poff + r->size > ph->size)) { LOG("[RED] virtual pool %p: physical pool %p (%#llx bytes, storage %p) cannot supply %#llx+%#llx", (const void *)v->pool, (const void *)ph, (unsigned long long)ph->size, (void *)ph->mem, (unsigned long long)r->poff, (unsigned long long)r->size); return 0; }
-    vpt_set(v, (uint64_t)r->voff, r->size, ph ? ph->mem + r->poff : NULL);
     uintptr_t to = (uintptr_t)(v->base + r->voff);
     // Not aliased (see above): only textures read through the page table see it; the GPU cannot address it directly
     if ((uint64_t)r->voff + r->size > v->len || ((uintptr_t)to | r->size | (uint64_t)r->voff) & (pg - 1) || (ph && (((uintptr_t)ph->mem + (uintptr_t)r->poff) & (pg - 1)))) {
+        vpt_set(v, (uint64_t)r->voff, r->size, ph ? ph->mem + r->poff : NULL);
         static _Atomic uint64_t n; if (!atomic_fetch_add(&n, 1)) LOG("[nvn] virtual pool %p: a request %s (%s %#llx+%#llx) is kept in the page table only: textures read it, the GPU cannot address it (later cases are not logged)",
                                                                    (const void *)v->pool, (uint64_t)r->voff + r->size > v->len ? "beyond the reservation" : "not aligned to the host page", r->phys ? "map" : "unmap", (unsigned long long)r->voff, (unsigned long long)r->size);
         return 1;
     }
     if (!r->phys) {   // unmap: inaccessible pages again
-#if !PLAT_APPLE
-        mtl_pool_alias((void *)to, r->size, NULL);
-#endif
 #if defined(_WIN32)
         nvn_direct_alias_unmap((void *)to, r->size);
 #else
         if (mmap((void *)to, r->size, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) { LOG("[RED] virtual pool unmap %#lx+%#llx failed (errno %d)", (unsigned long)to, (unsigned long long)r->size, errno); return 0; }
 #endif
+        vpt_set(v, (uint64_t)r->voff, r->size, NULL);
+#if !PLAT_APPLE
+        mtl_pool_alias((void *)to, r->size, NULL);
+#endif
         vrun_set(v, (uint64_t)r->voff, (uint64_t)r->voff + r->size, 0); return 1;
     }
+    vpt_set(v, (uint64_t)r->voff, r->size, ph->mem + r->poff);
     uintptr_t from = (uintptr_t)ph->mem + (uintptr_t)r->poff;
 #if !PLAT_APPLE
     // Android: the physical pages are placed Vulkan memory, which cannot be remapped here. The GPU's lookups of the range answer with the physical pool's memory

@@ -70,6 +70,7 @@ file(GLOB_RECURSE RC_STAMP_SOURCES CONFIGURE_DEPENDS RELATIVE ${RC_ROOT}
     ${RC_ROOT}/shader_recompiler/*.cpp ${RC_ROOT}/shader_recompiler/*.h ${RC_ROOT}/shader_recompiler/*.inc)
 list(SORT RC_STAMP_SOURCES)
 list(APPEND RC_STAMP_SOURCES video_core/renderer_vulkan/vk_nvn_direct_shaders.cpp video_core/renderer_vulkan/vk_nvn_direct_shaders.h
+    video_core/renderer_vulkan/vk_nvn_direct_mesh.h
     video_core/native_lowering.cpp video_core/native_lowering.h video_core/native_indirect_reset.h
     video_core/renderer_vulkan/vk_nvn_direct_reset.h video_core/host_shaders/vulkan_nvn_direct_reset.vert
     video_core/nvn_direct/nvn_recompile.c video_core/nvn_direct/nvn_direct.h)

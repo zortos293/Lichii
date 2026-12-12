@@ -447,6 +447,30 @@ static void acquire_wait(uint8_t* arena, uint64_t queue) {
     vka_fence_cpu(second, NULL, 0, NULL);
 }
 
+static void short_tail_record(uint8_t* arena, uint64_t commands, uint64_t pool, uint64_t queue,
+                              uint64_t storage, uint64_t output) {
+    enum { Handle = 0x8000 };
+    NVN(CommandBufferAddCommandMemory, commands, pool, 0, 32);
+    NVN(CommandBufferSetMemoryCallback, commands, 0);
+    NVN(CommandBufferBeginRecording, commands);
+    NVN(CommandBufferBarrier, commands, 0);
+    CHECK(NVN(CommandBufferEndRecording, commands) == storage);
+    CHECK(NVN(CommandBufferGetCommandMemoryFree, commands) == 8);
+    NVN(CommandBufferBeginRecording, commands);
+    NVN(CommandBufferClearBuffer, commands, output, 4, 0x77777777);
+    const uint64_t handle = NVN(CommandBufferEndRecording, commands);
+    const uint8_t* segment = ((const cmd_t*)(arena + commands))->seg;
+    CHECK(nvn_hostseg_busy(segment) == 1);
+    NVN(CommandBufferAddCommandMemory, commands, pool, 0, 24);
+    CHECK(nvn_hostseg_busy(segment) == 1);
+    memcpy(arena + Handle, &handle, sizeof(handle));
+    NVN(QueueSubmitCommands, queue, 1, Handle);
+    NVN(QueueFinish, queue);
+    CHECK(arena[output] == 0x77);
+    NVN(CommandBufferAddCommandMemory, commands, pool, 0, 32);
+    CHECK(nvn_hostseg_busy(segment) == 0);
+}
+
 static void clear_buffer(uint8_t* arena, uint32_t value, int layer_output) {
     enum {
         DeviceBuilder = 0x1000,
@@ -492,6 +516,7 @@ static void clear_buffer(uint8_t* arena, uint32_t value, int layer_output) {
     linear_write(arena, Device, Pool, Storage, NVN_TEXTURE_FLAGS_LINEAR, 0);
     linear_write(arena, Device, Pool, Storage, NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET, 128);
     overflow_record(arena, Commands, Pool, Queue, Storage, Output);
+    short_tail_record(arena, Commands, Pool, Queue, Storage, Output);
     mesh_draw(arena, Device, Pool, Queue, Commands, Storage, 0, 0, 0);
     mesh_draw(arena, Device, Pool, Queue, Commands, Storage, 1, 0, 0);
     if (layer_output) {
