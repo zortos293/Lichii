@@ -88,21 +88,31 @@ vec3 Encode(vec3 nits) {
     return LinearToSrgb(clamp(c, 0.0, 1.0));
 }
 
+// PQ in and out: blended in linear BT.2020 nits, without a round trip through BT.709.
+bool PqToPq() {
+    return input_encoding == 1 && output_encoding == 1;
+}
+
 // A texel in linear nits, premultiplied by alpha when the layer is.
 vec4 DecodeTexel(ivec2 texel) {
     vec4 src = texelFetch(input_texture, texel, 0);
+    vec3 color = src.rgb;
     if (premultiplied != 0) {
-        vec3 color = src.a > 0.0 ? src.rgb / src.a : vec3(0.0);
-        return vec4(Decode(color) * src.a, src.a);
+        color = src.a > 0.0 ? color / src.a : vec3(0.0);
     }
-    return vec4(Decode(src.rgb), src.a);
+    vec3 nits = PqToPq() ? PqToNits(color) : Decode(color);
+    return vec4(premultiplied != 0 ? nits * src.a : nits, src.a);
+}
+
+vec3 EncodeBlended(vec3 nits) {
+    return PqToPq() ? NitsToPq(max(nits, 0.0)) : Encode(nits);
 }
 
 void main() {
     vec2 uv = source_crop.xy + posPos.xy * source_crop.zw;
-    if (input_encoding == output_encoding &&
+    if (input_encoding == output_encoding && input_encoding != 1 &&
         (input_encoding != 2 || nits_per_unit == SCRGB_NITS)) {
-        // Already in the output's encoding: only scaled.
+        // Already in the output's encoding: only scaled. (PQ is filtered in linear light below.)
         frag_color = texture(input_texture, uv);
         return;
     }
@@ -124,6 +134,11 @@ void main() {
     ivec2 base = ivec2(floor(position));
     vec2 f = position - vec2(base);
     ivec2 last = size - 1;
+    if (PqToPq() && all(lessThan(min(f, 1.0 - f), vec2(1.0 / 256.0)))) {
+        // Unscaled: the nearest texel as it is.
+        frag_color = texelFetch(input_texture, clamp(ivec2(floor(position + 0.5)), ivec2(0), last), 0);
+        return;
+    }
     vec4 t00 = DecodeTexel(clamp(base, ivec2(0), last));
     vec4 t10 = DecodeTexel(clamp(base + ivec2(1, 0), ivec2(0), last));
     vec4 t01 = DecodeTexel(clamp(base + ivec2(0, 1), ivec2(0), last));
@@ -131,8 +146,8 @@ void main() {
     vec4 linear = mix(mix(t00, t10, f.x), mix(t01, t11, f.x), f.y);
     if (premultiplied != 0) {
         vec3 color = linear.a > 0.0 ? linear.rgb / linear.a : vec3(0.0);
-        frag_color = vec4(Encode(color) * linear.a, linear.a);
+        frag_color = vec4(EncodeBlended(color) * linear.a, linear.a);
         return;
     }
-    frag_color = vec4(Encode(linear.rgb), linear.a);
+    frag_color = vec4(EncodeBlended(linear.rgb), linear.a);
 }
