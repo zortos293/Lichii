@@ -1916,7 +1916,8 @@ void MainWindow::InitializeHotkeys() {
             });
         };
         const auto p1_devices = p1->GetMappedDevices();
-        if (!is_direct(p1_devices) || (p2->IsConnected() && !is_direct(p2->GetMappedDevices()))) {
+        const bool p2_is_direct = is_direct(p2->GetMappedDevices());
+        if (!is_direct(p1_devices)) {
             return;
         }
         const bool split = p1_devices.size() == 2;
@@ -1960,15 +1961,54 @@ void MainWindow::InitializeHotkeys() {
             controller->Connect();
         };
         using Style = Core::HID::NpadStyleIndex;
-        if (!split) {
-            p2->SetInputReconnectBlocked(true);
-        }
+        p1->SetInputReconnectBlocked(true);
+        p2->SetInputReconnectBlocked(true);
         SCOPE_EXIT {
-            if (!split) {
-                p2->SetInputReconnectBlocked(false);
-            }
+            p2->SetInputReconnectBlocked(false);
+            p1->SetInputReconnectBlocked(false);
         };
         const bool p2_was_connected = p2->IsConnected();
+        if (p2_was_connected && !p2_is_direct) {
+            return;
+        }
+        struct ControllerLayout {
+            Style style;
+            bool connected;
+            std::array<Common::ParamPackage, Settings::NativeButton::NumButtons> buttons;
+            std::array<Common::ParamPackage, Settings::NativeAnalog::NumAnalogs> sticks;
+            std::array<Common::ParamPackage, Settings::NativeMotion::NumMotions> motion;
+        };
+        const auto snapshot = [](const auto* controller) {
+            ControllerLayout layout{controller->GetNpadStyleIndex(), controller->IsConnected()};
+            for (std::size_t i = 0; i < layout.buttons.size(); ++i) {
+                layout.buttons[i] = controller->GetButtonParam(i);
+            }
+            for (std::size_t i = 0; i < layout.sticks.size(); ++i) {
+                layout.sticks[i] = controller->GetStickParam(i);
+            }
+            for (std::size_t i = 0; i < layout.motion.size(); ++i) {
+                layout.motion[i] = controller->GetMotionParam(i);
+            }
+            return layout;
+        };
+        const auto restore = [](auto* controller, ControllerLayout& layout) {
+            controller->Disconnect();
+            controller->SetNpadStyleIndex(layout.style);
+            for (std::size_t i = 0; i < layout.buttons.size(); ++i) {
+                controller->SetButtonParam(i, std::move(layout.buttons[i]));
+            }
+            for (std::size_t i = 0; i < layout.sticks.size(); ++i) {
+                controller->SetStickParam(i, std::move(layout.sticks[i]));
+            }
+            for (std::size_t i = 0; i < layout.motion.size(); ++i) {
+                controller->SetMotionParam(i, std::move(layout.motion[i]));
+            }
+            if (layout.connected) {
+                controller->Connect();
+            }
+        };
+        auto p1_previous = snapshot(p1);
+        auto p2_previous = split ? std::optional{snapshot(p2)} : std::nullopt;
         if (split) {
             bind(p1, direct_devices[0], Style::JoyconLeft);
             bind(p2, direct_devices[1], Style::JoyconRight);
@@ -1979,7 +2019,10 @@ void MainWindow::InitializeHotkeys() {
             bind(p1, direct_devices[2], Style::JoyconDual);
         }
         if (!p1->IsConnected() || (split && !p2->IsConnected())) {
-            if (!split && p2_was_connected) {
+            restore(p1, p1_previous);
+            if (p2_previous) {
+                restore(p2, *p2_previous);
+            } else if (p2_was_connected) {
                 p2->Connect();
             }
             statusBar()->showMessage(tr("Could not apply the requested Joy-Con layout."), 4000);
@@ -1990,7 +2033,9 @@ void MainWindow::InitializeHotkeys() {
         if (split) {
             p2->CommitNpadStyleIndex(Style::JoyconRight);
         }
-        p2->SaveCurrentConfig();
+        if (split || p2_is_direct) {
+            p2->SaveCurrentConfig();
+        }
         InputCommon::NotifyJoyCon2LinkLayout(split);
         statusBar()->showMessage(split ? tr("Joy-Cons split across P1 and P2")
                                        : tr("Joy-Cons joined on P1"), 3000);
