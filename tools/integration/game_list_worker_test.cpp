@@ -23,6 +23,7 @@
 #include <fmt/format.h>
 #include <zstd.h>
 
+#include "common/hex_util.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/file_sys/fssystem/fssystem_nca_header.h"
@@ -31,10 +32,13 @@
 #include "core/file_sys/vfs/vfs_real.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/hle/service/filesystem/filesystem.h"
+#include "core/loader/loader.h"
+#include "core/loader/nso.h"
 #include "frontend_common/play_time_manager.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/game_list/game_list_p.h"
 #include "qt_common/game_list/model.h"
+#include "qt_common/qt_common.h"
 
 #if !defined(QT_STATICPLUGIN) || defined(__APPLE__)
 #define VMA_IMPLEMENTATION
@@ -154,6 +158,34 @@ std::vector<u8> MakeGame(u64 title_id, u8 id, bool solid) {
         {"meta.cnmt.nca", MakeNca(title_id, NcaHeader::ContentType::Meta,
                                   MakePfs0({{"title.cnmt", cnmt.Serialize()}}))},
         {program_file + (solid ? ".ncz" : ".nca"), solid ? MakeSolidNcz(program) : program},
+    });
+}
+
+std::vector<u8> MakeDnsp(u64 title_id, const std::array<u8, 32>& build_id) {
+    CNMTHeader header{};
+    header.title_id = title_id;
+    header.type = TitleType::Application;
+    header.table_offset = sizeof(OptionalHeader);
+    header.number_content_entries = 2;
+    ContentRecord program{};
+    program.nca_id.fill(0x11);
+    program.type = ContentRecordType::Program;
+    ContentRecord control{};
+    control.nca_id.fill(0x22);
+    control.type = ContentRecordType::Control;
+    const CNMT cnmt{header, {}, {program, control}, {}};
+    Loader::NSOHeader nso{};
+    nso.magic = Common::MakeMagic('N', 'S', 'O', '0');
+    nso.build_id = build_id;
+    std::vector<u8> main;
+    Put(main, 0, nso);
+    const auto exefs = MakePfs0({{"main", main}, {"main.npdm", std::vector<u8>(0x480)}});
+    return MakePfs0({
+        {"meta.cnmt.nca", MakeNca(title_id, NcaHeader::ContentType::Meta,
+                                  MakePfs0({{"title.cnmt", cnmt.Serialize()}}))},
+        {std::string(32, '1') + ".nca", MakeNca(title_id, NcaHeader::ContentType::Program, exefs)},
+        {std::string(32, '2') + ".nca",
+         MakeNca(title_id, NcaHeader::ContentType::Control, MakePfs0({}))},
     });
 }
 
@@ -348,6 +380,24 @@ int main(int argc, char** argv) {
     }
     // The view was shown before the first row instead of after the last.
     Check(rows_ready_while_scanning);
+
+    const QString packages = root.path() + QStringLiteral("/packages");
+    Check(QDir{}.mkpath(packages));
+    constexpr u64 DnspId = 0x0100123400000000ULL;
+    const QString dnsp = packages + QStringLiteral("/game.DNSP");
+    constexpr std::array<u8, 32> DnspBuildId{0x12, 0x34};
+    WriteBytes(dnsp, MakeDnsp(DnspId, DnspBuildId));
+    WriteBytes(packages + QStringLiteral("/invalid.dnsp"), {1, 2, 3});
+    const auto loader = Loader::GetLoader(system, vfs->OpenFile(dnsp.toStdString(), OpenMode::Read));
+    Check(loader && loader->GetFileType() == Loader::FileType::NSP);
+    Check(loader->ReadMainBuildIdHex(system) == Common::HexToString(DnspBuildId));
+    dirs = {{.path = packages.toStdString(), .deep_scan = false}};
+    model.PopulateAsync(dirs);
+    Check(loop.exec() == 0);
+    Check(CountGames(model.invisibleRootItem()) == 1);
+    Check(provider.GetApplicationPath(DnspId) == dnsp.toStdString());
+    Check(QtCommon::supported_file_extensions.contains(QStringLiteral("dnsp")));
+    Check(!QtCommon::supported_file_extensions.contains(QStringLiteral("dxci")));
 
     CheckNonBootableNcaFoldersHidden(root.path());
     return 0;
