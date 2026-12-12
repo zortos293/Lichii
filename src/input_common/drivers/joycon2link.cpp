@@ -37,6 +37,10 @@ std::span<const ButtonBinding> Buttons(int side) {
                      : std::span<const ButtonBinding>{right_buttons};
 }
 
+// Keep these physical inputs separate from the console's default button mapping.
+constexpr int grip_button_ids[] = {0x100, 0x101};
+constexpr std::uint32_t grip_button_masks[] = {1u << 25, 1u << 24};
+
 PadIdentifier Identifier(int side) {
     const auto guid = side == 0 ? Common::UUID{"4a324c4b-0000-0000-0000-000000000001"}
                                 : Common::UUID{"4a324c4b-0000-0000-0000-000000000002"};
@@ -52,6 +56,7 @@ JoyCon2Link::JoyCon2Link(std::string engine) : InputEngine(std::move(engine)) {
         for (const auto& binding : Buttons(side)) {
             PreSetButton(id, static_cast<int>(binding.button));
         }
+        PreSetButton(id, grip_button_ids[side]);
         PreSetAxis(id, 0);
         PreSetAxis(id, 1);
         PreSetMotion(id, 0);
@@ -61,6 +66,18 @@ JoyCon2Link::JoyCon2Link(std::string engine) : InputEngine(std::move(engine)) {
         (enabled != nullptr && std::string_view{enabled} == "1")) {
         reader = std::jthread([this](std::stop_token stop) { Run(stop); });
     }
+}
+
+Common::Input::ButtonNames JoyCon2Link::GetUIName(const Common::ParamPackage& params) const {
+    using Common::Input::ButtonNames;
+    const int button = params.Get("button", -1);
+    if (button == grip_button_ids[0]) {
+        return ButtonNames::ButtonGL;
+    }
+    if (button == grip_button_ids[1]) {
+        return ButtonNames::ButtonGR;
+    }
+    return InputEngine::GetUIName(params);
 }
 
 Common::ParamPackage JoyCon2Link::Binding(int side) const {
@@ -166,6 +183,7 @@ void JoyCon2Link::Run(std::stop_token stop) {
         for (const auto& binding : Buttons(side)) {
             SetButton(id, static_cast<int>(binding.button), false);
         }
+        SetButton(id, grip_button_ids[side], false);
         SetAxis(id, 0, 0.0f);
         SetAxis(id, 1, 0.0f);
         SetMotion(id, 0, {});
@@ -198,6 +216,8 @@ void JoyCon2Link::Run(std::stop_token stop) {
                 SetButton(id, static_cast<int>(binding.button),
                           (report->buttons & (1u << binding.bit)) != 0);
             }
+            SetButton(id, grip_button_ids[report->side],
+                      (report->buttons & grip_button_masks[report->side]) != 0);
             const auto& a = report->axes;
             SetAxis(id, 0, a[0]);
             // The sender uses positive-down wire Y. The input engine uses positive-up.

@@ -107,6 +107,10 @@ QString GetButtonName(Common::Input::ButtonNames button_name) {
         return QObject::tr("Minus");
     case Common::Input::ButtonNames::ButtonHome:
         return QObject::tr("Home");
+    case Common::Input::ButtonNames::ButtonGL:
+        return QObject::tr("GL");
+    case Common::Input::ButtonNames::ButtonGR:
+        return QObject::tr("GR");
     case Common::Input::ButtonNames::ButtonCapture:
         return QObject::tr("Capture");
     case Common::Input::ButtonNames::L1:
