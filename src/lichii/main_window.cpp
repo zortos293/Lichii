@@ -1960,17 +1960,28 @@ void MainWindow::InitializeHotkeys() {
             controller->Connect();
         };
         using Style = Core::HID::NpadStyleIndex;
-        const bool save_p2 = split || p2->IsConnected();
+        if (!split) {
+            p2->SetInputReconnectBlocked(true);
+        }
+        SCOPE_EXIT {
+            if (!split) {
+                p2->SetInputReconnectBlocked(false);
+            }
+        };
+        const bool p2_was_connected = p2->IsConnected();
         if (split) {
             bind(p1, direct_devices[0], Style::JoyconLeft);
             bind(p2, direct_devices[1], Style::JoyconRight);
         } else {
-            if (p2->IsConnected()) {
+            if (p2_was_connected) {
                 p2->Disconnect();
             }
             bind(p1, direct_devices[2], Style::JoyconDual);
         }
         if (!p1->IsConnected() || (split && !p2->IsConnected())) {
+            if (!split && p2_was_connected) {
+                p2->Connect();
+            }
             statusBar()->showMessage(tr("Could not apply the requested Joy-Con layout."), 4000);
             return;
         }
@@ -1979,9 +1990,7 @@ void MainWindow::InitializeHotkeys() {
         if (split) {
             p2->CommitNpadStyleIndex(Style::JoyconRight);
         }
-        if (save_p2) {
-            p2->SaveCurrentConfig();
-        }
+        p2->SaveCurrentConfig();
         InputCommon::NotifyJoyCon2LinkLayout(split);
         statusBar()->showMessage(split ? tr("Joy-Cons split across P1 and P2")
                                        : tr("Joy-Cons joined on P1"), 3000);
