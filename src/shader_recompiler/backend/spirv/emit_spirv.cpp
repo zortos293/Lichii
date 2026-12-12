@@ -160,8 +160,26 @@ Id TypeId(const EmitContext& ctx, IR::Type type) {
     }
 }
 
+void RecordComputeLoopExit(EmitContext& ctx, const IR::Block& merge, const IR::Block* repeat,
+                           Id requested) {
+    const auto predecessors = merge.ImmPredecessors();
+    if (predecessors.size() > 1) {
+        std::vector<Id> operands;
+        operands.reserve(2 * predecessors.size());
+        for (const auto* predecessor : predecessors) {
+            operands.push_back(predecessor == repeat ? requested : ctx.false_value);
+            operands.push_back(predecessor->Definition<Id>());
+        }
+        requested = ctx.OpPhi(ctx.U1, std::span<const Id>{operands});
+    }
+    const Id previous{ctx.OpLoad(ctx.U32[1], ctx.loop_guard_flag)};
+    ctx.OpStore(ctx.loop_guard_flag, ctx.OpSelect(ctx.U32[1], requested, ctx.Const(1u), previous));
+}
+
 void Traverse(EmitContext& ctx, IR::Program& program) {
     IR::Block* current_block{};
+    IR::Block* repeat_block{};
+    Id repeat_requested{};
     for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
         switch (node.type) {
         case IR::AbstractSyntaxNode::Type::Block: {
@@ -171,8 +189,17 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
             }
             current_block = node.data.block;
             ctx.AddLabel(label);
-            for (IR::Inst& inst : node.data.block->Instructions()) {
-                EmitInst(ctx, &inst);
+            auto inst = current_block->begin();
+            if (repeat_block) {
+                while (inst != current_block->end() && inst->GetOpcode() == IR::Opcode::Phi) {
+                    EmitInst(ctx, &*inst);
+                    ++inst;
+                }
+                RecordComputeLoopExit(ctx, *current_block, repeat_block, repeat_requested);
+                repeat_block = nullptr;
+            }
+            for (; inst != current_block->end(); ++inst) {
+                EmitInst(ctx, &*inst);
             }
             break;
         }
@@ -219,12 +246,17 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
                 const Id safety_cond{
                     ctx.OpSGreaterThanEqual(ctx.U1, new_counter, ctx.u32_zero_value)};
                 if (Sirit::ValidId(ctx.loop_guard_flag)) {
-                    // The check ends a loop that would go on: noted in a private flag (no block
-                    // of its own here: the loop header's phis name this one), stored at return
-                    const Id fired{ctx.OpLogicalAnd(ctx.U1, cond, ctx.OpLogicalNot(ctx.U1, safety_cond))};
-                    ctx.OpStore(ctx.loop_guard_flag,
-                                ctx.OpBitwiseOr(ctx.U32[1], ctx.OpLoad(ctx.U32[1], ctx.loop_guard_flag),
-                                                ctx.OpSelect(ctx.U32[1], fired, ctx.Const(1u), ctx.u32_zero_value)));
+                    if (program.stage == Stage::Compute) {
+                        repeat_block = current_block;
+                        repeat_requested = cond;
+                    } else {
+                        const Id fired{ctx.OpLogicalAnd(ctx.U1, cond,
+                                                       ctx.OpLogicalNot(ctx.U1, safety_cond))};
+                        const Id previous{ctx.OpLoad(ctx.U32[1], ctx.loop_guard_flag)};
+                        const Id note{ctx.OpSelect(ctx.U32[1], fired, ctx.Const(1u),
+                                                   ctx.u32_zero_value)};
+                        ctx.OpStore(ctx.loop_guard_flag, ctx.OpBitwiseOr(ctx.U32[1], previous, note));
+                    }
                 }
                 cond = ctx.OpLogicalAnd(ctx.U1, cond, safety_cond);
             }
