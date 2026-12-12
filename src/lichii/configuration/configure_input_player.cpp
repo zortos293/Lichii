@@ -1815,11 +1815,19 @@ void ConfigureInputPlayer::UpdateMappingWithDefaults() {
     const auto& device = input_devices[ui->comboDevices->currentIndex()];
     if (device.Get("engine", "") == "joycon2link") {
         const int pad = device.Get("pad", -1);
-        if (pad < 0 || pad > 2 || !CanSelectDirectJoyCon(pad)) {
+        if (pad < 0 || pad > 2) {
             UpdateUI();
             return;
         }
-        ui->comboControllerType->setCurrentIndex(GetIndexFromControllerType(DirectJoyConStyle(pad)));
+        int style_index = GetIndexFromControllerType(DirectJoyConStyle(pad));
+        if (pad == 2 && style_index < 0) {
+            style_index = GetIndexFromControllerType(Core::HID::NpadStyleIndex::Fullkey);
+        }
+        if (style_index < 0) {
+            UpdateUI();
+            return;
+        }
+        ui->comboControllerType->setCurrentIndex(style_index);
     }
 
     for (int button_id = 0; button_id < Settings::NativeButton::NumButtons; ++button_id) {

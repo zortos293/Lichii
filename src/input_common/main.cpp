@@ -266,6 +266,9 @@ struct InputSubsystem::Impl {
 
     bool IsController(const Common::ParamPackage& params) {
         const std::string engine = params.Get("engine", "");
+        if (engine == joycon2link->GetEngineName()) {
+            return true;
+        }
         if (engine == mouse->GetEngineName()) {
             return true;
         }

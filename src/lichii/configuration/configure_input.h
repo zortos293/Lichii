@@ -8,6 +8,7 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 
 #include <QKeyEvent>
 #include <QList>
@@ -89,6 +90,7 @@ private:
     /// Load configuration settings.
     void LoadConfiguration();
     void LoadPlayerControllerIndices();
+    std::optional<bool> AppliedDirectSplit() const;
 
     /// Restore all buttons to their default values.
     void RestoreDefaults();
@@ -106,7 +108,7 @@ private:
     Spotlight::SegmentedControl* console_mode = nullptr;
     QWidget* mapping_page = nullptr;
     QWidget* direct_joycon_actions = nullptr;
-    int pending_direct_layout = -1;
+    std::optional<bool> last_applied_direct_split;
     std::size_t player_count = 8;
 
     Core::System& system;

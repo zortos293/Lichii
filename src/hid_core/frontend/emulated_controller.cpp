@@ -669,7 +669,7 @@ void EmulatedController::DisableConfiguration() {
             Disconnect();
         }
         SetNpadStyleIndex(tmp_npad_type);
-        original_npad_type.store(tmp_npad_type);
+        CommitNpadStyleIndex(tmp_npad_type);
     }
 
     // Apply temporary connected status to the real controller
@@ -1807,6 +1807,10 @@ NpadStyleIndex EmulatedController::GetNpadStyleIndex(bool get_temporary_value) c
     if (get_temporary_value && is_configuring)
         return tmp_npad_type;
     return npad_type;
+}
+
+void EmulatedController::CommitNpadStyleIndex(NpadStyleIndex style) {
+    original_npad_type.store(style);
 }
 
 void EmulatedController::SetNpadStyleIndex(NpadStyleIndex npad_type_) {

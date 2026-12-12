@@ -215,6 +215,7 @@ public:
 
     /// Sets the NpadStyleIndex for this controller
     void SetNpadStyleIndex(NpadStyleIndex npad_type_);
+    void CommitNpadStyleIndex(NpadStyleIndex style);
 
     /**
      * Gets the NpadStyleIndex for this controller

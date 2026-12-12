@@ -1958,22 +1958,29 @@ void MainWindow::InitializeHotkeys() {
             apply(motion, Settings::NativeMotion::NumMotions,
                   [controller](auto i, auto param) { controller->SetMotionParam(i, std::move(param)); });
             controller->Connect();
-            controller->SaveCurrentConfig();
         };
         using Style = Core::HID::NpadStyleIndex;
+        const bool save_p2 = split || p2->IsConnected();
         if (split) {
             bind(p1, direct_devices[0], Style::JoyconLeft);
             bind(p2, direct_devices[1], Style::JoyconRight);
         } else {
             if (p2->IsConnected()) {
                 p2->Disconnect();
-                p2->SaveCurrentConfig();
             }
             bind(p1, direct_devices[2], Style::JoyconDual);
         }
         if (!p1->IsConnected() || (split && !p2->IsConnected())) {
             statusBar()->showMessage(tr("Could not apply the requested Joy-Con layout."), 4000);
             return;
+        }
+        p1->CommitNpadStyleIndex(split ? Style::JoyconLeft : Style::JoyconDual);
+        p1->SaveCurrentConfig();
+        if (split) {
+            p2->CommitNpadStyleIndex(Style::JoyconRight);
+        }
+        if (save_p2) {
+            p2->SaveCurrentConfig();
         }
         InputCommon::NotifyJoyCon2LinkLayout(split);
         statusBar()->showMessage(split ? tr("Joy-Cons split across P1 and P2")

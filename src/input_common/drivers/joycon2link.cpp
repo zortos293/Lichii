@@ -198,14 +198,7 @@ void JoyCon2Link::Run(std::stop_token stop) {
     };
     std::array<State, 2> hands{};
     const auto neutral = [&](int side) {
-        const auto id = Identifier(side);
-        for (const auto& binding : Buttons(side)) {
-            SetButton(id, static_cast<int>(binding.button), false);
-        }
-        SetButton(id, grip_button_ids[side], false);
-        SetAxis(id, 0, 0.0f);
-        SetAxis(id, 1, 0.0f);
-        SetMotion(id, 0, {});
+        ResetControllerInput(Identifier(side));
     };
     while (!stop.stop_requested()) {
         // Bound the drain so disconnect timeouts and shutdown can run under load.

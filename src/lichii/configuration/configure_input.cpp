@@ -225,11 +225,10 @@ void ConfigureInput::Initialize(InputCommon::InputSubsystem* input_subsystem,
             if (!player_controllers[0]->CanSelectDirectJoyCon(2)) {
                 return;
             }
-            pending_direct_layout = 0;
             player_controllers[0]->SelectDirectJoyCon(2);
             connected_controller_checkboxes[0]->setChecked(true);
             if (player_controllers[1]->UsesDirectJoyCon()) {
-                connected_controller_checkboxes[1]->setChecked(false);
+                PropagatePlayerNumberChanged(1, false);
             }
         });
     }
@@ -241,7 +240,6 @@ void ConfigureInput::Initialize(InputCommon::InputSubsystem* input_subsystem,
                 !player_controllers[1]->CanSelectDirectJoyCon(1)) {
                 return;
             }
-            pending_direct_layout = 1;
             player_controllers[0]->SelectDirectJoyCon(0);
             player_controllers[1]->SelectDirectJoyCon(1);
             connected_controller_checkboxes[0]->setChecked(true);
@@ -254,6 +252,7 @@ void ConfigureInput::Initialize(InputCommon::InputSubsystem* input_subsystem,
 
     RetranslateUI();
     LoadConfiguration();
+    last_applied_direct_split = AppliedDirectSplit();
 }
 
 void ConfigureInput::PropagatePlayerNumberChanged(size_t player_index, bool checked,
@@ -379,23 +378,33 @@ void ConfigureInput::ApplyConfiguration() {
     Settings::values.motion_enabled.SetValue(ui->motionGroup->isChecked());
     Settings::values.players.SetGlobal(was_global);
 
-    if (pending_direct_layout >= 0) {
-        const bool split = pending_direct_layout == 1;
-        pending_direct_layout = -1;
-        const auto* p1 = system.HIDCore().GetEmulatedControllerByIndex(0);
-        const auto* p2 = system.HIDCore().GetEmulatedControllerByIndex(1);
-        using Style = Core::HID::NpadStyleIndex;
-        if (p1->IsConnected() && player_controllers[0]->UsesDirectJoyCon() &&
-            p1->GetNpadStyleIndex() == (split ? Style::JoyconLeft : Style::JoyconDual) &&
-            (!split || (p2->IsConnected() && player_controllers[1]->UsesDirectJoyCon() &&
-                        p2->GetNpadStyleIndex() == Style::JoyconRight))) {
-            InputCommon::NotifyJoyCon2LinkLayout(split);
-        }
+    const auto applied_split = AppliedDirectSplit();
+    if (applied_split && applied_split != last_applied_direct_split) {
+        InputCommon::NotifyJoyCon2LinkLayout(*applied_split);
     }
+    last_applied_direct_split = applied_split;
+}
+
+std::optional<bool> ConfigureInput::AppliedDirectSplit() const {
+    const auto* p1 = system.HIDCore().GetEmulatedControllerByIndex(0);
+    if (!p1->IsConnected(false) || !player_controllers[0]->UsesDirectJoyCon()) {
+        return std::nullopt;
+    }
+    using Style = Core::HID::NpadStyleIndex;
+    const auto p1_style = p1->GetNpadStyleIndex(false);
+    if (p1_style == Style::JoyconDual) {
+        return false;
+    }
+    const auto* p2 = system.HIDCore().GetEmulatedControllerByIndex(1);
+    if (p1_style == Style::JoyconLeft && p2->IsConnected(false) &&
+        p2->GetNpadStyleIndex(false) == Style::JoyconRight &&
+        player_controllers[1]->UsesDirectJoyCon()) {
+        return true;
+    }
+    return std::nullopt;
 }
 
 void ConfigureInput::RestoreConfiguration() {
-    pending_direct_layout = -1;
     for (auto* controller : player_controllers) {
         controller->RestoreConfiguration();
     }
