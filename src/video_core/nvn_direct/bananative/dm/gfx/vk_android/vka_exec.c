@@ -348,8 +348,8 @@ void vka_rp_sub_begin(void) {
             g_sq_get = qf.get; g_sq_ns = g_ts_ns;
         }
         if (g_sqp) qf.reset(g_cb, g_sqp, (uint32_t)g_sq_base, SEGQ);
+        vka_gp_sub_begin(g_cb, g_frame, g_qi);
     }
-    vka_gp_sub_begin(g_cb, g_frame);
     vka_enc_start(g_cb);
     vka_barrier(g_cb);   // the host's writes to guest memory before this submission (made available by the submit), and earlier submissions' writes
     vka_tex_prepare(g_cb);

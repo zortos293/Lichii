@@ -10,7 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { NQ = 2048, DESC = 96 };
+enum { NQ = 2048, DESC = 256 };
 typedef struct { const char *file; int line; int kind; uint64_t draws, passes, ops; char desc[DESC]; } gp_mark;   // kind: 0 barrier, 1 submission start, 2 part start, 3 commit
 static gp_mark g_m[NQ]; static int g_n;
 static VkQueryPool g_qp; static int g_ok = -1; static double g_tick_ns;
@@ -18,6 +18,7 @@ static PFN_vkCmdWriteTimestamp g_write; static PFN_vkCmdResetQueryPool g_reset; 
 static int g_state;                     // 0 idle, 1 recording the profiled frame, 2 waiting for its last fence
 static uint64_t g_frame, g_last_frame, g_fence; static VkCommandBuffer g_cb;
 static char g_pass[DESC]; static int g_pass_new;   // the last pass opened (vka_gp_pass), taken by the next mark
+static int g_queue, g_first_draw;
 static uint64_t g_sub_frame; static int g_sub_frame_set;
 int vka_gp_active;                      // marks are taken (read by vka_barrier)
 
@@ -40,11 +41,24 @@ static void mark(VkCommandBuffer cb, int kind, const char *file, int line) {
     extern uint64_t vka_n_rp; m->passes = vka_n_rp; uint64_t subs, rec; vka_exec_counts(&m->ops, &subs, &rec);
     if (g_pass_new) { memcpy(m->desc, g_pass, DESC); g_pass_new = 0; } else m->desc[0] = 0;
     vka_enc_sync();
+    if (V.multi) g_reset(cb, g_qp, (uint32_t)g_n, 1);
     g_write(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_qp, (uint32_t)g_n);
     g_n++;
 }
 void vka_gp_mark(VkCommandBuffer cb, const char *file, int line) { if (cb == g_cb) mark(cb, 0, file, line); }
-void vka_gp_pass(const char *desc) { if (vka_gp_active) { snprintf(g_pass, DESC, "%s", desc); g_pass_new = 1; } }
+void vka_gp_pass(const char *desc) {
+    if (!vka_gp_active) return;
+    snprintf(g_pass, DESC, "%s queue=%d", desc, g_queue);
+    g_pass_new = g_first_draw = 1;
+}
+void vka_gp_draw(const VkViewport *vp, const VkRect2D *sc, uint64_t pre, uint64_t fs) {
+    if (!g_pass_new || !g_first_draw) return;
+    g_first_draw = 0;
+    size_t n = strlen(g_pass);
+    snprintf(g_pass + n, DESC - n, " first vp=%.1fx%.1f sc=%ux%u pre=%016llx fs=%016llx",
+             vp->width, vp->height, sc->extent.width, sc->extent.height,
+             (unsigned long long)pre, (unsigned long long)fs);
+}
 void vka_gp_part(VkCommandBuffer cb) { if (!vka_gp_active) return; g_cb = cb; mark(cb, 2, "part", 0); }
 
 typedef struct { int i; double ms; } step;
@@ -62,8 +76,8 @@ static void report(void) {
         else bare += ms;
         if (g_m[i - 1].kind == 1) first += ms;
     }
-    VLOG("gpu prof: frame %llu: %d timestamps, %.2f ms GPU: passes %.2f ms (%d), clears / copies / dispatches %.2f ms, steps with nothing recorded (barriers, uploads, writebacks) %.2f ms",
-         (unsigned long long)g_frame, g_n, tot, pass, npass, xfer, bare);
+    VLOG("gpu prof: frame %llu: %d timestamps%s, %.2f ms GPU: passes %.2f ms (%d), clears / copies / dispatches %.2f ms, steps with nothing recorded (barriers, uploads, writebacks) %.2f ms",
+         (unsigned long long)g_frame, g_n, g_n == NQ ? " (full)" : "", tot, pass, npass, xfer, bare);
     if (VKA_ENV("DM_VK_GPUPROF_LIST", 0))   // every step in order
         for (int k = 0; k < ns; k++) { const gp_mark *a = &g_m[s[k].i - 1], *b = &g_m[s[k].i];
             VLOG("gpu prof: step #%d %.3f ms: %s:%d, %llu draws, %llu ops%s%s", s[k].i, s[k].ms, b->file, b->line, (unsigned long long)(b->draws - a->draws),
@@ -85,7 +99,8 @@ static void report(void) {
     VLOG("gpu prof: by site:%s", line);
 }
 // mtl_sub_begin, after the command buffer begins: arms the profile at a new frame, reports a finished one
-void vka_gp_sub_begin(VkCommandBuffer cb, uint64_t frame) {
+void vka_gp_sub_begin(VkCommandBuffer cb, uint64_t frame, int queue) {
+    g_queue = queue;
     if (g_sub_frame_set) frame = g_sub_frame;
     if (g_state == 2 && vka_done() >= g_fence) { report(); g_state = 0; }
     if (g_state == 1 && frame != g_frame) { g_state = 2; vka_gp_active = 0; g_cb = VK_NULL_HANDLE; }
@@ -94,7 +109,7 @@ void vka_gp_sub_begin(VkCommandBuffer cb, uint64_t frame) {
         int every = VKA_ENV("DM_VK_GPUPROF", 0);
         if (every <= 0 || frame == g_frame || (g_last_frame && frame < g_last_frame + (uint64_t)every) || !init()) return;
         g_state = 1; g_frame = g_last_frame = frame; g_n = 0; vka_gp_active = 1; g_pass_new = 0;
-        g_reset(cb, g_qp, 0, NQ);
+        if (!V.multi) g_reset(cb, g_qp, 0, NQ);
     }
     if (g_state == 1) { g_cb = cb; mark(cb, 1, "submission", 0); }
 }

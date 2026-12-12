@@ -36,3 +36,28 @@ Zero means no raw module fingerprint. Cache feedback describes the application p
 not the driver's private cache. Graphics state hashes exclude shader pointers. Build times can
 overlap across workers. Never add their sum to frame times. Use `DM_VK_PROF=1` for a separate
 draw breakdown. These are host durations; use GPU timestamps to measure GPU execution.
+
+## Compare GPU work in a separate diagnostic run
+
+Keep the time trial uninstrumented. In the same stationary view, collect several samples:
+
+- Standard: `EDEN_DKB_FRAME_TRACE=1` logs `DKB gpu_frame`, `gpu_passes` and the 16
+  most expensive `gpu_pass` intervals. Each interval can include dispatches since the
+  previous pass. If the viewport is in doubt, `EDEN_NX2_RENDER_TRACE=1` with
+  `Render.Vulkan:Debug` also reports targets, viewport transforms and scissors on sampled
+  frames. A framebuffer's allocated size alone does not establish the scene resolution.
+- Direct: `DM_VK_GPUPROF=120` samples a replay frame every 120 guest frames when the
+  previous sample has completed. `DM_VK_GPUPROF_LIST=1` adds all steps in recording order.
+  Check `gpu prof: frame` and its steps. Graphics passes list the render area, attachments,
+  queue, first viewport (negative height is normal), scissor and first pre-raster and
+  fragment shader keys. Dispatches identify the program and grid; for indirect dispatches
+  the recorded arguments are not the GPU-resolved counts. Discard full or unavailable
+  samples. The profiler disables the encoder on sampled submissions and timestamps
+  barrier intervals. Different queues can overlap; their sum is not frame latency.
+
+Compare scene depth and colour passes, then the final upscale, UI and presentation.
+Do not equate shader keys across backends or compare raw pass counts as identical units.
+For [Ocarina](../native-dlss-replacement.md#ocarina-of-time), retain the main build ID,
+the **Max Resolution** patch application or skip line, console mode, AA and temporal
+replacement settings and the observed output pass. A 2560×1440 handheld output can
+contain a 1920×1080 scene or a smaller dynamic-resolution scene.

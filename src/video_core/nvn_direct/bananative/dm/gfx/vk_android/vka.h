@@ -369,8 +369,9 @@ void vka_barrier_at(VkCommandBuffer cb, const char *file, int line);   // a full
 extern int vka_gp_active;
 void vka_gp_mark(VkCommandBuffer cb, const char *file, int line);
 void vka_gp_pass(const char *desc);
+void vka_gp_draw(const VkViewport *vp, const VkRect2D *sc, uint64_t pre, uint64_t fs);
 void vka_gp_part(VkCommandBuffer cb);
-void vka_gp_sub_begin(VkCommandBuffer cb, uint64_t frame);
+void vka_gp_sub_begin(VkCommandBuffer cb, uint64_t frame, int queue);
 void vka_gp_commit(VkCommandBuffer cb, uint64_t fence);
 void vka_gp_sub_frame(uint64_t f);
 void vka_img_barrier(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect, VkImageLayout from, VkImageLayout to);
