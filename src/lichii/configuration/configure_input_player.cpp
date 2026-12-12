@@ -1229,11 +1229,20 @@ void ConfigureInputPlayer::SetBindingListVisible(bool visible) {
         grid->setColumnStretch(1, 1);
         int index = 0;
         const auto add = [&](const QString& name, QPushButton* source) {
+            if (!source->isVisibleTo(ui->body)) {
+                return;
+            }
             auto* row = new BindingRow(name, source);
             grid->addWidget(row, index / 2, index % 2);
             ++index;
-            const auto refresh = [this, row, source] {
-                row->setVisible(source->isVisibleTo(ui->body));
+            row->setContextMenuPolicy(Qt::CustomContextMenu);
+            connect(row, &QWidget::customContextMenuRequested, this,
+                    [this, row, source](const QPoint& pos) {
+                        emit source->customContextMenuRequested(
+                            source->mapFromGlobal(row->mapToGlobal(pos)));
+                        emit BindingsChanged();
+                    });
+            const auto refresh = [row, source] {
                 row->setEnabled(source->isEnabled());
                 row->setAccessibleDescription(source->text());
                 row->update();
@@ -1251,6 +1260,10 @@ void ConfigureInputPlayer::SetBindingListVisible(bool visible) {
         add(ui->buttonShoulderButtonsRGroup->title(), ui->buttonR);
         add(ui->buttonShoulderButtonsButtonZLGroup->title(), ui->buttonZL);
         add(ui->buttonShoulderButtonsZRGroup->title(), ui->buttonZR);
+        add(tr("Left SL"), ui->buttonSLLeft);
+        add(tr("Left SR"), ui->buttonSRLeft);
+        add(tr("Right SL"), ui->buttonSLRight);
+        add(tr("Right SR"), ui->buttonSRRight);
         add(tr("D-pad up"), ui->buttonDpadUp);
         add(tr("D-pad down"), ui->buttonDpadDown);
         add(tr("D-pad left"), ui->buttonDpadLeft);

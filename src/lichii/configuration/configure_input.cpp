@@ -322,6 +322,15 @@ QWidget* ConfigureInput::MappingPage() {
                                             QStringLiteral("arrow-counter-clockwise"));
     actions->addWidget(reset);
     layout->addLayout(actions);
+    for (int index = 0; index < static_cast<int>(player_count); ++index) {
+        auto* device = Player(index)->findChild<QComboBox*>(QStringLiteral("comboDevices"));
+        connect(device, &QComboBox::currentIndexChanged, reset,
+                [this, index, reset](int selection) {
+                    if (ui->tabWidget->currentIndex() == index) {
+                        reset->setEnabled(selection > 0);
+                    }
+                });
+    }
     const auto show_bindings = [this, view, reset](int index) {
         if (index < 0 || index >= static_cast<int>(player_count)) {
             return;

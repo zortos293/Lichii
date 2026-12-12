@@ -1176,6 +1176,10 @@ QString GlobalValue(const ConfigurationShared::Widget* editor) {
                           : QString{};
     }
     if (auto* spin = editor->spinbox) {
+        if (setting == &Settings::values.speed_limit &&
+            !Settings::values.use_speed_limit.GetValue(true)) {
+            return SettingsPage::tr("Unlimited");
+        }
         if (setting == &Settings::values.fps_limit && value.toInt() == 0) {
             return SettingsPage::tr("Auto");
         }

@@ -4,6 +4,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
+#include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QSpinBox>
@@ -79,6 +80,27 @@ private slots:
         QVERIFY(values.fps_limit.UsingGlobal());
         QVERIFY(values.resolution_setup.UsingGlobal());
         Settings::SetConfiguringGlobal(true);
+    }
+
+    void UnlimitedSpeedInheritance() {
+        auto& values = Settings::values;
+        const auto limited = values.use_speed_limit.GetValue(true);
+        values.use_speed_limit.SetValue(false);
+        Settings::SetConfiguringGlobal(false);
+        QWidget source;
+        ConfigurationShared::Builder builder(&source, true);
+        std::vector<std::function<void(bool)>> apply;
+        auto* speed = builder.BuildWidget(&values.speed_limit, apply);
+        QVERIFY(speed && speed->checkbox && speed->spinbox);
+        auto* control = Spotlight::SettingsPage::BindSetting(speed);
+        control->setParent(&source);
+        const auto* status = control->findChild<QLabel*>(QStringLiteral("overrideStatus"));
+        QVERIFY(status);
+        QCOMPARE(status->text(), QStringLiteral("Global · Unlimited"));
+        speed->checkbox->click();
+        QCOMPARE(status->text(), QStringLiteral("Changed · Global: Unlimited"));
+        Settings::SetConfiguringGlobal(true);
+        values.use_speed_limit.SetValue(limited);
     }
 
     void AliasDestinations() {
