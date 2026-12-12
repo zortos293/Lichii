@@ -71,6 +71,11 @@ public:
         return scan_enabled;
     }
 
+    /// Stops scanning without waiting for the worker: it is disconnected from this model, asked
+    /// to stop, and deletes itself when it returns. For callers that must not block (the boot
+    /// failsafe), since a scan blocked in a filesystem call cannot answer a synchronous stop.
+    void DetachWorker();
+
     bool IsEmpty() const;
 
     void ToggleFavorite(u64 program_id);

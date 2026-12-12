@@ -6,6 +6,7 @@
 add_executable(tests
     common/addon_config.cpp
     common/thread_worker.cpp
+    lichii/boot_scan_wait.cpp
     lichii/vibration_strengths.cpp
     lichii_cmd/display_target.cpp
     lichii_cmd/key_script.cpp

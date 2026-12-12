@@ -28,6 +28,7 @@
 #include "common/nextendo.h"
 #include "common/nextendo_game_catalog.h"
 #include "common/settings_enums.h"
+#include "lichii/boot_scan_wait.h"
 #include "core/file_sys/nup_writer.h"
 #include "frontend_common/content_manager.h"
 #include "input_common/drivers/tas_input.h"
@@ -295,7 +296,8 @@ private:
 
     bool LoadROM(const QString& filename, Service::AM::FrontendAppletParameters params);
     void BootGame(const QString& filename, Service::AM::FrontendAppletParameters params,
-                  StartGameType with_config = StartGameType::Normal);
+                  StartGameType with_config = StartGameType::Normal,
+                  BootScanWait scan_wait = BootScanWait::VisibleRows);
     void BootGameFromList(const QString& filename, StartGameType with_config);
     /// Ends the session and waits for it; next says on the stopping overlay what follows.
     void ShutdownGame(const QString& next = {});
@@ -689,9 +691,14 @@ private:
     bool emulation_running = false;
     std::optional<CompatibilityReporting::Session> report_session;
     bool boot_in_progress = false;
+    /// The boot failsafe fired while the scan was still running: it must not be stopped
+    /// synchronously, or a scan blocked in a filesystem call would freeze the GUI.
+    bool boot_scan_stalled = false;
     bool mod_store_open = false;
     QMetaObject::Connection startup_qlaunch_connection;
     QMetaObject::Connection library_launch_connection;
+    // Failsafe for a library scan that never finishes while a launch waits for it.
+    QTimer boot_wait_timer;
     bool close_pending = false;
     // The "Close Lichii?" card while it is shown (ConfirmClose)
     QPointer<QDialog> close_confirmation;
