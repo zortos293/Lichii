@@ -1854,6 +1854,36 @@ TextureType ResolvedTextureType(Environment& env, const TextureInst& texture_ins
         return type;
     }
 }
+
+bool SamePoolHandle(const IR::Inst& a, const IR::Inst& b, unsigned depth = 6) {
+    if (&a == &b) {
+        return true;
+    }
+    if (!depth || a.GetOpcode() != b.GetOpcode() || a.Flags<u32>() != b.Flags<u32>()) {
+        return false;
+    }
+    switch (a.GetOpcode()) {
+    case IR::Opcode::LocalInvocationId:
+    case IR::Opcode::WorkgroupId:
+    case IR::Opcode::CompositeExtractU32x3:
+    case IR::Opcode::IAdd32:
+    case IR::Opcode::BitwiseAnd32:
+    case IR::Opcode::BitwiseOr32:
+    case IR::Opcode::ShiftLeftLogical32:
+        break;
+    default:
+        return false;
+    }
+    for (size_t i = 0; i < a.NumArgs(); ++i) {
+        const auto lhs = a.Arg(i).Resolve();
+        const auto rhs = b.Arg(i).Resolve();
+        if (lhs != rhs && (lhs.IsImmediate() || rhs.IsImmediate() ||
+                           !SamePoolHandle(*lhs.Inst(), *rhs.Inst(), depth - 1))) {
+            return false;
+        }
+    }
+    return true;
+}
 } // Anonymous namespace
 
 void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo& host_info) {
@@ -1942,8 +1972,19 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         case IR::Opcode::ImageQueryDimensions:
             if (cbuf.pool) {
                 const IR::U32& handle{cbuf.dynamic_offset};
-                const auto it{handle.IsImmediate() ? pool_types.end()
-                                                   : pool_types.find(handle.InstRecursive())};
+                const auto* key = handle.TryInstRecursive();
+                auto it = pool_types.find(key);
+                if (key && it == pool_types.end()) {
+                    for (auto other = pool_types.begin(); other != pool_types.end(); ++other) {
+                        if (!SamePoolHandle(*key, *other->first)) {
+                            continue;
+                        }
+                        if (it != pool_types.end() && it->second != other->second) {
+                            throw NotImplementedException("Conflicting pool texture dimensions");
+                        }
+                        it = other;
+                    }
+                }
                 if (it == pool_types.end()) {
                     throw NotImplementedException("Cannot infer the dimensions of a pool texture");
                 }
