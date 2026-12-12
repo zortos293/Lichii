@@ -159,7 +159,7 @@ TEST_CASE("A surface load's destination may not reach the register mirror",
 
 TEST_CASE("Yoshi one-dimensional surfaces retain masks and strong stores",
           "[video_core][ampere][yoshi]") {
-    for (const u32 dimension : {0U, 1U, 3U, 4U, 5U}) {
+    for (const u32 dimension : {0U, 1U, 2U, 3U, 4U, 5U}) {
         for (const u32 mask : {1U, 3U, 15U}) {
             for (const u32 opcode : {0xb97U, 0xb9bU}) {
                 for (const bool strong : {false, true}) {
@@ -182,7 +182,7 @@ TEST_CASE("Yoshi one-dimensional surfaces retain masks and strong stores",
         }
     }
     for (const u32 opcode : {0xb97U, 0xb9bU}) {
-        auto instruction = Surface(opcode, 2, opcode == 0xb97 ? 0x001e0f00 : 0x00100f00);
+        auto instruction = Surface(opcode, 6, opcode == 0xb97 ? 0x001e0f00 : 0x00100f00);
         REQUIRE_FALSE(LowerToMaxwell(std::array{instruction, Exit}));
         Set(instruction, 61, 3, 1);
         Set(instruction, opcode == 0xb97 ? 16 : 32, 8, 214);
