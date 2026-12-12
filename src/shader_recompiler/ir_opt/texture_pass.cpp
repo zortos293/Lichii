@@ -1944,7 +1944,10 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                 const IR::U32& handle{cbuf.dynamic_offset};
                 const auto it{handle.IsImmediate() ? pool_types.end()
                                                    : pool_types.find(handle.InstRecursive())};
-                flags.type.Assign(it != pool_types.end() ? it->second : TextureType::Color2D);
+                if (it == pool_types.end()) {
+                    throw NotImplementedException("Cannot infer the dimensions of a pool texture");
+                }
+                flags.type.Assign(it->second);
             } else {
                 flags.type.Assign(
                     ResolvedTextureType(env, texture_inst, inst->GetOpcode(), handle_program_types));
@@ -2022,8 +2025,6 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                 const IR::U32 y{ir.CompositeExtract(coords, 1)};
                 inst->SetArg(1, ir.CompositeConstruct(ir.ShiftRightArithmetic(x, ir.Imm32(2)), y));
             }
-            // A pool image has no texture to read a format from: a typed access (only integer
-            // formats) is integer, a formatted one float.
             const bool is_integer{flags.image_byte_address != 0 ||
                                   (cbuf.pool ? flags.image_format != ImageFormat::Typeless
                                              : is_texture_pixel_format_integer(cbuf))};

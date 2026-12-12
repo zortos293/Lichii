@@ -26,6 +26,7 @@ struct Bindings {
     u32 pool_texture_binding{};
     u32 pool_sampler_binding{};
     u32 pool_image_binding{};
+    u32 pool_image_kinds_binding{3};
 };
 
 } // namespace Shader::Backend

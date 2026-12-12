@@ -619,6 +619,7 @@ void NvnDirectShaders::TranslateStage(const nvn_direct_shader_source& source,
     bindings.pool_texture_binding = NVN_DIRECT_POOL_TEXTURE_BINDING;
     bindings.pool_sampler_binding = NVN_DIRECT_POOL_SAMPLER_BINDING;
     bindings.pool_image_binding = NVN_DIRECT_POOL_IMAGE_BINDING;
+    bindings.pool_image_kinds_binding = NVN_DIRECT_POOL_IMAGE_KINDS_BINDING;
     const std::vector<u32> spirv{
         Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, program, bindings)};
     if (env.DumpKey() != 0) {

@@ -73,6 +73,8 @@ struct ImageDefinition {
     /// Read from the image pool: id is the pool's array of image_type, pointer_type points to one
     /// of its elements
     bool is_pool{};
+    Id pool_read{};
+    Id pool_write{};
 };
 
 struct UniformDefinitions {
@@ -311,6 +313,7 @@ public:
     /// The sampler pool's array and a pointer to one of its elements (pool textures only)
     Id pool_samplers{};
     Id pool_sampler_pointer{};
+    Id pool_image_kinds{};
 
     Id workgroup_id{};
     Id local_invocation_id{};

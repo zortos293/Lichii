@@ -2159,6 +2159,99 @@ void EmitContext::DefineTextures(const Info& info, u32& binding, u32& scaling_in
     }
 }
 
+static void DefinePoolAccess(EmitContext& ctx, ImageDefinition& image, const ImageDescriptor& desc,
+                             const Bindings& bindings, bool coherent) {
+    const auto storage = spv::StorageClass::StorageBuffer;
+    const auto uniform = spv::StorageClass::UniformConstant;
+    const bool non_uniform = ctx.profile.support_storage_image_array_nonuniform_indexing;
+    if (!ctx.pool_image_kinds.value) {
+        const Id array{ctx.TypeRuntimeArray(ctx.U32[1])};
+        ctx.Decorate(array, spv::Decoration::ArrayStride, 4U);
+        const Id block{ctx.TypeStruct(array)};
+        ctx.Decorate(block, spv::Decoration::Block);
+        ctx.MemberDecorate(block, 0, spv::Decoration::Offset, 0U);
+        ctx.pool_image_kinds = ctx.AddGlobalVariable(ctx.TypePointer(storage, block), storage);
+        ctx.Decorate(ctx.pool_image_kinds, spv::Decoration::NonWritable);
+        ctx.Decorate(ctx.pool_image_kinds, spv::Decoration::DescriptorSet, bindings.pool_set);
+        ctx.Decorate(ctx.pool_image_kinds, spv::Decoration::Binding, bindings.pool_image_kinds_binding);
+        if (ctx.profile.supported_spirv >= 0x00010400) {
+            ctx.interfaces.push_back(ctx.pool_image_kinds);
+        }
+    }
+    std::array<Id, 3> variables{image.id};
+    std::array<Id, 3> types{image.image_type};
+    const std::array colors{ctx.F32[4], ctx.U32[4], ctx.S32[4]};
+    for (size_t i = 1; i < types.size(); ++i) {
+        types[i] = ImageType(ctx, desc, i == 1 ? ctx.U32[1] : ctx.S32[1]);
+        variables[i] = ctx.AddGlobalVariable(
+            ctx.TypePointer(uniform, ctx.TypeRuntimeArray(types[i])), uniform);
+        ctx.Decorate(variables[i], spv::Decoration::DescriptorSet, bindings.pool_set);
+        ctx.Decorate(variables[i], spv::Decoration::Binding, bindings.pool_image_binding);
+        if (coherent) {
+            ctx.Decorate(variables[i], spv::Decoration::Coherent);
+        }
+        if (ctx.profile.supported_spirv >= 0x00010400) {
+            ctx.interfaces.push_back(variables[i]);
+        }
+    }
+    const Id coords_type = desc.type == TextureType::Color1D ? ctx.U32[1]
+                         : desc.type == TextureType::ColorArray2D || desc.type == TextureType::Color3D
+                             ? ctx.U32[3] : ctx.U32[2];
+    const auto define = [&](bool write) {
+        const Id result{write ? ctx.void_id : ctx.U32[4]};
+        const Id signature{write ? ctx.TypeFunction(result, ctx.U32[1], coords_type, ctx.U32[4])
+                                 : ctx.TypeFunction(result, ctx.U32[1], coords_type)};
+        const Id function{ctx.OpFunction(result, spv::FunctionControlMask::MaskNone, signature)};
+        const Id handle{ctx.OpFunctionParameter(ctx.U32[1])};
+        const Id coords{ctx.OpFunctionParameter(coords_type)};
+        const Id color{write ? ctx.OpFunctionParameter(ctx.U32[4]) : Id{}};
+        ctx.AddLabel();
+        const Id slot{ctx.OpBitwiseAnd(ctx.U32[1], handle, ctx.Const(0xfffffU))};
+        const Id kind{ctx.OpLoad(ctx.U32[1], ctx.OpAccessChain(ctx.TypePointer(storage, ctx.U32[1]),
+                                    ctx.pool_image_kinds, ctx.u32_zero_value, slot))};
+        if (non_uniform) {
+            ctx.Decorate(slot, spv::Decoration::NonUniform);
+            ctx.non_uniform_ids.insert(slot.value);
+            ctx.uses_nonuniform_storage_image = true;
+        }
+        const std::array cases{ctx.OpLabel(), ctx.OpLabel(), ctx.OpLabel()};
+        const Id merge{ctx.OpLabel()};
+        ctx.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
+        ctx.OpSwitch(kind, cases[0], std::array{Sirit::Literal{1U}, Sirit::Literal{2U}},
+                     std::array{cases[1], cases[2]});
+        for (size_t i = 0; i < cases.size(); ++i) {
+            ctx.AddLabel(cases[i]);
+            const Id ptr{ctx.OpAccessChain(ctx.TypePointer(uniform, types[i]), variables[i], slot)};
+            const Id view{ctx.OpLoad(types[i], ptr)};
+            if (non_uniform) {
+                ctx.Decorate(ptr, spv::Decoration::NonUniform);
+                ctx.Decorate(view, spv::Decoration::NonUniform);
+            }
+            if (write) {
+                ctx.OpImageWrite(view, coords, i == 1 ? color : ctx.OpBitcast(colors[i], color));
+                ctx.OpBranch(merge);
+            } else {
+                const Id value{ctx.OpImageRead(colors[i], view, coords)};
+                ctx.OpReturnValue(i == 1 ? value : ctx.OpBitcast(ctx.U32[4], value));
+            }
+        }
+        ctx.AddLabel(merge);
+        if (write) {
+            ctx.OpReturn();
+        } else {
+            ctx.OpUnreachable();
+        }
+        ctx.OpFunctionEnd();
+        return function;
+    };
+    if (desc.is_written) {
+        image.pool_write = define(true);
+    }
+    if (desc.is_read && ctx.profile.support_typeless_image_loads) {
+        image.pool_read = define(false);
+    }
+}
+
 void EmitContext::DefineImages(const Info& info, u32& binding, u32& scaling_index,
                                const Bindings& bindings) {
     images.reserve(info.image_descriptors.size());
@@ -2196,6 +2289,9 @@ void EmitContext::DefineImages(const Info& info, u32& binding, u32& scaling_inde
             });
             if (profile.supported_spirv >= 0x00010400) {
                 interfaces.push_back(id);
+            }
+            if (desc.format == ImageFormat::Typeless && !desc.is_integer) {
+                DefinePoolAccess(*this, images.back(), desc, bindings, info.requires_coherent_image_memory);
             }
             ++binding;
             ++scaling_index;

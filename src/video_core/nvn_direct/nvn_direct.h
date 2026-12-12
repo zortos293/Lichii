@@ -109,6 +109,7 @@ enum {
 #define NVN_DIRECT_POOL_TEXTURE_BINDING 0
 #define NVN_DIRECT_POOL_SAMPLER_BINDING 1
 #define NVN_DIRECT_POOL_IMAGE_BINDING 2
+#define NVN_DIRECT_POOL_IMAGE_KINDS_BINDING 3
 /// Why the replay's bindings cannot fill a descriptor (nvn_direct_shader_desc::unsupported)
 enum {
     NVN_DIRECT_UNSUPPORTED_NONE,

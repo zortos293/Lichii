@@ -2,6 +2,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ir/ir_emitter.h"
 #include "shader_recompiler/host_translate_info.h"
 #include "shader_recompiler/ir_opt/passes.h"
@@ -38,6 +39,24 @@ public:
     }
     void Dump(u64, u64) override {}
 };
+}
+
+TEST_CASE("A pool query without a typed handle use cannot assume 2D", "[shader][pool_query]") {
+    Shader::ObjectPool<IR::Inst> pool{256};
+    IR::Block block{pool};
+    IR::Program program;
+    program.stage = Shader::Stage::Compute;
+    program.blocks = {&block};
+    program.post_order_blocks = {&block};
+    RectEnvironment env;
+    IR::IREmitter ir{block};
+    const auto query = ir.ImageQueryDimension(ir.LocalInvocationIdX(), ir.Imm32(0), ir.Imm1(false));
+    static_cast<void>(ir.CompositeExtract(query, 2));
+    Shader::HostTranslateInfo host;
+    host.support_pool_textures = true;
+    host.ApplyDescriptorLimitPolicy();
+    REQUIRE_THROWS_AS(Shader::Optimization::TexturePass(env, program, host),
+                      Shader::NotImplementedException);
 }
 
 TEST_CASE("Rectangle size queries use the sampled descriptor", "[shader][upstream_rect]") {

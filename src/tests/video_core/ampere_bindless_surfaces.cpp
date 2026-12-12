@@ -242,6 +242,7 @@ TEST_CASE("Ampere register-handle surface stores read the image pool", "[video_c
     const auto spirv{Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, program, bindings)};
     REQUIRE(spirv.size() > 5);
     CHECK(DecoratesSetBinding(spirv, 1, 2));
+    CHECK(DecoratesSetBinding(spirv, 1, 3));
     CHECK_FALSE(DecoratesSetBinding(spirv, 0, 0));
 }
 } // namespace

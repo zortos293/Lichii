@@ -932,6 +932,15 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id co
         LOG_WARNING(Shader_SPIRV, "Typeless image read not supported by host");
         return ctx.ConstantNull(ctx.U32[4]);
     }
+    if (info.type != TextureType::Buffer) {
+        const Id read{ctx.images.at(info.descriptor_index).pool_read};
+        if (read.value) {
+            if (inst->GetAssociatedPseudoOperation(IR::Opcode::GetSparseFromOp)) {
+                throw NotImplementedException("Sparse formatted image pool read");
+            }
+            return ctx.OpFunctionCall(ctx.U32[4], read, ctx.Def(index), coords);
+        }
+    }
     const auto [image, is_integer] = Image(ctx, index, info);
     const Id result_type{is_integer ? ctx.U32[4] : ctx.F32[4]};
     Id color{Emit(&EmitContext::OpImageSparseRead, &EmitContext::OpImageRead, ctx, inst,
@@ -944,6 +953,13 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id co
 
 void EmitImageWrite(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords, Id color) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
+    if (info.type != TextureType::Buffer) {
+        const Id write{ctx.images.at(info.descriptor_index).pool_write};
+        if (write.value) {
+            ctx.OpFunctionCall(ctx.void_id, write, ctx.Def(index), coords, color);
+            return;
+        }
+    }
     const auto [image, is_integer] = Image(ctx, index, info);
     if (!is_integer) {
         color = ctx.OpBitcast(ctx.F32[4], color);
