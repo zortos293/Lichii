@@ -338,10 +338,9 @@ int nvn_dirty_take(nvn_dirty_range* out, int max) {
 }
 
 // A CPU write gives every span covering a touched page the same generation, then disarms the page.
-static void written(uintptr_t a, size_t len) {
+static void written_locked(uintptr_t a, size_t len) {
     if (!len) return;
     const uintptr_t lo = page_lo(a), hi = page_hi(a + len);
-    pthread_mutex_lock(&g_mu);
     const int first = first_after(lo);
     uint64_t g = 0;
     uintptr_t logged = lo;
@@ -362,12 +361,13 @@ static void written(uintptr_t a, size_t len) {
         arm_shared(first, lo, hi, 0);
         atomic_store(&g_now, g);
     }
-    pthread_mutex_unlock(&g_mu);
 }
 void mtl_pkg_stats(uint64_t* uploads, uint64_t* reuploads); // vka_tex.c
 void nvn_direct_cpu_written(uint64_t address, uint64_t size) {
     const uint64_t n = atomic_fetch_add(&g_faults, 1) + 1;
-    written((uintptr_t)nvn_direct_host_of(address), size);
+    pthread_mutex_lock(&g_mu);
+    written_locked((uintptr_t)nvn_direct_host_of(address), size);
+    pthread_mutex_unlock(&g_mu);
     if (n <= 4 || !(n & (n - 1))) {
         uint64_t uploads = 0, reuploads = 0;
         mtl_pkg_stats(&uploads, &reuploads);
@@ -375,9 +375,17 @@ void nvn_direct_cpu_written(uint64_t address, uint64_t size) {
             (unsigned long long)n, (unsigned long long)address, (unsigned long long)size, (unsigned long long)uploads, (unsigned long long)reuploads);
     }
 }
-void dm_guest_write_prepare(void* addr, size_t len) {
+void nvn_dirty_hold(const void* addr, size_t len) {
     atomic_fetch_add(&g_preps, 1);
-    written((uintptr_t)addr, len);
+    pthread_mutex_lock(&g_mu);
+    written_locked((uintptr_t)addr, len);
+}
+void nvn_dirty_unhold(void) {
+    pthread_mutex_unlock(&g_mu);
+}
+void dm_guest_write_prepare(void* addr, size_t len) {
+    nvn_dirty_hold(addr, len);
+    nvn_dirty_unhold();
 }
 
 int nvn_dirty_since_span(const void* span, const void* addr, size_t len, uint64_t stamp) {
@@ -414,9 +422,6 @@ int nvn_dirty_bounds_since(const void* span, const void* addr, size_t len, uint6
     return 1;
 }
 
-// Upstream's placement swap held the tracker over a range it remapped; imports remap nothing.
-void nvn_dirty_hold(const void* addr, size_t len) { (void)addr; (void)len; }
-void nvn_dirty_unhold(void) {}
 void nvn_dirty_stats(uint64_t* faults, uint64_t* preps) { *faults = atomic_load(&g_faults); *preps = atomic_load(&g_preps); }
 void nvn_dirty_mp_stats(uint64_t* calls, uint64_t* pages, uint64_t* ns) { *calls = *pages = *ns = 0; }
 void nvn_dirty_debug(const void* span, const void* addr, size_t len, uint64_t stamp, char* out, size_t n) {

@@ -2366,16 +2366,18 @@ static void write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r
         const size_t bytes = ((size_t)r->width + bw - 1) / bw * bpb, rows = ((size_t)r->height + bh - 1) / bh;
         if (!row) row = bytes;
         if (x + bytes > pitch || row < bytes) return;
-        dm_guest_write_prepare(t->mem, t->L.size);
+        nvn_dirty_hold(t->mem, t->L.size);
         for (size_t i = 0; i < rows; i++) memcpy(t->mem + (y + i) * pitch + x, src + i * row, bytes);
+        nvn_dirty_unhold();
         mtl_tex_cpu_written(t);
         return;
     }
     if (!is3d) {
         size_t wb0 = (size_t)((r->width + bw - 1) / bw) * bpb, row0 = row ? row : wb0, img0 = img ? img : row0 * (size_t)((r->height + bh - 1) / bh);
-        dm_guest_write_prepare(t->mem, t->L.size);
+        nvn_dirty_hold(t->mem, t->L.size);
         int ok = 1;
         for (int z = 0; z < nz && ok; z++) ok = !write_region_bl(t, level, layer0 + (unsigned)(r->zoffset + z), r, src + (size_t)z * img0, row0, bw, bh, bpb);
+        nvn_dirty_unhold();
         if (ok) { mtl_tex_cpu_written(t); return; }
     }
     uint32_t lw = t->d.width >> level ? t->d.width >> level : 1, lh = t->d.height >> level ? t->d.height >> level : 1, lz = is3d ? (t->d.depth >> level ? t->d.depth >> level : 1) : 1;
@@ -2384,7 +2386,6 @@ static void write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r
     if (!row) row = wb;
     if (!img) img = row * hb;
     uint8_t *lin = malloc(lp * lr * lz); if (!lin) die("WriteTexels allocation failed");
-    dm_guest_write_prepare(t->mem, t->L.size);
     // when the region is exactly the whole level (2D) every texel is overwritten, so the old content need not be decoded first (movies write whole frames; saves one deswizzle per 1080p frame)
     int whole = !is3d && !r->xoffset && !r->yoffset && (uint32_t)r->width == lw && (uint32_t)r->height == lh;
     for (int z = 0; z < nz; z++) {
@@ -2392,7 +2393,11 @@ static void write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r
         if (((is3d && z == 0) || !is3d) && !whole) if (nvn_deswizzle(&t->d, level, layer, t->mem, lin, lp)) { ONCE_LOG("[RED] WriteTexels deswizzle failed (format %#x target %d)", t->d.format, t->d.target); free(lin); return; }
         uint8_t *dst = lin + (is3d ? (size_t)(r->zoffset + z) * lp * lr : 0) + (size_t)(r->yoffset / bh) * lp + (size_t)(r->xoffset / bw) * bpb;
         for (size_t y = 0; y < hb; y++) memcpy(dst + y * lp, src + (size_t)z * img + y * row, wb);
-        if (!is3d || z == nz - 1) nvn_swizzle(&t->d, level, layer, lin, lp, t->mem);
+        if (!is3d || z == nz - 1) {
+            nvn_dirty_hold(t->mem, t->L.size);
+            nvn_swizzle(&t->d, level, layer, lin, lp, t->mem);
+            nvn_dirty_unhold();
+        }
     }
     free(lin);
     mtl_tex_cpu_written(t);

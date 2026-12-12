@@ -221,10 +221,29 @@ static void test_partial_protection(void) {
     lenient = 0;
 }
 
+static void test_texture_write_hold(void) {
+    static const int pool, alias;
+    nvn_dirty_add_range(&pool, arena, 3 * PAGE);
+    nvn_dirty_add_range(&alias, arena + PAGE, PAGE);
+    const void* span = nvn_dirty_span(arena + PAGE, PAGE);
+    nvn_dirty_protect(arena, 3 * PAGE);
+    const uint64_t stamp = nvn_dirty_now();
+    nvn_dirty_hold(arena + PAGE - 8, 16);
+    CHECK(!armed[0] && !armed[1] && armed[2]);
+    nvn_dirty_unhold();
+    CHECK(nvn_dirty_since_span(span, arena + PAGE, PAGE, stamp));
+    CHECK(!nvn_dirty_since(arena + 2 * PAGE, PAGE, stamp));
+    nvn_dirty_protect(arena, 3 * PAGE);
+    CHECK(armed[0] && armed[1] && armed[2]);
+    nvn_dirty_remove_range(&alias);
+    nvn_dirty_remove_range(&pool);
+}
+
 int main(void) {
     test_nested();
     test_same_start_and_host_pages();
     test_failed_protection();
     test_partial_protection();
+    test_texture_write_hold();
     nvn_tracking_destroy();
 }
