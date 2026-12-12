@@ -624,7 +624,7 @@ TEST_CASE("A deferred compute pipeline that uses the reference SPIR-V takes the 
     // pipeline must keep the full subgroups that SPIR-V needs.
     TensorProgram fixture{3, 16};
     fixture.profile.support_cooperative_hmma_16x16x16 = true;
-    fixture.profile.max_compute_shared_memory_size = 2 * 384 * 4;
+    fixture.profile.max_compute_shared_memory_size = 2 * 576 * 4;
     const std::vector<u32> reference =
         Vulkan::EmitComputeShader(fixture.profile, fixture.program, 0x1234);
     REQUIRE(HasCapability(reference, CAPABILITY_COOPERATIVE_MATRIX));
@@ -860,13 +860,15 @@ TEST_CASE("16x16x16 cooperative HMMA runs both depths through shared memory",
         RequireVulkanMemoryModel(code);
         RequireHmmaMatrixTypes(code, 16);
         REQUIRE(fixture.program.info.uses_cooperative_matrix);
-        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_LOAD).size() == 9);
+        // A and B are loaded once for all three, C once for the first; each result feeds the
+        // next as a matrix, and only the last is stored.
+        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_LOAD).size() == 3);
         REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_MUL_ADD).size() == 3);
-        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_STORE).size() == 3);
+        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_STORE).size() == 1);
         REQUIRE(Instructions(code, 202).empty()); // OpBitFieldUExtract
         REQUIRE(Instructions(code, 57).empty());  // OpFunctionCall
         REQUIRE(Instructions(code, 345).empty()); // OpGroupNonUniformShuffle
-        REQUIRE(fixture.program.shared_memory_size == 2 * 384 * 4);
+        REQUIRE(fixture.program.shared_memory_size == 2 * 576 * 4);
     }
 }
 
@@ -884,7 +886,7 @@ TEST_CASE("16x16x16 cooperative HMMA falls back to the software helper",
         fixture.program.info.requires_coherent_image_memory = true;
     }
     SECTION("scratch past the shared memory limit") {
-        fixture.profile.max_compute_shared_memory_size = 2 * 384 * 4 - 4;
+        fixture.profile.max_compute_shared_memory_size = 2 * 576 * 4 - 4;
     }
     const auto code = fixture.Emit();
     REQUIRE_FALSE(HasCapability(code, CAPABILITY_COOPERATIVE_MATRIX));
