@@ -3901,12 +3901,14 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             if (b == ~0U) return fail(index, "native uniform LEA register");
             if (opcode == 0x811) { mov_imm(251, insn.words[1]); b = 251; }
             if (opcode == 0xa11 && carry_out != 7) {
-                // The cbuf is snapshotted in R251. Write the result before the carry predicate,
-                // which can also be the instruction's guard.
-                emit(base(0x5c18000000000000ULL) | (u64{insn.Bits(24, 8)} << 8) |
+                // The cbuf is snapshotted in R251 and the sum in R250 (in case Rd is RZ). Write
+                // the result before the carry predicate, which can also be the instruction's guard.
+                emit(0x5c18000000000000ULL | predicate | 250 | (u64{insn.Bits(24, 8)} << 8) |
                      (u64{b} << 20) | (u64{insn.Bits(75, 5)} << 39));
+                if (dest != 255)
+                    emit(base(0x5c98000000000000ULL) | (u64{15} << 39) | (u64{250} << 20));
                 emit(0x5b60000000000000ULL | predicate | 7 | (u64{carry_out} << 3) |
-                     (dest << 8) | (u64{b} << 20) | (u64{7} << 39) | (u64{1} << 49));
+                     (u64{250} << 8) | (u64{b} << 20) | (u64{7} << 39) | (u64{1} << 49));
                 break;
             }
             if (carry_out != 7) {
