@@ -215,9 +215,18 @@ void BlitScreen::DrawHdr10(const Device& device, RasterizerVulkan& rasterizer, F
                            const Layout::FramebufferLayout& layout, const HdrPresent& output) {
     const VkExtent2D extent{frame->width, frame->height};
     // One opaque layer has nothing to blend in linear light: it is converted to PQ and scaled
-    // into the frame in one draw, without the linear composite (two 4K passes fewer).
+    // into the frame in one draw, without the linear composite (two 4K passes fewer). Its clear
+    // is black, so a coloured background around a frame that doesn't fill the screen keeps the
+    // composite path.
+    const bool fills_frame = layout.screen.left == 0 && layout.screen.top == 0 &&
+                             layout.screen.GetWidth() == extent.width &&
+                             layout.screen.GetHeight() == extent.height;
+    const bool black_background = Settings::values.bg_red.GetValue() == 0 &&
+                                  Settings::values.bg_green.GetValue() == 0 &&
+                                  Settings::values.bg_blue.GetValue() == 0;
     if (framebuffers.size() == 1 && layers.size() == 1 &&
-        framebuffers[0].blending == Tegra::BlendMode::Opaque) {
+        framebuffers[0].blending == Tegra::BlendMode::Opaque &&
+        (fills_frame || black_background)) {
         const Tegra::FramebufferConfig& framebuffer = framebuffers[0];
         const Layer::DirectSource source =
             layers.front().PrepareDirectSource(device, rasterizer, image_index, framebuffer);

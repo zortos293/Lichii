@@ -88,18 +88,51 @@ vec3 Encode(vec3 nits) {
     return LinearToSrgb(clamp(c, 0.0, 1.0));
 }
 
+// A texel in linear nits, premultiplied by alpha when the layer is.
+vec4 DecodeTexel(ivec2 texel) {
+    vec4 src = texelFetch(input_texture, texel, 0);
+    if (premultiplied != 0) {
+        vec3 color = src.a > 0.0 ? src.rgb / src.a : vec3(0.0);
+        return vec4(Decode(color) * src.a, src.a);
+    }
+    return vec4(Decode(src.rgb), src.a);
+}
+
 void main() {
-    vec4 src = texture(input_texture, source_crop.xy + posPos.xy * source_crop.zw);
+    vec2 uv = source_crop.xy + posPos.xy * source_crop.zw;
     if (input_encoding == output_encoding &&
         (input_encoding != 2 || nits_per_unit == SCRGB_NITS)) {
         // Already in the output's encoding: only scaled.
-        frag_color = src;
+        frag_color = texture(input_texture, uv);
         return;
     }
+    if (input_encoding == 2) {
+        // Linear already: the sampler's filtering is in linear light.
+        vec4 src = texture(input_texture, uv);
+        if (premultiplied != 0) {
+            vec3 color = src.a > 0.0 ? src.rgb / src.a : vec3(0.0);
+            frag_color = vec4(Encode(Decode(color)) * src.a, src.a);
+            return;
+        }
+        frag_color = vec4(Encode(Decode(src.rgb)), src.a);
+        return;
+    }
+    // Bilinear filtering in linear light: the four texels are decoded before they are blended
+    // (filtering sRGB or PQ values first darkens edges when the layer is scaled).
+    ivec2 size = textureSize(input_texture, 0);
+    vec2 position = uv * vec2(size) - 0.5;
+    ivec2 base = ivec2(floor(position));
+    vec2 f = position - vec2(base);
+    ivec2 last = size - 1;
+    vec4 t00 = DecodeTexel(clamp(base, ivec2(0), last));
+    vec4 t10 = DecodeTexel(clamp(base + ivec2(1, 0), ivec2(0), last));
+    vec4 t01 = DecodeTexel(clamp(base + ivec2(0, 1), ivec2(0), last));
+    vec4 t11 = DecodeTexel(clamp(base + ivec2(1, 1), ivec2(0), last));
+    vec4 linear = mix(mix(t00, t10, f.x), mix(t01, t11, f.x), f.y);
     if (premultiplied != 0) {
-        vec3 color = src.a > 0.0 ? src.rgb / src.a : vec3(0.0);
-        frag_color = vec4(Encode(Decode(color)) * src.a, src.a);
+        vec3 color = linear.a > 0.0 ? linear.rgb / linear.a : vec3(0.0);
+        frag_color = vec4(Encode(color) * linear.a, linear.a);
         return;
     }
-    frag_color = vec4(Encode(Decode(src.rgb)), src.a);
+    frag_color = vec4(Encode(linear.rgb), linear.a);
 }
