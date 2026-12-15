@@ -44,6 +44,7 @@ add_executable(tests
     video_core/present_recovery.cpp
     core/mii_model.cpp
     core/address_space.cpp
+    core/nvmap_alloc_lock.cpp
     core/nx2_streamplay.cpp
     core/nx2_gpu_only_regions.cpp
     core/nx2_hdr_notifications.cpp
