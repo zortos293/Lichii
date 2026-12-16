@@ -9,6 +9,7 @@
 #include "audio_core/renderer/command/command_processing_time_estimator.h"
 #include "audio_core/renderer/effect/biquad_filter.h"
 #include "audio_core/renderer/effect/delay.h"
+#include "audio_core/renderer/effect/effect_context.h"
 #include "audio_core/renderer/effect/reverb.h"
 #include "audio_core/renderer/memory/memory_pool_info.h"
 #include "audio_core/renderer/mix/mix_info.h"
@@ -26,6 +27,16 @@ constexpr f32 BiquadParameterFixedScaleQ14 = 16384.0f; // 1 << 14
 [[nodiscard]] inline s16 ToQ14Clamped(f32 v) {
     const f32 scaled = std::clamp(v * BiquadParameterFixedScaleQ14, -32768.0f, 32767.0f);
     return static_cast<s16>(scaled);
+}
+
+// Only a populated, enabled command can initialize the empty state from a load.
+template <typename Command>
+void SetEffectEnabled(Command& cmd, const EffectInfoBase& effect) {
+    cmd.effect_enabled = effect.IsEnabled();
+    if (IsEffectStateNew(effect) && cmd.effect_enabled) {
+        cmd.parameter.state = EffectInfoBase::ParameterState::Initialized;
+        ClearEffectStateNew(effect);
+    }
 }
 } // namespace
 
@@ -425,7 +436,7 @@ void CommandBuffer::GenerateDelayCommand(const s32 node_id, EffectInfoBase& effe
             }
 
             cmd.parameter = parameter;
-            cmd.effect_enabled = effect_info.IsEnabled();
+            SetEffectEnabled(cmd, effect_info);
             cmd.state = state_buffer;
             cmd.workbuffer = effect_info.GetWorkbuffer(-1);
         }
@@ -569,7 +580,7 @@ void CommandBuffer::GenerateReverbCommand(const s32 node_id, EffectInfoBase& eff
             }
 
             cmd.parameter = parameter;
-            cmd.effect_enabled = effect_info.IsEnabled();
+            SetEffectEnabled(cmd, effect_info);
             cmd.state = state_buffer;
             cmd.workbuffer = effect_info.GetWorkbuffer(-1);
             cmd.long_size_pre_delay_supported = long_size_pre_delay_supported;
@@ -601,7 +612,7 @@ void CommandBuffer::GenerateI3dl2ReverbCommand(const s32 node_id, EffectInfoBase
             }
 
             cmd.parameter = parameter;
-            cmd.effect_enabled = effect_info.IsEnabled();
+            SetEffectEnabled(cmd, effect_info);
             cmd.state = state_buffer;
             cmd.workbuffer = effect_info.GetWorkbuffer(-1);
         }
@@ -649,7 +660,7 @@ void CommandBuffer::GenerateCopyMixBufferCommand(const s32 node_id, EffectInfoBa
 void CommandBuffer::GenerateLightLimiterCommand(
     const s32 node_id, const s16 buffer_offset,
     const LightLimiterInfo::ParameterVersion1& parameter, const LightLimiterInfo::State& state,
-    const bool enabled, const CpuAddr workbuffer) {
+    const EffectInfoBase& effect, const CpuAddr workbuffer) {
     auto& cmd{GenerateStart<LightLimiterVersion1Command, CommandId::LightLimiterVersion1>(node_id)};
 
     if (IsChannelCountValid(parameter.channel_count)) {
@@ -662,7 +673,7 @@ void CommandBuffer::GenerateLightLimiterCommand(
             }
 
             std::memcpy(&cmd.parameter, &parameter, sizeof(LightLimiterInfo::ParameterVersion1));
-            cmd.effect_enabled = enabled;
+            SetEffectEnabled(cmd, effect);
             cmd.state = state_buffer;
             cmd.workbuffer = workbuffer;
         }
@@ -675,7 +686,7 @@ void CommandBuffer::GenerateLightLimiterCommand(
     const s32 node_id, const s16 buffer_offset,
     const LightLimiterInfo::ParameterVersion2& parameter,
     const LightLimiterInfo::StatisticsInternal& statistics, const LightLimiterInfo::State& state,
-    const bool enabled, const CpuAddr workbuffer) {
+    const EffectInfoBase& effect, const CpuAddr workbuffer) {
     auto& cmd{GenerateStart<LightLimiterVersion2Command, CommandId::LightLimiterVersion2>(node_id)};
     if (IsChannelCountValid(parameter.channel_count)) {
         const auto state_buffer{
@@ -687,7 +698,7 @@ void CommandBuffer::GenerateLightLimiterCommand(
             }
 
             cmd.parameter = parameter;
-            cmd.effect_enabled = enabled;
+            SetEffectEnabled(cmd, effect);
             cmd.state = state_buffer;
             if (cmd.parameter.statistics_enabled) {
                 cmd.result_state = memory_pool->Translate(
