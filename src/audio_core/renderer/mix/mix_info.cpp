@@ -95,8 +95,11 @@ bool MixInfo::UpdateConnection(EdgeMatrix& edge_matrix, const InParameter& in_pa
                     splitter_context.GetDestinationData(in_params.dest_splitter_id, i)};
 
                 if (destination) {
+                    // The destination's mix id is guest-controlled and stored
+                    // unchecked; bound it against the graph before connecting.
                     const auto destination_id{destination->GetMixId()};
-                    if (destination_id != UnusedMixId) {
+                    if (destination_id >= 0 &&
+                        static_cast<u32>(destination_id) < edge_matrix.GetNodeCount()) {
                         edge_matrix.Connect(mix_id, destination_id);
                     }
                 }
