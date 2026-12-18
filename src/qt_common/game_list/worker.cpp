@@ -593,11 +593,11 @@ bool SameRows(const Scan::Cache& a, const Scan::Cache& b) {
 GameListWorker::GameListWorker(FileSys::VirtualFilesystem vfs_,
                                FileSys::ManualContentProvider* provider_,
                                QVector<UISettings::GameDir>& game_dirs_,
-                               const PlayTime::PlayTimeManager& play_time_manager_,
+                               std::shared_ptr<PlayTime::PlayTimeManager> play_time_manager_,
                                Core::System& system_, QStringList changed_paths_,
                                bool publish_snapshot_)
     : vfs{std::move(vfs_)}, provider{provider_}, game_dirs{game_dirs_},
-      play_time_manager{play_time_manager_}, changed_paths{std::move(changed_paths_)},
+      play_time_manager{std::move(play_time_manager_)}, changed_paths{std::move(changed_paths_)},
       publish_snapshot{publish_snapshot_},
       system{system_} {
     // We want the game list to manage our lifetime.
@@ -609,8 +609,16 @@ GameListWorker::~GameListWorker() {
     Stop();
 }
 
+bool GameListWorker::RequestStop() {
+    return !stop_requested.exchange(true);
+}
+
+void GameListWorker::WaitForFinished() {
+    processing_completed.Wait();
+}
+
 void GameListWorker::Stop() {
-    if (stop_requested.exchange(true)) {
+    if (!RequestStop()) {
         return;
     }
     // Reads in progress see the request too, so the worker leaves the file it is reading.
@@ -715,6 +723,10 @@ QList<Scan::Row> GameListWorker::ScanInstalledTitles(GameListItemType type) {
 
 void GameListWorker::ScanManualContent(const QString& path, Scan::File& cached) {
     using namespace FileSys;
+    if (stop_requested.load()) {
+        cached.rebuild_manual = true;
+        return;
+    }
     cached.rebuild_manual = false;
     cached.manual_entries.clear();
     cached.tickets.clear();
@@ -760,13 +772,14 @@ void GameListWorker::ScanManualContent(const QString& path, Scan::File& cached) 
     if (type == FileType::NCA) {
         u64 id{};
         if (loader->ReadProgramId(id) == Loader::ResultStatus::Success &&
-            IsBaseApplicationTitleID(id)) {
+            IsBaseApplicationTitleID(id) && !stop_requested.load()) {
             const auto record_type = GetCRTypeFromNCAType(NCA{file}.GetType());
             provider->AddEntry(TitleType::Application, record_type, id, file);
             capture(TitleType::Application, record_type, id, 0, {}, file);
         }
     } else if (type == FileType::NX) {
-        cached.rebuild_manual = static_cast<Loader::AppLoader_NX&>(*loader).RegisterContent(*provider);
+        cached.rebuild_manual =
+            stop_requested.load() || static_cast<Loader::AppLoader_NX&>(*loader).RegisterContent(*provider);
         if (cached.rebuild_manual) {
             std::vector<u64> ids;
             loader->ReadProgramIds(ids);
@@ -778,7 +791,7 @@ void GameListWorker::ScanManualContent(const QString& path, Scan::File& cached) 
                 }
             }
         }
-    } else if (Settings::values.ext_content_from_game_dirs.GetValue()) {
+    } else if (!stop_requested.load() && Settings::values.ext_content_from_game_dirs.GetValue()) {
         if (type == FileType::NUP || type == FileType::NSP || type == FileType::NSZ ||
             type == FileType::XCI || type == FileType::XCZ) {
             const ManualContentProvider::ScanObserver observer{
@@ -798,6 +811,9 @@ void GameListWorker::ScanManualContent(const QString& path, Scan::File& cached) 
 
 bool GameListWorker::RestoreManualContent(const QString& path, const Scan::File& cached) {
     using namespace FileSys;
+    if (stop_requested.load()) {
+        return false;
+    }
     if (cached.rebuild_manual) {
         return false;
     }
@@ -829,6 +845,9 @@ bool GameListWorker::RestoreManualContent(const QString& path, const Scan::File&
         tickets.push_back(std::move(slice));
     }
 
+    if (stop_requested.load()) {
+        return false;
+    }
     auto& keys = Core::Crypto::KeyManager::Instance();
     for (const auto& ticket : tickets) {
         keys.AddTicket(Core::Crypto::Ticket::Read(ticket));
@@ -1021,7 +1040,7 @@ void GameListWorker::PublishRows(const Scan::Cache& cache, bool reset) {
             game_dir, i, source.directories.value(source.path).present,
             InstalledType(source.path).value_or(GameListItemType::CustomDir));
         const auto publish = [&](const Scan::Row& row) {
-            folder.rows.push_back(std::make_unique<PendingRow>(MakeGameListEntry(row, play_time_manager)));
+            folder.rows.push_back(std::make_unique<PendingRow>(MakeGameListEntry(row, *play_time_manager)));
         };
         for (const auto& row : source.installed_rows) {
             if (stop_requested) {
@@ -1119,7 +1138,11 @@ void GameListWorker::run() {
     std::size_t parsed{};
     std::size_t reused{};
     std::size_t manual_parsed{};
-    provider->ClearAllEntries();
+    // A stopped (detached) worker must not clear entries a boot that proceeded
+    // without it has since registered.
+    if (!stopped()) {
+        provider->ClearAllEntries();
+    }
     QList<const Scan::Source*> previous_sources;
     QList<QSet<QString>> dirty_files;
     for (auto& source : current.sources) {
@@ -1321,7 +1344,7 @@ void GameListWorker::run() {
         auto staged = std::make_shared<std::vector<std::unique_ptr<PendingRow>>>();
         FileSys::GameListApplicationPaths paths;
         for (const auto& row : rows) {
-            staged->push_back(std::make_unique<PendingRow>(MakeGameListEntry(row, play_time_manager)));
+            staged->push_back(std::make_unique<PendingRow>(MakeGameListEntry(row, *play_time_manager)));
             if (row.can_forward && row.program_id != 0) {
                 paths.try_emplace(row.program_id, row.path.toStdString());
             }

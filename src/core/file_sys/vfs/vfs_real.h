@@ -26,6 +26,7 @@ struct FileReference : public Common::IntrusiveListBaseNode<FileReference> {
     std::string path;
     std::optional<u64> size;
     std::shared_ptr<Common::FS::IOFile> file{};
+    bool opening{}; ///< A thread is opening the file with this reference off the list.
     bool pending_close_error{};
     bool detached{};
     bool wrote{};
@@ -85,7 +86,8 @@ private:
 
 private:
     friend class RealVfsFile;
-    void RefreshReferenceLocked(FileReference& reference, OpenMode perms);
+    std::shared_ptr<Common::FS::IOFile> RefreshReference(std::unique_lock<std::mutex>& lk,
+                                                         FileReference& reference, OpenMode perms);
     void DropReference(FileReference& reference);
 
 private:
@@ -94,7 +96,8 @@ private:
                                   OpenMode perms = OpenMode::Read);
 
 private:
-    VirtualFile OpenFileLocked(const std::string& path, std::optional<u64> size, OpenMode perms);
+    VirtualFile OpenFileLocked(const std::string& path, std::optional<u64> size, OpenMode perms,
+                               bool exists_checked = false);
     bool RenameFileLocked(std::unique_lock<std::mutex>& lk, const std::string& old_path,
                           const std::string& new_path);
     Result DeleteFileWithResult(std::string_view path);

@@ -42,7 +42,7 @@ public:
 
     explicit GameListModel(std::shared_ptr<FileSys::VfsFilesystem> vfs_,
                            FileSys::ManualContentProvider* provider_,
-                           const PlayTime::PlayTimeManager& play_time_manager_,
+                           std::shared_ptr<PlayTime::PlayTimeManager> play_time_manager_,
                            Core::System& system_, QObject* parent = nullptr);
     ~GameListModel() override;
 
@@ -71,6 +71,14 @@ public:
         return scan_enabled;
     }
 
+    /// Stops scanning without waiting for the worker: it is disconnected from this model, asked
+    /// to stop, and deletes itself when it returns. For callers that must not block (the boot
+    /// failsafe), since a scan blocked in a filesystem call cannot answer a synchronous stop.
+    void DetachWorker();
+    bool HasDetachedWorker() const {
+        return detached_worker_running;
+    }
+
     bool IsEmpty() const;
 
     void ToggleFavorite(u64 program_id);
@@ -89,6 +97,7 @@ signals:
     /// Rows were added to a library already shown while the scan reads the rest.
     void RowsAdded();
     void PopulatingCompleted();
+    void DetachedWorkerFinished();
     void PopulatingStarted();
     void SaveConfig();
 
@@ -117,6 +126,7 @@ private:
     std::vector<std::unique_ptr<GameListDir>> flat_dirs;
     bool scan_enabled = true;
     bool scan_in_progress = false;
+    bool detached_worker_running = false;
     bool content_ready = false;
     bool scan_rows_shown = false;
     bool showing_snapshot = false;
@@ -127,7 +137,7 @@ private:
 
     std::shared_ptr<FileSys::VfsFilesystem> vfs;
     FileSys::ManualContentProvider* provider;
-    const PlayTime::PlayTimeManager& play_time_manager;
+    std::shared_ptr<PlayTime::PlayTimeManager> play_time_manager;
     Core::System& system;
 
     std::unique_ptr<GameListWorker> current_worker;

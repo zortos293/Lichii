@@ -49,7 +49,7 @@ public:
     explicit GameListWorker(std::shared_ptr<FileSys::VfsFilesystem> vfs_,
                             FileSys::ManualContentProvider* provider_,
                             QVector<UISettings::GameDir>& game_dirs_,
-                            const PlayTime::PlayTimeManager& play_time_manager_,
+                            std::shared_ptr<PlayTime::PlayTimeManager> play_time_manager_,
                             Core::System& system_, QStringList changed_paths = {},
                             bool publish_snapshot = true);
     ~GameListWorker() override;
@@ -59,6 +59,15 @@ public:
 
     /// Requests the worker to stop and blocks until processing has finished.
     void Stop();
+
+    /// Requests the worker to stop without waiting for it. Returns false when a stop was already
+    /// requested. A worker blocked in a filesystem call only sees the request between calls, so a
+    /// caller that must not block (the boot failsafe) uses this and waits for it elsewhere.
+    bool RequestStop();
+
+    /// Blocks until run() has returned. Detaching callers wait on a worker thread so the worker
+    /// stays alive through its own final accesses.
+    void WaitForFinished();
 
 public:
     /**
@@ -88,7 +97,7 @@ private:
     std::shared_ptr<FileSys::VfsFilesystem> vfs;
     FileSys::ManualContentProvider* provider;
     QVector<UISettings::GameDir> game_dirs;
-    const PlayTime::PlayTimeManager& play_time_manager;
+    std::shared_ptr<PlayTime::PlayTimeManager> play_time_manager;
     QStringList changed_paths;
     bool publish_snapshot;
 

@@ -77,7 +77,7 @@ class GameList : public QWidget {
 public:
     explicit GameList(std::shared_ptr<FileSys::VfsFilesystem> vfs_,
                       FileSys::ManualContentProvider* provider_,
-                      PlayTime::PlayTimeManager& play_time_manager_, Core::System& system_,
+                      std::shared_ptr<PlayTime::PlayTimeManager> play_time_manager_, Core::System& system_,
                       MainWindow* parent = nullptr);
     ~GameList() override;
 
@@ -99,6 +99,9 @@ public:
     void PopulateAsync(QVector<UISettings::GameDir>& game_dirs);
     void SetScanEnabled(bool enabled, bool stop_worker = true);
     bool IsScanEnabled() const;
+    /// Stops scanning without waiting for a worker that may be blocked in a filesystem call.
+    void DetachWorker();
+    bool HasDetachedWorker() const;
     void SetReportableProgramId(u64 program_id);
     /// The File menu's NAND install action: while it is disabled an install is running.
     void SetInstallAction(QAction* action);
@@ -164,6 +167,8 @@ signals:
     void AddDirectory();
     void ShowList(bool show);
     void PopulatingCompleted();
+    void RowsReady();
+    void DetachedWorkerFinished();
     void SaveConfig();
     void LibraryChanged(const QModelIndex& game, int count);
     void LibrarySortChanged(const QString& column_name);
@@ -221,7 +226,7 @@ private:
     int vertical_scroll_target = 0;
     int horizontal_scroll_target = 0;
 
-    const PlayTime::PlayTimeManager& play_time_manager;
+    std::shared_ptr<PlayTime::PlayTimeManager> play_time_manager;
     Core::System& system;
 
     bool m_isTreeMode = true;

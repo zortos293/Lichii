@@ -242,7 +242,7 @@ void CheckNonBootableNcaFoldersHidden(const QString& root) {
     system.SetContentProvider(std::make_unique<ContentProviderUnion>());
     system.RegisterContentProvider(ContentProviderUnionSlot::FrontendManual, &provider);
     system.GetFileSystemController().CreateFactories(*vfs);
-    PlayTime::PlayTimeManager play_time;
+    auto play_time = std::make_shared<PlayTime::PlayTimeManager>();
     GameListModel model{vfs, &provider, play_time, system};
 
     QEventLoop loop;
@@ -310,7 +310,7 @@ int main(int argc, char** argv) {
     system.SetContentProvider(std::make_unique<ContentProviderUnion>());
     system.RegisterContentProvider(ContentProviderUnionSlot::FrontendManual, &provider);
     system.GetFileSystemController().CreateFactories(*vfs);
-    PlayTime::PlayTimeManager play_time;
+    auto play_time = std::make_shared<PlayTime::PlayTimeManager>();
     GameListModel model{vfs, &provider, play_time, system};
 
     struct Batch {
