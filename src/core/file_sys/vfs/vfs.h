@@ -38,6 +38,9 @@ enum class VfsEntryType {
     Directory,
 };
 
+// An archive entry name must be a single component, independent of host separators.
+bool IsArchivePathComponent(std::string_view name);
+
 // A class representing an abstract filesystem. A default implementation given the root VirtualDir
 // is provided for convenience, but if the Vfs implementation has any additional state or
 // functionality, they will need to override.
@@ -77,6 +80,10 @@ public:
     virtual VirtualDir OpenDirectory(std::string_view path, OpenMode perms);
     // Creates a new, empty directory at path
     virtual VirtualDir CreateDirectory(std::string_view path, OpenMode perms);
+    // Creates an extraction destination below a trusted base. CreateFile and CreateSubdirectory
+    // on the returned tree refuse existing redirects. The caller owns the output tree while copying.
+    virtual VirtualDir CreateExtractionDirectory(std::string_view base_path,
+                                                 std::string_view relative_path);
     // Copies the directory from old_path to new_path, returning the new directory on success and
     // nullptr on failure.
     virtual VirtualDir CopyDirectory(std::string_view old_path, std::string_view new_path);

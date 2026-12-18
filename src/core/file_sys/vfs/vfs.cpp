@@ -13,6 +13,12 @@
 
 namespace FileSys {
 
+bool IsArchivePathComponent(std::string_view name) {
+    return !name.empty() && name != "." && name != ".." &&
+           name.find_first_of("/\\:") == std::string_view::npos &&
+           name.find('\0') == std::string_view::npos;
+}
+
 VfsFilesystem::VfsFilesystem(VirtualDir root_) : root(std::move(root_)) {}
 
 VfsFilesystem::~VfsFilesystem() = default;
@@ -104,6 +110,10 @@ VirtualDir VfsFilesystem::OpenDirectory(std::string_view path_, OpenMode perms) 
 VirtualDir VfsFilesystem::CreateDirectory(std::string_view path_, OpenMode perms) {
     const auto path = Common::FS::SanitizePath(path_);
     return root->CreateDirectoryRelative(path);
+}
+
+VirtualDir VfsFilesystem::CreateExtractionDirectory(std::string_view, std::string_view) {
+    return nullptr;
 }
 
 VirtualDir VfsFilesystem::CopyDirectory(std::string_view old_path_, std::string_view new_path_) {
