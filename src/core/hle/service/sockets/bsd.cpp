@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -44,6 +45,9 @@
 #include "core/internal_network/socket_proxy.h"
 #include "core/internal_network/sockets.h"
 #include "core/memory.h"
+#include "core/memory.h"
+#include "core/savestate/host_capture.h"
+#include "core/savestate/manager.h"
 #include "network/network.h"
 #include <common/settings.h>
 
@@ -587,6 +591,86 @@ public:
         return true;
     }
 
+    std::vector<u8> RestartablePoll(HLERequestContext& ctx) {
+        if (ctx.GetCommand() != 6) {
+            return {};
+        }
+        std::scoped_lock lock{mutex};
+        const auto& request = requests.at(&ctx).request;
+        if (request.pollfds.empty() || request.deadline != SelectClock::time_point::max()) {
+            return {};
+        }
+        const auto words = ctx.RequestWords();
+        const auto args = ctx.ReadBuffer();
+        const size_t size = request.pollfds.size() * sizeof(PollFD);
+        if (args.size() < size || std::memcmp(args.data(), request.pollfds.data(), size) != 0) {
+            return {};
+        }
+        auto& caller = ctx.GetThread();
+        std::vector<u8> bytes(words.size_bytes() + size);
+        if (!caller.GetOwnerProcess()->GetMemory().ReadBlockUnsafe(
+                caller.GetTlsAddress(), bytes.data(), words.size_bytes()) ||
+            std::memcmp(bytes.data(), words.data(), words.size_bytes()) != 0) {
+            return {};
+        }
+        std::memcpy(bytes.data() + words.size_bytes(), args.data(), size);
+        return bytes;
+    }
+
+    void RearmPoll(HLERequestContext& ctx) {
+        std::scoped_lock lock{mutex};
+        auto& deferred = requests.at(&ctx);
+        deferred.armed = true;
+        deferred.wait.recheck = SelectClock::time_point::min();
+        Wake();
+    }
+
+    void Capture(Core::SaveState::HostCapture& capture, HLERequestContext& ctx) {
+        std::scoped_lock lock{mutex};
+        auto& deferred = requests.at(&ctx);
+        auto& request = deferred.request;
+        capture.RequireSame("select sets", request.fd_sets);
+        std::vector<std::pair<s32, u16>> polls;
+        for (const auto& poll : request.pollfds) {
+            polls.emplace_back(poll.fd, static_cast<u16>(poll.events));
+        }
+        capture.RequireSame("poll descriptors", polls);
+        capture.Copy(request.messages_done, request.message_offset, request.reply);
+        // A read or write must still fail if its descriptor closed before the save.
+        // A matching request needs the generation of the newly installed table.
+        for (auto& entry : deferred.wait.entries) {
+            if (!entry.generation) {
+                continue;
+            }
+            std::scoped_lock table_lock{file_descriptors_mutex};
+            const u64 current = file_descriptor_generations[entry.fd];
+            capture.State([&] { return u8{current == *entry.generation}; }, [&](u8 open) {
+                request.file_descriptor_generation = open ? current : current - 1;
+                entry.generation = request.file_descriptor_generation;
+            });
+        }
+        using namespace std::chrono;
+        capture.State(
+            [&]() -> s64 {
+                if (request.deadline == SelectClock::time_point::max()) {
+                    return -1;
+                }
+                const auto left = duration_cast<microseconds>(request.deadline - SelectClock::now());
+                return (std::max)(s64{}, static_cast<s64>(left.count()));
+            },
+            [&](s64 remaining) {
+                constexpr auto limit = seconds{(std::numeric_limits<s32>::max)()} + seconds{1};
+                request.deadline = remaining < 0 || microseconds{remaining} >= limit
+                                       ? SelectClock::time_point::max()
+                                       : SelectClock::now() + microseconds{remaining};
+                // Recheck even a wait that signalled just before the load.
+                // The notifier cannot signal the kernel until the gate opens.
+                deferred.armed = true;
+                deferred.wait.recheck = SelectClock::time_point::min();
+                Wake();
+            });
+    }
+
     /// Forgets the deferred request of a context the server manager retires, as its client closed
     /// the session.
     void Cancel(const HLERequestContext& ctx) {
@@ -680,6 +764,13 @@ private:
             });
     }
 
+    /// Has the server retry its deferred requests. Not while a save state stop holds the
+    /// machine: the signal changes kernel state.
+    void SignalDeferral() {
+        const auto work = kernel.System().SaveStates().Gate().Work();
+        deferral_event->Signal(kernel);
+    }
+
     void Run() {
         // How long to wait after a failed host poll before the next.
         constexpr auto failure_backoff = std::chrono::milliseconds{50};
@@ -731,7 +822,7 @@ private:
             if (retry) {
                 polled_sockets.clear();
                 lock.unlock();
-                deferral_event->Signal(kernel);
+                SignalDeferral();
                 lock.lock();
                 continue;
             }
@@ -793,7 +884,7 @@ private:
             if (retry || failed) {
                 lock.unlock();
                 if (retry) {
-                    deferral_event->Signal(kernel);
+                    SignalDeferral();
                 }
                 if (failed) {
                     std::this_thread::sleep_for(failure_backoff);
@@ -993,7 +1084,7 @@ void BSD_USA::SocketExempt(HLERequestContext& ctx) {
 
     auto [fd, bsd_errno] = SocketImpl(Domain(domain), Type(type), Protocol(protocol));
     if (bsd_errno == Errno::SUCCESS) {
-        bsd_errno = ShutdownImpl(fd, 0);
+        bsd_errno = ShutdownImpl(CopyDescriptor(fd), 0);
     }
 
     IPC::ResponseBuilder rb{ctx, 4};
@@ -1272,7 +1363,11 @@ void BSD_USA::SetSockOpt(HLERequestContext& ctx) {
     LOG_DEBUG(Service, "called. fd={} level={} optname={:#x} optlen={}", fd, level,
               static_cast<u32>(optname), optval.size());
 
-    const Errno bsd_errno = SetSockOptImpl(fd, level, optname, optval);
+    const auto descriptor = CopyDescriptor(fd);
+    const Errno bsd_errno = SetSockOptImpl(descriptor, level, optname, optval);
+    if (bsd_errno == Errno::SUCCESS && descriptor && descriptor->socket) {
+        MarkSetUp(descriptor->socket);
+    }
     TraceCall(ctx, TracedCall::SetSockOpt,
               "SetSockOpt(fd {}, level {:#x}, {:#x}, {} bytes) -> errno {}", fd, level,
               static_cast<u32>(optname), optval.size(), static_cast<u32>(bsd_errno));
@@ -1287,7 +1382,13 @@ void BSD_USA::Shutdown(HLERequestContext& ctx) {
 
     LOG_DEBUG(Service, "called. fd={} how={}", fd, how);
 
-    BuildErrnoResponse(ctx, ShutdownImpl(fd, how));
+    const auto descriptor = CopyDescriptor(fd);
+    const Errno bsd_errno = ShutdownImpl(descriptor, how);
+    // Also a failed shutdown: on Linux it can still shut the socket's sending side.
+    if (descriptor && descriptor->socket) {
+        MarkSetUp(descriptor->socket);
+    }
+    BuildErrnoResponse(ctx, bsd_errno);
 }
 
 void BSD_USA::Recv(HLERequestContext& ctx) {
@@ -1827,6 +1928,7 @@ std::pair<s32, Errno> BSD_USA::SocketImpl(Domain domain, Type type, Protocol pro
 
     // A loopback-only socket is a host one even in a room: room TCP is only stubbed.
     std::shared_ptr<Network::SocketBase> socket;
+    bool proxy = false;
     auto room_member = Network::GetRoomMember().lock();
     if (!LoopbackOnly(IsConnectionBased(type)) && room_member && room_member->IsConnected() &&
         !Network::IsDirectLanActive()) {
@@ -1837,6 +1939,7 @@ std::pair<s32, Errno> BSD_USA::SocketImpl(Domain domain, Type type, Protocol pro
             return {-1, Errno::AFNOSUPPORT};
         }
         socket = std::make_shared<Network::ProxySocket>();
+        proxy = true;
     } else {
         auto host_socket = std::make_shared<Network::Socket>();
         host_socket->EnableNextendoTracking();
@@ -1863,6 +1966,10 @@ std::pair<s32, Errno> BSD_USA::SocketImpl(Domain domain, Type type, Protocol pro
         .socket = std::move(socket),
         .is_connection_based = IsConnectionBased(type),
         .domain = domain,
+        .type = type,
+        .protocol = protocol,
+        .proxy = proxy,
+        .host_failed = init_errno != Network::Errno::SUCCESS,
     };
 
     LOG_INFO(Service, "New socket fd={}", fd);
@@ -2457,8 +2564,8 @@ Errno BSD_USA::GetSockOptImpl(s32 fd, u32 level, OptName optname, std::vector<u8
     }
 }
 
-Errno BSD_USA::SetSockOptImpl(s32 fd, u32 level, OptName optname, std::span<const u8> optval) {
-    const auto descriptor = CopyDescriptor(fd);
+Errno BSD_USA::SetSockOptImpl(const std::optional<FileDescriptor>& descriptor, u32 level,
+                              OptName optname, std::span<const u8> optval) {
     if (!descriptor) {
         return Errno::BADF;
     }
@@ -2584,8 +2691,7 @@ void BSD_USA::StoreSockOpt(const std::shared_ptr<Network::SocketBase>& socket, u
     }
 }
 
-Errno BSD_USA::ShutdownImpl(s32 fd, s32 how) {
-    const auto descriptor = CopyDescriptor(fd);
+Errno BSD_USA::ShutdownImpl(const std::optional<FileDescriptor>& descriptor, s32 how) {
     if (!descriptor) {
         return Errno::BADF;
     }
@@ -3150,6 +3256,184 @@ std::optional<std::pair<s32, Errno>> BSD_USA::WriteImpl(HLERequestContext& ctx, 
     return Translate(descriptor->socket->Send(message, 0));
 }
 
+struct BSD_USA::SavedDescriptor {
+    static constexpr bool plain_data = true; ///< Common::SaveState::IsPlainData
+    u64 counter;   ///< Of an eventfd
+    s32 fd;
+    s32 group;     ///< The first descriptor that shares its socket or its eventfd
+    s32 flags;     ///< Of a socket descriptor, or the status flags of an eventfd
+    u32 domain;    ///< Of a socket, as the next ones
+    u32 type;
+    u32 protocol;
+    u32 receive_timeout;
+    u32 send_timeout;
+    u8 is_event_fd;
+    u8 semaphore;  ///< Of an eventfd
+    u8 is_connection_based;
+    std::array<u8, 5> padding;
+};
+
+std::optional<std::string> BSD_USA::DescriptorsNotKept() {
+    std::scoped_lock lock{file_descriptors_mutex};
+    for (size_t fd = 0; fd < file_descriptors.size(); ++fd) {
+        const std::optional<FileDescriptor>& descriptor = file_descriptors[fd];
+        if (!descriptor || !descriptor->socket) {
+            continue;
+        }
+        // A duplicate shares the host socket's blocking mode, which each descriptor sets.
+        const bool duplicated = std::ranges::any_of(file_descriptors, [&](const auto& other) {
+            return other && std::addressof(*other) != std::addressof(*descriptor) &&
+                   other->socket == descriptor->socket;
+        });
+        bool idle = !descriptor->proxy && !descriptor->host_failed && !duplicated &&
+                    !descriptor->socket_closed && !descriptor->set_up &&
+                    !descriptor->stored_options && descriptor->type != Type::Unspecified;
+        if (idle) {
+            const auto [address, bind_error] = descriptor->socket->GetSockName();
+            idle = bind_error != Network::Errno::SUCCESS || address.portno == 0;
+        }
+        if (idle) {
+            idle = descriptor->socket->GetPeerName().second != Network::Errno::SUCCESS;
+        }
+        if (!idle) {
+            return fmt::format("socket {} is active or configured", fd);
+        }
+    }
+    return std::nullopt;
+}
+
+void BSD_USA::MarkSetUp(const std::shared_ptr<Network::SocketBase>& socket) {
+    std::scoped_lock lock{file_descriptors_mutex};
+    for (std::optional<FileDescriptor>& descriptor : file_descriptors) {
+        if (descriptor && descriptor->socket == socket) {
+            descriptor->set_up = true;
+        }
+    }
+}
+
+std::vector<BSD_USA::SavedDescriptor> BSD_USA::SaveDescriptors() {
+    static_assert(sizeof(SavedDescriptor) == 48, "no padding in a saved descriptor");
+    std::vector<SavedDescriptor> saved;
+    std::scoped_lock lock{file_descriptors_mutex};
+    for (size_t fd = 0; fd < file_descriptors.size(); ++fd) {
+        const std::optional<FileDescriptor>& descriptor = file_descriptors[fd];
+        if (!descriptor) {
+            continue;
+        }
+        SavedDescriptor entry{};
+        entry.fd = static_cast<s32>(fd);
+        entry.group = entry.fd;
+        for (size_t other = 0; other < fd; ++other) {
+            const std::optional<FileDescriptor>& before = file_descriptors[other];
+            if (before && ((descriptor->event_fd && before->event_fd == descriptor->event_fd) ||
+                           (descriptor->socket && before->socket == descriptor->socket))) {
+                entry.group = static_cast<s32>(other);
+                break;
+            }
+        }
+        if (descriptor->event_fd) {
+            EventFdState& state = *descriptor->event_fd;
+            std::scoped_lock state_lock{state.mutex};
+            entry.is_event_fd = 1;
+            entry.counter = state.counter;
+            entry.semaphore = state.semaphore ? 1 : 0;
+            entry.flags = state.status_flags.load(std::memory_order_relaxed);
+        } else {
+            entry.flags = descriptor->flags;
+            entry.domain = static_cast<u32>(descriptor->domain);
+            entry.type = static_cast<u32>(descriptor->type);
+            entry.protocol = static_cast<u32>(descriptor->protocol);
+            entry.receive_timeout = descriptor->receive_timeout;
+            entry.send_timeout = descriptor->send_timeout;
+            entry.is_connection_based = descriptor->is_connection_based ? 1 : 0;
+        }
+        saved.push_back(entry);
+    }
+    return saved;
+}
+
+std::function<void()> BSD_USA::PrepareDescriptors(const std::vector<SavedDescriptor>& saved) {
+    auto table = std::make_shared<decltype(file_descriptors)>();
+    auto& next = *table;
+    // The saved ones, as new host objects. A duplicate shares the object of its group.
+    for (const SavedDescriptor& entry : saved) {
+        if (entry.fd < 0 || static_cast<size_t>(entry.fd) >= next.size() || next[entry.fd]) {
+            throw std::runtime_error("Save state has an invalid socket descriptor");
+        }
+        FileDescriptor descriptor;
+        if (entry.group != entry.fd) {
+            if (entry.group < 0 || entry.group >= entry.fd || !next[entry.group] ||
+                !next[entry.group]->event_fd || !entry.is_event_fd) {
+                throw std::runtime_error("Save state has an invalid eventfd group");
+            }
+            descriptor = *next[entry.group];
+        } else if (entry.is_event_fd != 0) {
+            auto state = std::make_shared<EventFdState>();
+            state->counter = entry.counter;
+            state->semaphore = entry.semaphore != 0;
+            state->status_flags.store(entry.flags, std::memory_order_relaxed);
+            descriptor.event_fd = std::move(state);
+        } else {
+            auto socket = std::make_shared<Network::Socket>();
+            socket->EnableNextendoTracking();
+            const Network::Errno made =
+                socket->Initialize(Translate(static_cast<Domain>(entry.domain)),
+                                   Translate(static_cast<Type>(entry.type)),
+                                   Translate(static_cast<Protocol>(entry.protocol)));
+            if (made != Network::Errno::SUCCESS) {
+                throw std::runtime_error(fmt::format("Cannot restore socket {} ({})", entry.fd,
+                                                     static_cast<int>(made)));
+            }
+            if ((static_cast<u32>(entry.flags) & Network::FLAG_O_NONBLOCK) != 0 &&
+                socket->SetNonBlock(true) != Network::Errno::SUCCESS) {
+                throw std::runtime_error(fmt::format("Cannot make socket {} nonblocking", entry.fd));
+            }
+            descriptor.socket = std::move(socket);
+        }
+        if (!descriptor.event_fd) {
+            descriptor.flags = entry.flags;
+            descriptor.domain = static_cast<Domain>(entry.domain);
+            descriptor.type = static_cast<Type>(entry.type);
+            descriptor.protocol = static_cast<Protocol>(entry.protocol);
+            descriptor.receive_timeout = entry.receive_timeout;
+            descriptor.send_timeout = entry.send_timeout;
+            descriptor.is_connection_based = entry.is_connection_based != 0;
+        }
+        next[entry.fd] = std::move(descriptor);
+    }
+
+    // Publish the table only after all host sockets are ready. A notifier poll can still
+    // hold the old sockets until it returns.
+    return [table = std::move(table)] {
+        std::scoped_lock lock{file_descriptors_mutex};
+        file_descriptors.swap(*table);
+        for (size_t fd = 0; fd < table->size(); ++fd) {
+            ++file_descriptor_generations[fd];
+            const auto& old = (*table)[fd];
+            if (old && old->event_fd) {
+                old->event_fd->DescriptorClosed();
+                old->event_fd->Close();
+            }
+        }
+    };
+}
+
+std::vector<u8> BSD_USA::RestartablePoll(HLERequestContext& ctx) {
+    return select_notifier->RestartablePoll(ctx);
+}
+
+void BSD_USA::RearmPoll(HLERequestContext& ctx) {
+    select_notifier->RearmPoll(ctx);
+}
+
+void BSD_USA::CaptureDeferred(Core::SaveState::HostCapture& capture, HLERequestContext& ctx) {
+    select_notifier->Capture(capture, ctx);
+}
+
+void BSD_USA::CaptureDescriptors(Core::SaveState::HostCapture& capture) {
+    capture.PreparedState(SaveDescriptors, PrepareDescriptors);
+}
+
 std::pair<s32, Errno> BSD_USA::EventFdImpl(u64 initval, u32 flags) {
     if (initval > EventFdState::MAX_COUNTER) {
         return {-1, Errno::INVAL};
@@ -3480,6 +3764,22 @@ BSD_USA::~BSD_USA() {
         room_member->Unbind(proxy_packet_received);
     }
     proxy_packet_received.reset();
+    // The last bsd service of the game: its descriptors go with it, so that the next game
+    // starts with none.
+    decltype(file_descriptors) closed;
+    {
+        std::scoped_lock table_lock{file_descriptors_mutex};
+        closed = std::move(file_descriptors);
+        file_descriptors = {};
+        for (u64& generation : file_descriptor_generations) {
+            ++generation;
+        }
+    }
+    for (std::optional<FileDescriptor>& descriptor : closed) {
+        if (descriptor && descriptor->event_fd) {
+            descriptor->event_fd->Close();
+        }
+    }
 }
 
 std::unique_lock<std::mutex> BSD_USA::LockService() noexcept {

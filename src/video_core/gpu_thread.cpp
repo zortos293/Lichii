@@ -216,7 +216,10 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                                 VideoCommon::GpuSplit::FastDrawNeutral,
                                 VideoCommon::GpuSplit::Writes::Caches);
                 } else if (auto* run = std::get_if<RunCommand>(&next.data)) {
-                    if (run->before_later_reads) {
+                    if (run->on_front) {
+                        // RunAtBoundary checks the texture queue before it drains the back.
+                        run->func();
+                    } else if (run->before_later_reads) {
                         // GPU memory maps unmap caches (UnmapMemory downloads): the back's state.
                         split.DeferFunction(std::move(run->func));
                         split.Drain(VideoCommon::DrainSite::Map);
@@ -290,8 +293,20 @@ void ThreadManager::TickGPU(bool is_async) {
     PushCommand(GPUTickCommand(), false, is_async);
 }
 
-void ThreadManager::Run(std::function<void()>&& func, bool is_async, bool before_later_reads) {
-    PushCommand(RunCommand{std::move(func), before_later_reads}, false, is_async);
+bool ThreadManager::TryRunAtBoundary(std::function<void()>&& func) {
+    std::unique_lock lock{state.write_lock, std::try_to_lock};
+    if (!lock || !state.queue.TryEmplace(RunCommand{std::move(func), false, true},
+                                         state.last_fence + 1, false)) {
+        return false;
+    }
+    ++state.last_fence;
+    Tegra::Nx2PendingWake::Get().Notify();
+    return true;
+}
+
+void ThreadManager::Run(std::function<void()>&& func, bool is_async, bool before_later_reads,
+                        bool on_front) {
+    PushCommand(RunCommand{std::move(func), before_later_reads, on_front}, false, is_async);
 }
 
 void ThreadManager::InvalidateRegion(DAddr addr, u64 size) {

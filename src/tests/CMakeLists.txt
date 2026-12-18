@@ -7,6 +7,14 @@ add_executable(tests
     common/addon_config.cpp
     common/atomic_ref.cpp
     common/thread_worker.cpp
+    common/savestate.cpp
+    common/savestate_maps.cpp
+    common/savestate_pack.cpp
+    common/savestate_pointers.cpp
+    common/savestate_prefill.cpp
+    common/savestate_progress.cpp
+    common/savestate_store.cpp
+    lichii/save_state_actions.cpp
     lichii/vibration_strengths.cpp
     core/guest_ns_to_host_ns.cpp
     lichii_cmd/display_target.cpp
@@ -52,6 +60,17 @@ add_executable(tests
     core/nx2_streamplay.cpp
     core/nx2_gpu_only_regions.cpp
     core/nx2_decoder_image_pool.cpp
+    core/savestate_capture.cpp
+    core/savestate_packed_entries.h
+    core/savestate_census.cpp
+    core/savestate_census.h
+    core/savestate_domain_rebuild.cpp
+    core/savestate_gate.cpp
+    core/savestate_kernel_image.cpp
+    core/savestate_prefill_policy.cpp
+    core/savestate_stop.cpp
+    core/savestate_threads.cpp
+    core/savestate_timers.cpp
     core/nx2_hdr_notifications.cpp
     core/nx2_video_ready.cpp
     core/general_channel.cpp
@@ -86,6 +105,7 @@ add_executable(tests
     common/restore_eden_path.cpp
     common/dkb_cpu_trace.cpp
     common/dkb_frame_trace.cpp
+    audio_core/limiter_state.cpp
     audio_core/nx2_sysmix.cpp
     audio_core/nx2_input_service.cpp
     audio_core/audio_in.cpp
@@ -218,6 +238,7 @@ add_executable(tests
     video_core/query_flush_race.cpp
     video_core/query_prefix_scan.cpp
     video_core/query_stream.cpp
+    video_core/savestate_samples.cpp
     video_core/pipeline_optimization.cpp
     video_core/spirv_atomic_retry.cpp
     video_core/spirv_storage_alignment.cpp
@@ -374,6 +395,7 @@ add_executable(tests
     core/priority_queue.cpp
     core/internal_network/network.cpp
     core/bsd_sockopt_ipc.cpp
+    core/bsd_savestate.cpp
     core/bsd_ipv6_ipc.cpp
     core/bsd_airplane_loopback_ipc.cpp
     core/bsd_nosf_nomem_ipc.cpp
@@ -527,6 +549,10 @@ else()
     add_test(NAME tests COMMAND tests)
 endif()
 
+# A broken cancellation can block the store waiter. Bound this case separately.
+add_test(NAME prefill_cancel COMMAND tests "[.prefill-cancel]")
+set_tests_properties(prefill_cancel PROPERTIES TIMEOUT 15)
+
 # The query prefix scans built with QUERY_SCAN_CHECK_BOUNDS, which count out-of-range indices.
 set(QUERY_SCAN_SHADER_DIR ${CMAKE_CURRENT_BINARY_DIR}/query_scan_shaders)
 set(QUERY_SCAN_HOST_SHADERS ${PROJECT_SOURCE_DIR}/src/video_core/host_shaders)
@@ -587,6 +613,13 @@ if ((HAS_NCE AND LINUX) OR HAS_HYPERVISOR)
         arm_cpu_guest_dynarmic arm_cpu_guest_${native_backend}_fault
         arm_cpu_guest_${native_backend}_permission_fault
         PROPERTIES LABELS arm_cpu_guest RESOURCE_LOCK arm_cpu_guest TIMEOUT 35)
+endif()
+
+if (ENABLE_QT)
+    add_executable(save_state_hotkey_tests lichii/save_state_hotkeys.cpp)
+    target_link_libraries(save_state_hotkey_tests PRIVATE qt_common common frontend_common
+        Qt6::Widgets Catch2::Catch2WithMain ${PLATFORM_LIBRARIES})
+    add_test(NAME save_state_hotkey_tests COMMAND save_state_hotkey_tests)
 endif()
 
 add_executable(profile_migration_tests

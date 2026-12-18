@@ -9,6 +9,7 @@
 #include <atomic>
 #include <bit>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <source_location>
@@ -21,6 +22,10 @@
 #include "common/scratch_buffer.h"
 #include "common/thread_worker.h"
 #include "common/sparse_large_vector.h"
+
+namespace Core::SaveState {
+class HostCapture;
+}
 
 namespace Core {
 
@@ -60,6 +65,12 @@ public:
     /// Only while the host is short of RAM (Common::IsHostLowOnMemory).
     void HintCold(DAddr address, size_t size);
 
+    /// A save state: the device address allocator and the pages that KeepWrites keeps. The
+    /// mappings are not in it. A load puts them back with Unmap and Map (Maps), and it calls
+    /// ClearKeptPages before: Map writes a kept page into the memory that it maps.
+    void CaptureHostState(Core::SaveState::HostCapture& capture);
+    void ClearKeptPages();
+
     DAddr Allocate(size_t size);
     void AllocateFixed(DAddr start, size_t size);
     void Free(DAddr start, size_t size);
@@ -82,6 +93,26 @@ public:
     void TrackContinuity(DAddr address, VAddr virtual_address, size_t size, Asid asid) {
         std::scoped_lock lk(mapping_guard);
         TrackContinuityImpl(address, virtual_address, size, asid);
+    }
+
+    /// A mapping that is in force: what Map got, less what Unmap or a later Map took away. A
+    /// save state lists the mappings with it (the page tables answer per address only), to make
+    /// the device maps those of the save again at a load.
+    struct MapRecord {
+        DAddr address;
+        VAddr virtual_address;
+        size_t size;
+        size_t asid;
+        bool track;
+    };
+    [[nodiscard]] std::vector<MapRecord> Maps() {
+        std::scoped_lock lk(mapping_guard);
+        std::vector<MapRecord> records;
+        records.reserve(map_log.size());
+        for (const auto& [address, record] : map_log) {
+            records.push_back(record);
+        }
+        return records;
     }
 
     /// Changes whenever Map or Unmap ran: host pointers GetPointer returned before are only good
@@ -151,6 +182,11 @@ public:
     Asid RegisterProcess(Memory::Memory* memory);
     void UnregisterProcess(Asid id);
 
+    /// The service gate holds process registrations fixed at a save state stop.
+    [[nodiscard]] const Memory::Memory* RegisteredProcessAtStop(Asid asid) const {
+        return asid.id < registered_processes.size() ? registered_processes[asid.id] : nullptr;
+    }
+
     /// Snapshot for unmapped-read reports: the process this device page was last mapped under
     /// (Asid.id + 1, or 0 when no mapping was recorded). Lock-free and diagnostic-only: a stale
     /// view would only change a log line.
@@ -165,6 +201,9 @@ public:
     }
 
     void UpdatePagesCachedCount(DAddr addr, size_t size, s32 delta);
+
+    /// At a stopped load, after the last old cache owner and before any map change.
+    void ReleaseCachedPagesForLoad();
 
     /// Whether every page of [addr, addr + size) is cached: guest CPU writes to it reach the
     /// rasterizer (Core::Memory's write paths) instead of landing unseen.
@@ -346,6 +385,9 @@ private:
     std::unique_ptr<CachedPages> cached_pages;
     Common::RangeMutex counter_guard;
     std::mutex mapping_guard;
+    /// The mappings in force, by device address (Maps). Needs mapping_guard.
+    std::map<DAddr, MapRecord> map_log;
+    void EraseMapLog(DAddr address, size_t size);
     std::atomic<u32> deferred_cached_updates{};
 
     /// Taken before mapping_guard. The pages KeepWrites keeps, by device page; null reads zero.

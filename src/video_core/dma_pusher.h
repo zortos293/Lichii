@@ -9,6 +9,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -35,6 +36,7 @@ struct ChannelState;
 
 class GPU;
 class MemoryManager;
+struct WaitingState;
 
 enum class SubmissionMode : u32 {
     IncreasingOld = 0,
@@ -216,6 +218,29 @@ public:
         return puller.HasPendingAcquire() || pending_list_tick.has_value();
     }
     [[nodiscard]] bool CanResumeAcquire();
+    /// What the suspended channel waits for, read without changing anything. GPU thread only.
+    [[nodiscard]] SuspendedChannelView DescribeSuspension();
+
+    /// The state of a channel that waits at a semaphore acquire, as bytes for a save state
+    /// (VideoCore::SaveState, the record StateKind::Pusher): the acquire, the position in
+    /// the queued command lists, each list's entries and prefetch words, and the parked split
+    /// methods. The submit-time copies of the words are not in it: a channel that resumes from an
+    /// acquire reads its later words from guest memory again (Step). Empty when the channel does
+    /// not wait at an acquire. GPU thread only, with the channel held.
+    [[nodiscard]] std::optional<std::vector<u8>> SaveWaitingState() const;
+    /// Puts back a state of SaveWaitingState on a channel with no wait and no queued list (after
+    /// DropWaitingState): the lists read their words from guest memory once the acquire is met.
+    /// False when the bytes do not fit; the channel is then left with no wait. GPU thread only.
+    bool RestoreWaitingState(std::span<const u8> bytes, bool apply = true,
+                             std::shared_ptr<WaitingState>* prepared = nullptr);
+    /// A save state load replaces what the channel waits for: drops the queued lists, the
+    /// position, the pending acquire and its waiter slot, and a list copy wait. Parked split
+    /// methods go too when the channel had something queued or a wait. GPU thread only.
+    void DropWaitingState();
+    /// The channel's place among the suspended channels, in the order the GPU thread runs them
+    /// (Control::Scheduler): a save sets it before SaveWaitingState, a restore sets it, and a load
+    /// suspends the restored channels in that order again.
+    u32 waiting_rank{};
     /// Suspended on the GPU's copy of a command list.
     [[nodiscard]] bool WaitsForListCopy() const {
         return pending_list_tick.has_value();
@@ -230,6 +255,8 @@ public:
 
 private:
     friend struct DmaPusherTestAccess;
+
+    void ApplyWaitingState(WaitingState& state);
 
     static bool IsMemoryWriter(const Engines::EngineInterface& engine, Engines::EngineTypes type,
                                u32 method);
@@ -317,6 +344,12 @@ public:
 
     std::deque<CommandList> dma_pushbuffer; ///< Queue of command lists to be processed
     std::size_t dma_pushbuffer_subindex{};  ///< Index within a command list within the pushbuffer
+
+    // Both fields start at 13 bits. Each increment consumes one word of the count.
+    static bool FitsCommandHeader(u32 method, u32 count) {
+        constexpr u32 max_field = (1U << 13) - 1;
+        return count <= max_field && method <= 2 * max_field - count;
+    }
 
     struct DmaState {
         u32 method;            ///< Current method

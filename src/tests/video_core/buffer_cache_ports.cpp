@@ -20,12 +20,20 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include "common/page_table.h"
+#include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/device_memory.h"
+#include "core/frontend/emu_window.h"
+#include "core/frontend/graphics_context.h"
+#include "core/gpu_dirty_memory_manager.h"
 #include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/memory.h"
+#include "core/savestate/manager.h"
+#include "tests/common/temp_file.h"
 #include "tests/core/system_test_context.h"
+#include "tests/video_core/load_gpu.h"
 #include "shader_recompiler/storage_write_extent.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/buffer_cache/compute_write_grid.h"
@@ -33,7 +41,10 @@
 #include "video_core/buffer_cache/memory_tracker_base.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/gpu.h"
+#include "video_core/gpu_split.h"
+#include "video_core/gpu_trace/state.h"
 #include "video_core/nx2_owed_words.h"
+#include "video_core/renderer_base.h"
 #include "video_core/renderer_null/null_rasterizer.h"
 
 namespace {
@@ -304,6 +315,28 @@ struct OwedRuntime : Runtime {
     bool Nx2Owes(DAddr address, u64 size) const {
         return owed.Overlaps(address, size);
     }
+    size_t Nx2OwedCount() const {
+        return owed.Count();
+    }
+    /// An inline QMD at `address` whose grid word `index` holds a placeholder, and the word that
+    /// its slot holds.
+    void HoldQmdGrid(DAddr address, u32 index, u32 real) {
+        qmd_grids[address][index] = real;
+    }
+    template <typename ReadWord, typename Land>
+    size_t Nx2LandQmdGrids(ReadWord&& read, Land&& land) {
+        const size_t count = qmd_grids.size();
+        for (const auto& [address, grid] : std::exchange(qmd_grids, {})) {
+            for (const auto& [index, real] : grid) {
+                const DAddr word = address + index * sizeof(u32);
+                REQUIRE(land(word, read(word), real));
+            }
+        }
+        return count;
+    }
+    size_t Nx2ForgetQmdGrids() {
+        return std::exchange(qmd_grids, {}).size();
+    }
     void Nx2ForgetOwed(DAddr address, u64 size) {
         std::vector<Word> taken;
         owed.Take(address, size, taken);
@@ -346,6 +379,7 @@ struct OwedRuntime : Runtime {
 
     Tegra::Nx2ListIndirect::OwedWords owed;
     std::map<DAddr, u32> reals;
+    std::map<DAddr, std::map<u32, u32>> qmd_grids;
 };
 
 struct OwedPolicy : Policy {
@@ -722,6 +756,30 @@ public:
     explicit ReadRasterizer(C& cache_) : cache{cache_} {}
 
     std::function<void(DAddr, u64)> on_shader_invalidation;
+    Tests::LoadGpu* load{};
+
+    std::optional<u64> SaveSamplesCounter() override {
+        return samples;
+    }
+    void RestoreSamplesCounter(std::optional<u64> count) override {
+        samples = count;
+    }
+
+    bool WaitFenceWork(std::chrono::milliseconds) override {
+        if (load && load->drain) {
+            load->drain();
+        }
+        return true;
+    }
+    bool CanAdvanceState(bool) override {
+        return !load || !load->can_tick || load->can_tick();
+    }
+    VideoCore::GuestImageStats FlushGuestImages() override {
+        return load && load->flush_images ? load->flush_images() : VideoCore::GuestImageStats{};
+    }
+    VideoCore::GuestImageStats ReloadGuestImages() override {
+        return load && load->drop_images ? load->drop_images() : VideoCore::GuestImageStats{};
+    }
 
     void FinishRead(DAddr addr, u64 size) override {
         cache.FinishReadDownloads(addr, size);
@@ -753,9 +811,13 @@ public:
             on_shader_invalidation(addr, size);
         }
     }
-    void OnCacheInvalidation(DAddr, u64) override {}
-    bool OnCPUWrite(DAddr, u64) override {
-        return false;
+    void OnCacheInvalidation(DAddr addr, u64 size) override {
+        if (load && load->gather) {
+            load->gather(addr, size);
+        }
+    }
+    bool OnCPUWrite(DAddr addr, u64 size) override {
+        return load && load->cpu_write && load->cpu_write(addr, size);
     }
     void InvalidateGPUCache() override {}
     void UnmapMemory(DAddr, u64) override {}
@@ -769,13 +831,512 @@ public:
     Tegra::Engines::AccelerateDMAInterface& AccessAccelerateDMA() override {
         std::terminate();
     }
-    void AccelerateInlineToMemory(GPUVAddr, size_t, std::span<const u8>) override {}
+    void AccelerateInlineToMemory(GPUVAddr, size_t, std::span<const u8> data) override {
+        if (load) {
+            load->inline_data.assign(data.begin(), data.end());
+        }
+    }
 
 private:
     C& cache;
+    std::optional<u64> samples;
 };
 
 } // namespace
+
+void Tests::WithLoadGpu(const std::function<void(LoadGpu&)>& test) {
+    struct Window final : Core::Frontend::EmuWindow {
+        std::unique_ptr<Core::Frontend::GraphicsContext> CreateSharedContext() const override {
+            return std::make_unique<Core::Frontend::GraphicsContext>();
+        }
+        bool IsShown() const override {
+            return false;
+        }
+    } window;
+    struct Renderer final : VideoCore::RendererBase {
+        Renderer(Window& window, VideoCore::RasterizerInterface& r)
+            : RendererBase{window, window.CreateSharedContext()}, rasterizer{r} {}
+        VideoCore::RasterizerInterface* ReadRasterizer() override {
+            return &rasterizer;
+        }
+        void Composite(std::span<const Tegra::FramebufferConfig>) override {}
+        std::vector<u8> GetAppletCaptureBuffer() override {
+            return {};
+        }
+        std::string GetDeviceVendor() const override {
+            return "test";
+        }
+        VideoCore::RasterizerInterface& rasterizer;
+    };
+    ScopedSystemTestContext context;
+    const auto backend = Settings::values.renderer_backend.GetValue();
+    Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Null);
+    SCOPE_EXIT { Settings::values.renderer_backend.SetValue(backend); };
+    Core::System system;
+    REQUIRE(system.Initialize());
+    auto& kernel = system.Kernel();
+    Kernel::KThread bootstrap{kernel};
+    REQUIRE(Kernel::KThread::InitializeDummyThread(system, &bootstrap, nullptr).IsSuccess());
+    kernel.SetCurrentEmuThread(&bootstrap);
+    REQUIRE(system.InitializeForGpuReplay(window, 0) == Core::SystemResultStatus::Success);
+    Kernel::KProcess process{kernel};
+    auto& table = process.GetPageTable().GetImpl();
+    table.Resize(24, 12);
+    process.GetMemory().SetCurrentPageTable(process);
+    process.GetMemory().SetGPUDirtyManagers(system.GetGPUDirtyMemoryManager());
+    auto& device = system.Host1x().MemoryManager();
+    kernel.SetApplicationProcess(&process);
+    LoadGpu load{system, process, device.RegisterProcess(&process.GetMemory())};
+    Runtime runtime;
+    auto cache = std::make_unique<Cache>(device, runtime);
+    ReadRasterizer rasterizer{*cache};
+    rasterizer.load = &load;
+    system.GPU().BindRenderer(std::make_unique<Renderer>(window, rasterizer));
+    SCOPE_EXIT {
+        device.Unmap(0x10000, 0x4000);
+        device.UnregisterProcess(load.asid);
+        kernel.SetApplicationProcess(nullptr);
+        kernel.UnregisterKernelObject(&process);
+        system.ShutdownMainProcess();
+        kernel.SetCurrentEmuThread(nullptr);
+        kernel.UnregisterKernelObject(&bootstrap);
+    };
+    const auto base = reinterpret_cast<uintptr_t>(system.DeviceMemory().buffer.BackingBasePointer());
+    for (u64 page = 0x10; page < 0x14; ++page) {
+        table.entries.GetAndFault(page).Store(false, Common::PageType::Memory, 1, base);
+    }
+    device.Map(0x10000, 0x10000, 0x4000, load.asid);
+    test(load);
+}
+
+namespace {
+
+void WithStateChannel(
+    const std::function<void(Tests::LoadGpu&, Tegra::Control::ChannelState&)>& test) {
+    Tests::WithLoadGpu([&](Tests::LoadGpu& load) {
+        auto& gpu = load.system.GPU();
+        auto memory = std::make_shared<Tegra::MemoryManager>(load.system, 32, 1ULL << 31, 16);
+        gpu.InitAddressSpace(*memory);
+        auto channel = gpu.AllocateChannel();
+        channel->memory_manager = memory.get();
+        gpu.InitChannel(*channel, 0);
+        test(load, *channel);
+    });
+}
+
+} // namespace
+
+TEST_CASE("Image staging failures return to the save caller on either GPU owner",
+          "[video_core][savestate][gpu_split]") {
+    const bool render = GENERATE(false, true);
+    Tests::WithLoadGpu([render](Tests::LoadGpu& load) {
+        using VideoCommon::GpuSplit;
+        auto& split = GpuSplit::Get();
+        REQUIRE_FALSE(split.Active());
+        const bool ampere = Tegra::g_nx2_ampere.exchange(true);
+        const auto backend = Settings::values.renderer_backend.GetValue();
+        Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Vulkan);
+        SCOPE_EXIT {
+            split.Stop();
+            split.ConfigureRenderFollower(false, false, false);
+            Settings::values.renderer_backend.SetValue(backend);
+            Tegra::g_nx2_ampere.store(ampere);
+        };
+        split.ConfigureRenderFollower(render, true, true);
+        split.MaybeStart(load.system);
+        REQUIRE(split.Active());
+        REQUIRE(split.RenderFollowerRunning() == render);
+        bool on_render{};
+        load.flush_images = [&]() -> VideoCore::GuestImageStats {
+            on_render = GpuSplit::OnRenderThread();
+            throw std::bad_alloc{};
+        };
+        REQUIRE_THROWS_AS(VideoCore::SaveState::FlushImages(load.system), std::bad_alloc);
+        CHECK(on_render == render);
+        load.flush_images = [] { return VideoCore::GuestImageStats{.images = 1}; };
+        CHECK(VideoCore::SaveState::FlushImages(load.system).images == 1);
+
+        using namespace std::chrono_literals;
+        const auto ready = [&] {
+            return VideoCore::SaveState::ReadyAtBoundary(
+                load.system, std::chrono::steady_clock::now() + 1s);
+        };
+        on_render = !render;
+        load.can_tick = [&] {
+            on_render = GpuSplit::OnRenderThread();
+            return false;
+        };
+        CHECK_FALSE(ready());
+        CHECK(on_render == render);
+        load.can_tick = {};
+        REQUIRE(ready());
+
+        bool ran{};
+        auto& gpu = load.system.GPU();
+        REQUIRE(gpu.RunOnGpuThread([&] { ran = true; }) != 0);
+        CHECK_FALSE(ready());
+        CHECK_FALSE(VideoCore::SaveState::WaitFenceWork(load.system, 1s));
+        CHECK_FALSE(ran);
+        VideoCore::SaveState::RunOnGpuBack([&] { gpu.TickWork(); });
+        CHECK(ran);
+        CHECK(VideoCore::SaveState::WaitFenceWork(load.system, 1s));
+    });
+}
+
+TEST_CASE("GPU preflight rejects missing or damaged state before changing the channel",
+          "[video_core][savestate]") {
+    using namespace VideoCommon::GpuTrace;
+    WithStateChannel([](Tests::LoadGpu& load, Tegra::Control::ChannelState& channel) {
+        const TestTempFile file{"original.gpu"};
+        const TestTempFile bad{"damaged.gpu"};
+        auto& pusher = channel.payload->dma_pusher;
+        std::string error;
+        pusher.dma_state.method = 13;
+        REQUIRE(VideoCore::SaveState::Save(load.system, file.path, error));
+        pusher.dma_state.method = 47;
+        REQUIRE(VideoCore::SaveState::CheckLoad(load.system, file.path).empty());
+        CHECK(pusher.dma_state.method == 47);
+        const auto damage = GENERATE(StateKind::Pusher, StateKind::Uploads, StateKind::Maxwell3D,
+                                     StateKind::NativeOrderPages, StateKind::SamplesCounter);
+        bool change_value{};
+        if (damage == StateKind::Pusher || damage == StateKind::Uploads) {
+            change_value = GENERATE(false, true);
+        }
+        Reader reader{file.path};
+        Writer writer{bad.path};
+        while (auto record = reader.Next()) {
+            if (record->type == RecordType::End) {
+                break;
+            }
+            if (record->type == RecordType::State &&
+                record->As<StateRecord>().kind == static_cast<u32>(damage)) {
+                if (change_value) {
+                    // The first word is the upload size or DMA method.
+                    const u32 invalid = ~u32{};
+                    auto* data = record->payload.data() + sizeof(StateRecord);
+                    std::memcpy(data, &invalid, sizeof(invalid));
+                    if (damage == StateKind::Uploads) {
+                        // A missing last engine must not allocate the first engine's buffer.
+                        auto incomplete = *record;
+                        auto* header = incomplete.payload.data() + sizeof(StateRecord);
+                        const u32 size = 4096;
+                        std::memcpy(header, &size, sizeof(size));
+                        incomplete.payload.pop_back();
+                        StateAccess::PreparedChannel buffers;
+                        auto& syncpoints = load.system.Host1x().GetSyncpointManager();
+                        CHECK_FALSE(StateAccess::Restore(incomplete, FormatVersion, &channel,
+                                                         &channel, syncpoints, false, &buffers));
+                        CHECK(buffers.uploads[0].size() == 0);
+                        incomplete.payload.push_back(0);
+                        u64 budget = size - 1;
+                        CHECK_FALSE(StateAccess::Restore(incomplete, FormatVersion, &channel,
+                                                         &channel, syncpoints, false, &buffers,
+                                                         &budget));
+                        CHECK(buffers.uploads[0].size() == 0);
+                        budget = size;
+                        REQUIRE(StateAccess::Restore(incomplete, FormatVersion, &channel,
+                                                     &channel, syncpoints, false, &buffers,
+                                                     &budget));
+                        CHECK(budget == 0);
+                        StateAccess::PreparedChannel next;
+                        CHECK_FALSE(StateAccess::Restore(incomplete, FormatVersion, &channel,
+                                                         &channel, syncpoints, false, &next,
+                                                         &budget));
+                        CHECK(buffers.uploads[0].size() == 0);
+                        buffers.PrepareUploads();
+                        CHECK(buffers.uploads[0].size() == size);
+                        // Trace replay applies the record without save state preflight.
+                        CHECK_FALSE(
+                            StateAccess::Restore(*record, FormatVersion, &channel, &channel,
+                                                 load.system.Host1x().GetSyncpointManager()));
+                    }
+                    if (damage == StateKind::Pusher) {
+                        const u32 count = 1;
+                        std::memcpy(data + offsetof(Tegra::DmaPusher::DmaState, method_count),
+                                    &count, sizeof(count));
+                    }
+                } else if (damage == StateKind::Pusher) {
+                    continue;
+                } else {
+                    record->payload.pop_back();
+                }
+            }
+            writer.Write(record->type, std::span<const u8>{record->payload});
+        }
+        REQUIRE(writer.Finish());
+        CHECK_FALSE(VideoCore::SaveState::CheckLoad(load.system, bad.path).empty());
+        CHECK(pusher.dma_state.method == 47);
+    });
+}
+
+TEST_CASE("A GPU load restores the pending bytes of an inline upload", "[video_core][savestate]") {
+    WithStateChannel([](Tests::LoadGpu& load, Tegra::Control::ChannelState& channel) {
+        const TestTempFile file{"upload.gpu"};
+        auto& engine = channel.payload->kepler_memory;
+        auto& system = load.system;
+        std::string error;
+        engine.regs.upload.line_count = 1;
+        engine.regs.upload.line_length_in = 8;
+        const auto start = [&](u32 word) {
+            engine.CallMethod(system, KEPLERMEMORY_REG_INDEX(exec), 1, true);
+            engine.CallMethod(system, KEPLERMEMORY_REG_INDEX(data), word, false);
+        };
+        start(0x11111111);
+        REQUIRE(VideoCore::SaveState::Save(system, file.path, error));
+        start(0x22222222);
+        std::shared_ptr<VideoCore::SaveState::GpuSnapshot> snapshot;
+        REQUIRE(VideoCore::SaveState::CheckLoad(system, file.path, &snapshot).empty());
+        engine.CallMethod(system, KEPLERMEMORY_REG_INDEX(data), 0x55555555, true);
+        CHECK(load.inline_data == std::vector<u8>{34, 34, 34, 34, 85, 85, 85, 85});
+        REQUIRE(VideoCore::SaveState::Load(system, *snapshot, error));
+        engine.CallMethod(system, KEPLERMEMORY_REG_INDEX(data), 0x33333333, true);
+        CHECK(load.inline_data == std::vector<u8>{17, 17, 17, 17, 51, 51, 51, 51});
+        REQUIRE(VideoCore::SaveState::Save(system, file.path, error));
+        start(0x44444444);
+        REQUIRE(VideoCore::SaveState::Load(system, file.path, error));
+        CHECK_FALSE(engine.UploadInFlight());
+        engine.regs.upload.line_length_in = (16U << 20) + 4;
+        start(0x55555555);
+        REQUIRE(VideoCore::SaveState::Save(system, file.path, error));
+        REQUIRE(VideoCore::SaveState::CheckLoad(system, file.path).empty());
+        engine.regs.upload.line_length_in = 8;
+        start(0x66666666);
+        REQUIRE(VideoCore::SaveState::Load(system, file.path, error));
+        engine.CallMethod(system, KEPLERMEMORY_REG_INDEX(data), 0x77777777, true);
+        CHECK(load.inline_data == std::vector<u8>{85, 85, 85, 85, 119, 119, 119, 119});
+    });
+}
+
+TEST_CASE("A GPU load clears a subchannel bound after the save", "[video_core][savestate]") {
+    WithStateChannel([](Tests::LoadGpu& load, Tegra::Control::ChannelState& channel) {
+        auto& system = load.system;
+        const TestTempFile file{"bindings.gpu"};
+        std::string error;
+        auto& pusher = channel.payload->dma_pusher;
+        REQUIRE(pusher.subchannels[7] == nullptr);
+        REQUIRE(VideoCore::SaveState::Save(system, file.path, error));
+        pusher.BindSubchannel(&channel.payload->fermi_2d, 7, Tegra::Engines::EngineTypes::Fermi2D);
+        REQUIRE(VideoCore::SaveState::Load(system, file.path, error));
+        CHECK(pusher.subchannels[7] == nullptr);
+        CHECK(pusher.subchannel_type[7] == Tegra::Engines::EngineTypes{});
+        CHECK(pusher.subchannels[0] == &channel.payload->maxwell_3d);
+    });
+}
+
+TEST_CASE("A GPU state replaces the live samples count on load", "[video_core][savestate]") {
+    Tests::WithLoadGpu([](Tests::LoadGpu& load) {
+        const TestTempFile file{"samples.gpu"};
+        auto* rasterizer = load.system.GPU().Renderer().ReadRasterizer();
+        std::string error;
+        for (const auto saved : std::array<std::optional<u64>, 3>{0x100000003ULL, 0, std::nullopt}) {
+            rasterizer->RestoreSamplesCounter(saved);
+            REQUIRE(VideoCore::SaveState::Save(load.system, file.path, error));
+            rasterizer->RestoreSamplesCounter(97);
+            REQUIRE(VideoCore::SaveState::Load(load.system, file.path, error));
+            CHECK(rasterizer->SaveSamplesCounter() == saved);
+        }
+    });
+}
+
+TEST_CASE("A GPU load checks the process behind each saved device map", "[video_core][savestate]") {
+    Tests::WithLoadGpu([](Tests::LoadGpu& load) {
+        using namespace VideoCore::SaveState;
+        auto saved = CurrentMaps(load.system);
+        REQUIRE(saved.device.size() == 1);
+        auto& device = load.system.Host1x().MemoryManager();
+        auto& kernel = load.system.Kernel();
+        Kernel::KProcess other{kernel};
+        const auto other_asid = device.RegisterProcess(&other.GetMemory());
+        SCOPE_EXIT {
+            device.UnregisterProcess(other_asid);
+            kernel.UnregisterKernelObject(&other);
+        };
+        saved.device.front().tag = other_asid.id;
+        CHECK_FALSE(PlanMapRestore(load.system, saved, {}).refusal.empty());
+        saved.device.front().tag = 0xffffffff;
+        CHECK_FALSE(PlanMapRestore(load.system, saved, {}).refusal.empty());
+        CHECK(device.GetPointer<u8>(0x10000) != nullptr);
+    });
+}
+
+TEST_CASE("GPU map preflight rejects invalid ranges before the map diff",
+          "[video_core][savestate]") {
+    Tests::WithLoadGpu([](Tests::LoadGpu& load) {
+        using namespace VideoCore::SaveState;
+        Tegra::MemoryManager memory{load.system, 32, 1ULL << 31, 16};
+        load.system.GPU().InitAddressSpace(memory);
+        const std::array spaces{&memory};
+        memory.MapSparse(0x100000, 0x10000, true);
+        auto saved = CurrentMaps(load.system, spaces);
+        REQUIRE(PlanMapRestore(load.system, saved, {}, spaces).refusal.empty());
+        auto& maps = saved.spaces.front().big;
+        SECTION("Device address outside the SMMU") {
+            saved.device.front().address = 1ULL << Tegra::MaxwellDeviceTraits::device_virtual_bits;
+        }
+        SECTION("Target beyond the process page table") {
+            saved.device.front().target = 1ULL << 24;
+        }
+        SECTION("A small page in the big page table") {
+            maps.push_back({.address = 0x101000, .size = 0x1000, .target = 0x11000});
+        }
+        SECTION("Partial big page") {
+            maps.front().size -= 0x1000;
+        }
+        SECTION("Unknown page tag") {
+            maps.front().tag |= 1ULL << 33;
+        }
+        SECTION("Wrapped address") {
+            maps.front().address = ~0xffffULL;
+        }
+        CHECK_FALSE(PlanMapRestore(load.system, saved, {}, spaces).refusal.empty());
+    });
+}
+
+TEST_CASE("Page kinds survive a partial unmap across big pages", "[video_core][savestate]") {
+    Tests::WithLoadGpu([](Tests::LoadGpu& load) {
+        using namespace VideoCore::SaveState;
+        Tegra::MemoryManager memory{load.system, 32, 1ULL << 31, 16};
+        load.system.GPU().InitAddressSpace(memory);
+        const std::array spaces{&memory};
+        memory.Map(0x100000, 0x10000, 0x20000, Tegra::PTEKind::PITCH, true);
+        memory.Unmap(0x101000, 0x10000);
+        const auto saved = CurrentMaps(load.system, spaces);
+        REQUIRE(memory.GetPageKind(0x110000) == Tegra::PTEKind::INVALID);
+        REQUIRE(memory.GpuToCpuAddress(0x110000) == 0x20000);
+        memory.Unmap(0x100000, 0x20000);
+        const auto restore = PlanMapRestore(load.system, saved, {}, spaces);
+        REQUIRE(restore.refusal.empty());
+        UnmapForRestore(load.system, restore);
+        MapForRestore(load.system, restore);
+        CHECK(memory.GpuToCpuAddress(0x110000) == 0x20000);
+        CHECK(memory.GetPageKind(0x100000) == Tegra::PTEKind::PITCH);
+        CHECK(memory.GetPageKind(0x110000) == Tegra::PTEKind::INVALID);
+        CHECK(memory.GetPageKind(0x111000) == Tegra::PTEKind::PITCH);
+    });
+}
+
+TEST_CASE("A state restores both sizes of overlapping GPU pages",
+          "[video_core][savestate]") {
+    Tests::WithLoadGpu([](Tests::LoadGpu& load) {
+        using namespace VideoCore::SaveState;
+        Tegra::MemoryManager memory{load.system, 32, 1ULL << 31, 16};
+        load.system.GPU().InitAddressSpace(memory);
+        const std::array spaces{&memory};
+        const auto saved = CurrentMaps(load.system, spaces);
+        const auto small = [&] {
+            memory.Map(0x101000, 0x13000, 0x1000, Tegra::PTEKind::PITCH, false);
+        };
+        const auto big = [&] {
+            memory.Map(0x100000, 0x10000, 0x10000, Tegra::PTEKind::PITCH, true);
+        };
+        SECTION("A partial unmap leaves the small page by itself") {
+            small();
+            big();
+            memory.Unmap(0x102000, 0x1000);
+            REQUIRE(memory.GpuToCpuAddress(0x101000) == 0x13000);
+            const auto remaining = CurrentMaps(load.system, spaces);
+            REQUIRE(remaining.spaces.front().big.empty());
+            memory.Unmap(0x100000, 0x10000);
+            const auto plan = PlanMapRestore(load.system, remaining, {}, spaces);
+            REQUIRE(plan.refusal.empty());
+            MapForRestore(load.system, plan);
+            CHECK(memory.GpuToCpuAddress(0x101000) == 0x13000);
+            CHECK_FALSE(memory.GpuToCpuAddress(0x102000));
+            return;
+        }
+        SECTION("The small page splits the logged big page") {
+            big();
+            small();
+        }
+        SECTION("The big page hides the entire small mapping") {
+            small();
+            big();
+        }
+        const auto both = CurrentMaps(load.system, spaces);
+        REQUIRE(both.spaces.front().big.size() == 1);
+        auto invalid = both;
+        auto& space = invalid.spaces.front();
+        space.maps.front().tag |= 1ULL << 32;
+        CHECK_FALSE(PlanMapRestore(load.system, invalid, {}, spaces).refusal.empty());
+        const auto clear = PlanMapRestore(load.system, saved, {}, spaces);
+        REQUIRE(clear.refusal.empty());
+        UnmapForRestore(load.system, clear);
+        CHECK_FALSE(memory.GpuToCpuAddress(0x101000));
+        const auto plan = PlanMapRestore(load.system, both, {}, spaces);
+        REQUIRE(plan.refusal.empty());
+        MapForRestore(load.system, plan);
+        CHECK(memory.GpuToCpuAddress(0x102000) == 0x12000);
+        const auto small_page = VideoCommon::GpuTrace::StateAccess::PageAt(memory, 0x101000, false, 0);
+        REQUIRE(small_page);
+        CHECK(small_page->device_address == 0x13000);
+        const auto again = CurrentMaps(load.system, spaces);
+        CHECK(again.spaces.front().maps == both.spaces.front().maps);
+        CHECK(again.spaces.front().big == both.spaces.front().big);
+    });
+}
+
+TEST_CASE("A GPU load restores an open address space before its first bind",
+          "[video_core][savestate]") {
+    Tests::WithLoadGpu([](Tests::LoadGpu& load) {
+        using namespace VideoCore::SaveState;
+        Tegra::MemoryManager memory{load.system, 32, 1ULL << 31, 16};
+        load.system.GPU().InitAddressSpace(memory);
+        const std::array spaces{&memory};
+        memory.Map(0x100000, 0x10000, 0x1000, Tegra::PTEKind::PITCH, false);
+        const auto saved = CurrentMaps(load.system, spaces);
+        REQUIRE(saved.spaces.size() == 1);
+        memory.Unmap(0x100000, 0x1000);
+        CHECK_FALSE(PlanMapRestore(load.system, saved, {}).refusal.empty());
+        const auto plan = PlanMapRestore(load.system, saved, {}, spaces);
+        REQUIRE(plan.refusal.empty());
+        UnmapForRestore(load.system, plan);
+        MapForRestore(load.system, plan);
+        CHECK(memory.GpuToCpuAddress(0x100000) == 0x10000);
+    });
+}
+
+TEST_CASE("A load retires orphan watches even when no map changes", "[buffer_ports][savestate]") {
+    Tests::WithLoadGpu([](Tests::LoadGpu& load) {
+        using namespace VideoCore::SaveState;
+        auto& device = load.system.Host1x().MemoryManager();
+        auto& memory = load.process.GetMemory();
+        auto& pages = load.process.GetPageTable().GetImpl().entries;
+        constexpr DAddr addr = 0x10000;
+        device.UpdatePagesCachedCount(addr, 0x3000, 1);
+        device.UpdatePagesCachedCount(addr, 0x1000, 1);
+        memory.RasterizerMarkRegionCached(addr, 0x1000, false);
+        device.Unmap(addr + 0x2000, 0x1000);
+        const auto plan = PlanMapRestore(load.system, CurrentMaps(load.system), {});
+        REQUIRE(plan.refusal.empty());
+        REQUIRE(plan.device.Empty());
+        REQUIRE(device.IsRangeCached(addr, 0x3000));
+        REQUIRE(pages[0x10].Type() == Common::PageType::Memory);
+        UnmapForRestore(load.system, plan);
+        MapForRestore(load.system, plan);
+        SECTION("The old CPU view can outlive its device mapping") {
+            for (u64 page = 0x10; page < 0x13; ++page) {
+                CHECK_FALSE(device.IsRangeCached(page << 12, 0x1000));
+                CHECK(pages[page].Type() == Common::PageType::Memory);
+            }
+        }
+        SECTION("A guest write reaches a GPU-written buffer after its first upload") {
+            Runtime runtime;
+            auto cache = std::make_unique<Cache>(device, runtime);
+            load.cpu_write = [&](DAddr at, u64 size) { return cache->OnCPUWrite(at, size); };
+            load.gather = [&](DAddr at, u64 size) { cache->CachedWriteMemory(at, size); };
+            const auto id = Access::Register(*cache, addr, 0x1000);
+            Access::Upload(*cache, id, addr, 0x1000);
+            Access::MarkWritten(*cache, id, addr, 0x1000);
+            auto& bytes = Access::Get(*cache, id).bytes;
+            std::ranges::fill(bytes, 0xA5);
+            memory.Write32(addr + 0xF00, 0);
+            CHECK(load.system.GPU().HasPendingCPUWrites(addr + 0xF00, 4));
+            load.system.GPU().InvalidateGPUCache();
+            CHECK(bytes[0xF00] == 0);
+            CHECK(bytes[0xEFF] == 0xA5);
+        }
+    });
+}
 
 TEST_CASE("Storage ranges with a gap are not remembered as one segment", "[buffer_ports]") {
     BasicFixture<MultiRangeRuntime, MultiRangeCache> f;
@@ -1466,6 +2027,24 @@ TEST_CASE("Read downloads stay GPU-modified until the reading thread writes them
     REQUIRE(f.runtime.host_read_waits == 1);
 }
 
+TEST_CASE("A save state lands the read downloads that the host GPU completed", "[buffer_ports]") {
+    Fixture f;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    std::ranges::fill(Access::Get(*f.cache, id).bytes, 0x12);
+    Access::Dirty(*f.cache, 0x20000, 0x1000);
+    f.cache->DownloadMemoryForRead(0x20000, 0x1000);
+    REQUIRE(VideoCore::g_read_downloads == 1);
+    // The host GPU has not run the copy yet: nothing lands, and the caller hears of it.
+    REQUIRE_FALSE(f.cache->LandReadDownloads());
+    REQUIRE(f.bytes[0x10000] == 0);
+    f.runtime.Complete(f.runtime.submitted_tick);
+    REQUIRE(f.cache->LandReadDownloads());
+    REQUIRE(VideoCore::g_read_downloads == 0);
+    REQUIRE(f.bytes[0x10000] == 0x12);
+    REQUIRE(f.bytes[0x10fff] == 0x12);
+    REQUIRE_FALSE(Access::Pending(*f.cache, 0x20000, 0x1000));
+}
+
 TEST_CASE("Read downloads keep CPU writes made while they were on their way", "[buffer_ports]") {
     Fixture f;
     const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
@@ -1637,6 +2216,40 @@ TEST_CASE("List words: a DMA copy gets owed words as the host GPU has them",
     CHECK(f.Guest(0x10300) == 0x9abc5678);
     CHECK(f.Host(0x10300) == 0x9abc5678);
     CHECK_FALSE(f.runtime.Nx2Owes(0x10000, 0x10000));
+}
+
+TEST_CASE("List words: a save state's save lands the owed words and its load drops them",
+          "[video_core][buffer_ports]") {
+    OwedFixture f;
+    constexpr u32 placeholder = 0xf1a90004;
+    constexpr u32 real = 0x12345678;
+    constexpr DAddr qmd = 0x14000;
+    constexpr u32 grid_x = 12;
+    const auto write_guest = [&](DAddr address, u32 value) {
+        std::memcpy(f.bytes + (address - 0x10000), &value, sizeof(value));
+    };
+    // A save: the memory image is read from guest memory after the buffer drop, so the words
+    // must be there and not their placeholders. The same for the grid of an inline QMD.
+    f.Owe(0x10100, placeholder, real);
+    f.Owe(0x18000, placeholder + 1, real + 1);
+    write_guest(qmd + grid_x * 4, placeholder + 4);
+    f.runtime.HoldQmdGrid(qmd, grid_x, 77);
+    CHECK(f.cache->DropAllBuffers(true) == std::pair<size_t, size_t>{2, 1});
+    CHECK(f.Guest(0x10100) == real);
+    CHECK(f.Guest(0x18000) == real + 1);
+    CHECK(f.Guest(qmd + grid_x * 4) == 77);
+    CHECK(f.runtime.Nx2OwedCount() == 0);
+    // A load: what was owed since the time before the load must not land in the state's memory.
+    // The buffer is gone, so only guest memory holds the placeholders.
+    write_guest(0x10100, placeholder);
+    write_guest(qmd + grid_x * 4, placeholder + 4);
+    f.runtime.Owe(0x10100, placeholder, real);
+    f.runtime.HoldQmdGrid(qmd, grid_x, 77);
+    CHECK(f.cache->DropAllBuffers(false) == std::pair<size_t, size_t>{1, 1});
+    CHECK(f.Guest(0x10100) == placeholder);
+    CHECK(f.Guest(qmd + grid_x * 4) == placeholder + 4);
+    CHECK(f.runtime.Nx2OwedCount() == 0);
+    CHECK(f.cache->DropAllBuffers(true) == std::pair<size_t, size_t>{0, 0});
 }
 
 TEST_CASE("List words: a host GPU write over part of an owed word downloads all of it",
@@ -3270,6 +3883,18 @@ TEST_CASE("A command list page is copied again after a DMA copy of data no GPU w
     f.Work([&] { REQUIRE(f.cache->DMACopy(0x104000, ListPageFixture::PageGpu, 0x20)); });
     REQUIRE(f.bytes[0x8000] == 7);
     REQUIRE(f.CopyHolds(ListPageFixture::Page, 7));
+}
+
+TEST_CASE("A save state load reads a command list page from guest memory and not from its copy",
+          "[buffer_ports]") {
+    ListPageFixture f;
+    f.Dispatch(ListPageFixture::Page, 0x20, 3);
+    REQUIRE(f.CopyHolds(ListPageFixture::Page, 3));
+
+    f.cache->DropAllBuffers(false);
+    std::array<u8, 0x20> out{};
+    REQUIRE(f.cache->Nx2ReadListCopy(ListPageFixture::Page, out, true) ==
+            KeepCache::Nx2ListRead::Synced);
 }
 
 TEST_CASE("A command list page is copied again after a DMA clear", "[buffer_ports]") {

@@ -6,8 +6,10 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 
 #include "video_core/query_cache/query_cache_base.h"
+#include "video_core/rasterizer_download_area.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 namespace VideoCore {
@@ -67,6 +69,11 @@ public:
                                                bool equal_check);
 
     VideoCommon::StreamerInterface* GetStreamerInterface(VideoCommon::QueryType query_type);
+
+    /// The host's side of the samples counter, for a save state's report.
+    VideoCore::SamplesCounterState SamplesCounter();
+    std::optional<u64> SaveSamplesCounter();
+    void RestoreSamplesCounter(std::optional<u64> count);
 
     void Bind3DEngine(Tegra::Engines::Maxwell3D* maxwell3d);
 
