@@ -10,6 +10,7 @@
 #include "video_core/renderer_opengl/present/fsr.h"
 #include "video_core/renderer_opengl/present/fxaa.h"
 #include "video_core/renderer_opengl/present/layer.h"
+#include "video_core/renderer_opengl/present/nis.h"
 #include "video_core/renderer_opengl/present/present_uniforms.h"
 #include "video_core/renderer_opengl/present/smaa.h"
 #include "video_core/surface.h"
@@ -42,6 +43,8 @@ GLuint Layer::ConfigureDraw(std::array<GLfloat, 3 * 2>& out_matrix,
     FramebufferTextureInfo info = PrepareRenderTarget(framebuffer);
     auto crop = Tegra::NormalizeCrop(framebuffer, info.width, info.height);
     GLuint texture = info.display_texture;
+    u32 input_width = info.scaled_width;
+    u32 input_height = info.scaled_height;
 
     auto anti_aliasing = filters.get_anti_aliasing();
     if (anti_aliasing != Settings::AntiAliasing::None) {
@@ -64,6 +67,8 @@ GLuint Layer::ConfigureDraw(std::array<GLfloat, 3 * 2>& out_matrix,
             texture = std::get<SMAA>(anti_alias).Draw(program_manager, info.display_texture);
             break;
         }
+        input_width = static_cast<u32>(viewport_width);
+        input_height = static_cast<u32>(viewport_height);
     }
 
     glDisablei(GL_SCISSOR_TEST, 0);
@@ -75,6 +80,12 @@ GLuint Layer::ConfigureDraw(std::array<GLfloat, 3 * 2>& out_matrix,
 
         texture = fsr->Draw(program_manager, texture, info.scaled_width, info.scaled_height, crop);
         crop = {0, 0, 1, 1};
+    } else if (filters.get_scaling_filter() == Settings::ScalingFilter::Nis) {
+        if (!nis || nis->NeedsRecreation(layout.screen)) {
+            nis.emplace(layout.screen.GetWidth(), layout.screen.GetHeight());
+        }
+
+        texture = nis->Draw(program_manager, texture, input_width, input_height, crop);
     }
 
     out_matrix =
