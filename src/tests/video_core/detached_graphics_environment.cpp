@@ -346,6 +346,7 @@ TEST_CASE("Detached compute environment reads captured QMD cbufs and textures wi
     tic.g_type.Assign(Tegra::Texture::ComponentType::UNORM);
     tic.b_type.Assign(Tegra::Texture::ComponentType::UNORM);
     tic.a_type.Assign(Tegra::Texture::ComponentType::UNORM);
+    tic.normalized_coords.Assign(1);
     std::memcpy(fixture.bytes + DetachedGraphicsFixture::TicOffset, &tic, sizeof(tic));
 
     VideoCommon::ComputeEnvironment env{kepler_compute, *fixture.memory,
