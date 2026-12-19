@@ -1056,10 +1056,18 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         device.SupportsTransformFeedbackProvokingVertexPreservation();
 
     const size_t cpu_threads = GetTotalPipelineWorkers();
-    const size_t driver_threads =
+    size_t driver_threads =
         device.HasBrokenParallelShaderCompiling()
             ? 1
             : std::min(cpu_threads, std::max<size_t>(std::thread::hardware_concurrency() / 2, 2));
+    if (device.IsAmdLegacyGcn()) {
+        driver_threads = std::min<size_t>(driver_threads, 2);
+    } else if (driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY) {
+        // NVIDIA's compiler saturates around 4 concurrent workers on large native shaders;
+        // spawning 12+ driver threads nearly doubles single-shader wait latency and starves
+        // guest CPU threads without improving total throughput.
+        driver_threads = std::min<size_t>(driver_threads, 4);
+    }
     if (device.IsExtGraphicsPipelineLibraryEnabled() &&
         !device.HasBrokenParallelShaderCompiling() &&
         !device.IsKhrPipelineExecutablePropertiesEnabled()) {
@@ -1069,8 +1077,7 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
     }
     shader_jobs.emplace(VideoCommon::ShaderJobConfig{
         .cpu_threads = cpu_threads,
-        .driver_threads = device.IsAmdLegacyGcn() ? std::min<size_t>(driver_threads, 2)
-                                                  : driver_threads,
+        .driver_threads = driver_threads,
         .name = "VkShader",
     });
 }
@@ -1389,6 +1396,7 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key, bool* sk
         .workgroup_size{qmd.block_dim_x, qmd.block_dim_y, qmd.block_dim_z},
     };
     const ComputePipelineLookupKey lookup{DispatchLookupKey(key)};
+    HarvestReadyAsyncComputeBuilds();
     auto it{FindComputePipeline(compute_cache, lookup)};
     if (it == compute_cache.end() && scheduled_compute_prebuild) {
         const bool nonblocking_async =
@@ -1415,10 +1423,11 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key, bool* sk
             }
         }
     }
+    const bool consume_sync_retry =
+        it == compute_cache.end() && synchronous_compute_retries.erase(lookup) > 0;
     const bool allow_async_compute =
-        it == compute_cache.end() && skipped_async != nullptr && use_asynchronous_shaders &&
-        NativeMode() != NativePendingMode::Wait && shader_jobs &&
-        !synchronous_compute_retries.contains(key.Hash());
+        it == compute_cache.end() && !consume_sync_retry && skipped_async != nullptr &&
+        use_asynchronous_shaders && NativeMode() != NativePendingMode::Wait && shader_jobs;
     if (allow_async_compute) {
         const auto log_skipped_compute = [] {
             static std::atomic<u64> skipped{};
@@ -1464,6 +1473,10 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key, bool* sk
             async_compute_builds.erase(async_it);
             if (HarvestAsyncComputeBuild(*completed)) {
                 it = FindComputePipeline(compute_cache, lookup);
+            } else {
+                // Consume the retry marker on this immediate synchronous fallback so future
+                // dispatches of other layouts or recoveries remain eligible for async translation.
+                synchronous_compute_retries.erase(lookup);
             }
         }
     }
@@ -5136,7 +5149,7 @@ bool PipelineCache::HarvestAsyncComputeBuild(AsyncComputeBuild& entry) {
             if (synchronous_compute_retries.size() >= MaxRetryKeys) {
                 synchronous_compute_retries.erase(synchronous_compute_retries.begin());
             }
-            synchronous_compute_retries.insert(entry.lookup.key.Hash());
+            synchronous_compute_retries.insert(entry.lookup);
         }
         return false;
     }
@@ -5147,8 +5160,16 @@ bool PipelineCache::HarvestAsyncComputeBuild(AsyncComputeBuild& entry) {
             : entry.lookup;
     auto [cache_it, inserted] = compute_cache.try_emplace(stored_key);
     if (!inserted && cache_it->second.pipeline) {
-        retired_compute_pipelines.emplace_back(scheduler.CurrentTick(),
-                                               std::move(cache_it->second.pipeline));
+        // Keep an already-published usable pipeline rather than replacing it with a late async
+        // build that may have seen stale/null pointer slots.
+        if (entry.built.pipeline) {
+            retired_compute_pipelines.emplace_back(scheduler.CurrentTick(),
+                                                   std::move(entry.built.pipeline));
+        }
+        if (entry.environment) {
+            entry.environment->ReleaseDetachedSnapshots();
+        }
+        return true;
     }
     cache_it->second = std::move(entry.built);
     if (entry.environment) {

@@ -723,7 +723,7 @@ struct Values {
                                                            true};
 
     SwitchableSetting<u32, true> native_pipeline_wait_ms{linkage,
-                                                         8,
+                                                         2,
                                                          1,
                                                          100,
                                                          "native_pipeline_wait_ms",

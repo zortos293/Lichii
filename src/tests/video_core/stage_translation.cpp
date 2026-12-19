@@ -577,7 +577,7 @@ TEST_CASE("The stage cache reuses a stage only where its reads, settings, runtim
             entry[1] = entry[1].get<u32>() ^ 1;
         }
         const Result fresh = TranslateHere({fixture.name, shifted}, host, profile);
-        if (fresh.error.empty() && fresh.spirv != reused->spirv) {
+        if (!fresh.error.empty() || fresh.spirv != reused->spirv) {
             ++changed_fixtures;
         }
         FixtureEnvironment other{shifted};
