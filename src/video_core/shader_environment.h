@@ -299,9 +299,36 @@ public:
         return std::nullopt;
     }
 
+    /// Captures live KeplerCompute QMD constant buffers and texture descriptor pool so compute
+    /// translation can run on a background worker while the GPU thread continues.
+    [[nodiscard]] bool DetachFromLiveState(
+        std::shared_ptr<const std::vector<u8>> tex_pool_snapshot = {});
+
+    /// After translation, serialization needs only recorded answers, not the input snapshots.
+    void ReleaseDetachedSnapshots();
+
+    [[nodiscard]] size_t DetachedCbufBytes() const noexcept {
+        return detached_cbuf_data.size();
+    }
+
 private:
+    struct DetachedConstBuffer {
+        GPUVAddr address = 0;
+        u32 size = 0;
+        u32 offset = 0;
+        bool enabled = false;
+    };
+
     std::optional<u32> ReadTrapGuardConstant(u32 bank, u32 offset) override;
     Tegra::Engines::KeplerCompute* kepler_compute{};
+    bool via_header_index{};
+    GPUVAddr tex_header_address{};
+    u32 tex_header_limit{};
+    std::array<DetachedConstBuffer, Tegra::Engines::KeplerCompute::NumConstBuffers>
+        detached_cbufs{};
+    std::vector<u8> detached_cbuf_data;
+    bool is_detached{};
+    bool detached_snapshots_released{};
 };
 
 std::optional<u32> ReadNativeGuardConstant(Tegra::Engines::KeplerCompute& compute,

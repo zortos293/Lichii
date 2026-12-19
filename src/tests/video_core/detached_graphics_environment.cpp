@@ -19,6 +19,7 @@
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/program_header.h"
 #include "tests/core/system_test_context.h"
+#include "video_core/engines/kepler_compute.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/gpu.h"
 #include "video_core/memory_manager.h"
@@ -313,4 +314,56 @@ TEST_CASE("Detached snapshots can be released before queued serialization",
     CHECK(env.ReadCbufValue(0, 0) == Value);
     CHECK_THROWS_AS(env.ReadCbufValue(0, 4), VideoCommon::DetachedShaderStateRequired);
     CHECK_THROWS_AS(env.ReadTextureType(0), VideoCommon::DetachedShaderStateRequired);
+}
+
+TEST_CASE("Detached compute environment reads captured QMD cbufs and textures without live engine",
+          "[shader_environment][async_compute]") {
+    DetachedGraphicsFixture fixture;
+    Tegra::Engines::KeplerCompute kepler_compute{*fixture.memory};
+    kepler_compute.regs.tic.address_high = static_cast<u32>(DetachedGraphicsFixture::TicBase >> 32);
+    kepler_compute.regs.tic.address_low = static_cast<u32>(DetachedGraphicsFixture::TicBase);
+    kepler_compute.regs.tic.limit = 31;
+    kepler_compute.regs.code_loc.address_high =
+        static_cast<u32>(DetachedGraphicsFixture::ProgramBase >> 32);
+    kepler_compute.regs.code_loc.address_low = static_cast<u32>(DetachedGraphicsFixture::ProgramBase);
+
+    auto& qmd = kepler_compute.launch_description;
+    qmd.linked_tsc.Assign(1);
+    qmd.const_buffer_enable_mask.Assign(1U << 0);
+    qmd.const_buffer_config[0].address_low =
+        static_cast<u32>(DetachedGraphicsFixture::CbufBase);
+    qmd.const_buffer_config[0].address_high.Assign(
+        static_cast<u32>(DetachedGraphicsFixture::CbufBase >> 32));
+    qmd.const_buffer_config[0].size.Assign(6); // 4-byte word + 2-byte partial tail
+
+    constexpr u32 Word0 = 0x55aa1234U;
+    std::memcpy(fixture.bytes + DetachedGraphicsFixture::CbufOffset, &Word0, sizeof(Word0));
+
+    Tegra::Texture::TICEntry tic{};
+    tic.texture_type.Assign(Tegra::Texture::TextureType::Texture2D);
+    tic.format.Assign(Tegra::Texture::TextureFormat::A8B8G8R8);
+    tic.r_type.Assign(Tegra::Texture::ComponentType::UNORM);
+    tic.g_type.Assign(Tegra::Texture::ComponentType::UNORM);
+    tic.b_type.Assign(Tegra::Texture::ComponentType::UNORM);
+    tic.a_type.Assign(Tegra::Texture::ComponentType::UNORM);
+    std::memcpy(fixture.bytes + DetachedGraphicsFixture::TicOffset, &tic, sizeof(tic));
+
+    VideoCommon::ComputeEnvironment env{kepler_compute, *fixture.memory,
+                                        DetachedGraphicsFixture::ProgramBase, 0};
+    env.SetCachedSize(0x100);
+    REQUIRE(env.DetachFromLiveState());
+
+    // Mutate guest memory and QMD after detach to ensure reads come solely from snapshots.
+    std::memset(fixture.bytes + DetachedGraphicsFixture::CbufOffset, 0, 64);
+    std::memset(fixture.bytes + DetachedGraphicsFixture::TicOffset, 0, sizeof(tic));
+    qmd.const_buffer_enable_mask.Assign(0);
+
+    CHECK(env.ReadCbufValue(0, 0) == Word0);
+    CHECK_THROWS_AS(env.ReadCbufValue(0, 4), VideoCommon::DetachedShaderStateRequired);
+    CHECK(env.ReadCbufValue(0, 8) == 0U);
+    CHECK(env.ReadTextureType(0) == Shader::TextureType::Color2D);
+
+    env.ReleaseDetachedSnapshots();
+    CHECK(env.ReadCbufValue(0, 0) == Word0);
+    CHECK_THROWS_AS(env.ReadTextureType(1), VideoCommon::DetachedShaderStateRequired);
 }

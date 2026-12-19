@@ -1129,7 +1129,9 @@ bool GraphicsEnvironment::DetachFromLiveState(
         dst.offset = 0;
         if (src.enabled && src.size > 0) {
             dst.offset = static_cast<u32>(cursor);
-            gpu_memory->ReadBlock(dst.address, detached_cbuf_data.data() + cursor, dst.size);
+            // Match the synchronous Read<u32> path, which reads guest memory without flushing
+            // unrelated GPU-written constant buffers.
+            gpu_memory->ReadBlockUnsafe(dst.address, detached_cbuf_data.data() + cursor, dst.size);
             cursor += dst.size;
         }
     }
@@ -1379,10 +1381,158 @@ std::optional<u32> ReadNativeGuardConstant(Tegra::Engines::KeplerCompute& comput
 }
 
 std::optional<u32> ComputeEnvironment::ReadTrapGuardConstant(u32 bank, u32 offset) {
+    if (is_detached) {
+        if (detached_snapshots_released || bank >= detached_cbufs.size()) {
+            return std::nullopt;
+        }
+        const auto& cbuf = detached_cbufs[bank];
+        if (!cbuf.enabled || (offset % 4) != 0 || offset > cbuf.size ||
+            cbuf.size - offset < sizeof(u32) ||
+            cbuf.offset + offset + sizeof(u32) > detached_cbuf_data.size()) {
+            return std::nullopt;
+        }
+        u32 value{};
+        std::memcpy(&value, detached_cbuf_data.data() + cbuf.offset + offset, sizeof(value));
+        return value;
+    }
     return ReadNativeGuardConstant(*kepler_compute, *gpu_memory, bank, offset);
 }
 
+bool ComputeEnvironment::DetachFromLiveState(
+    std::shared_ptr<const std::vector<u8>> tex_pool_snapshot) {
+    if (is_detached) {
+        return true;
+    }
+    if (kepler_compute == nullptr) {
+        return false;
+    }
+    const auto& regs{kepler_compute->regs};
+    const auto& qmd{kepler_compute->launch_description};
+    const u32 enable_mask{qmd.const_buffer_enable_mask.Value()};
+    size_t total_cbuf_bytes = 0;
+    for (size_t index = 0; index < detached_cbufs.size(); ++index) {
+        if (((enable_mask >> index) & 1U) == 0) {
+            continue;
+        }
+        const u32 size{qmd.const_buffer_config[index].size.Value()};
+        if (size == 0) {
+            continue;
+        }
+        if (size > Tegra::Engines::Maxwell3D::Regs::MaxConstBufferSize) {
+            return false;
+        }
+        total_cbuf_bytes += size;
+    }
+
+    const GPUVAddr header_address = regs.tic.Address();
+    const u32 header_limit = regs.tic.limit;
+    if (!tex_pool_snapshot) {
+        const u64 pool_bytes = VideoCommon::TexturePoolBytes(header_limit);
+        const std::optional<u64> pool_last =
+            VideoCommon::TexturePoolLastAddress(header_address, header_limit);
+        if (!VideoCommon::CanFlushTexturePool(header_limit) || !pool_last ||
+            !gpu_memory->IsWithinGPUAddressRange(*pool_last)) {
+            return false;
+        }
+        gpu_memory->FlushRegion(header_address, pool_bytes);
+        auto snapshot = std::make_shared<std::vector<u8>>(pool_bytes);
+        gpu_memory->ReadBlockUnsafe(header_address, snapshot->data(), pool_bytes);
+        tex_pool_snapshot = std::move(snapshot);
+    }
+
+    via_header_index = qmd.linked_tsc != 0;
+    tex_header_address = header_address;
+    tex_header_limit = header_limit;
+    SetDetachedTexturePool(
+        std::move(tex_pool_snapshot),
+        Tegra::Texture::UsesHeaderByteOffsetHandles(gpu_memory->UsesNativeTiling(),
+                                                    Settings::GetCurrentProgramID()));
+
+    detached_cbuf_data.resize(total_cbuf_bytes);
+    size_t cursor = 0;
+    for (size_t index = 0; index < detached_cbufs.size(); ++index) {
+        const bool enabled{((enable_mask >> index) & 1U) != 0};
+        const auto& src{qmd.const_buffer_config[index]};
+        auto& dst{detached_cbufs[index]};
+        dst.address = src.Address();
+        dst.size = src.size.Value();
+        dst.enabled = enabled;
+        dst.offset = 0;
+        if (enabled && dst.size > 0) {
+            dst.offset = static_cast<u32>(cursor);
+            gpu_memory->ReadBlockUnsafe(dst.address, detached_cbuf_data.data() + cursor, dst.size);
+            cursor += dst.size;
+        }
+    }
+    if (IsNativeProgram()) {
+        detached_mapped_pointers.clear();
+        for (size_t index = 0; index < detached_cbufs.size(); ++index) {
+            const auto& dst{detached_cbufs[index]};
+            if (dst.enabled && dst.size >= sizeof(u32)) {
+                for (u32 offset = 0; offset + sizeof(u64) <= dst.size; offset += sizeof(u64)) {
+                    u64 address{};
+                    std::memcpy(&address, detached_cbuf_data.data() + dst.offset + offset,
+                                sizeof(address));
+                    if (address != 0 && gpu_memory->IsWithinGPUAddressRange(address) &&
+                        gpu_memory->IsFullyMappedRange(address, 1)) {
+                        detached_mapped_pointers.insert(
+                            MakeCbufKey(static_cast<u32>(index), offset));
+                    }
+                }
+                const u32 tail_offset =
+                    static_cast<u32>((dst.size / sizeof(u64)) * sizeof(u64));
+                if (dst.size - tail_offset == sizeof(u32)) {
+                    u32 low_word{};
+                    std::memcpy(&low_word, detached_cbuf_data.data() + dst.offset + tail_offset,
+                                sizeof(low_word));
+                    const u64 address = u64{low_word};
+                    if (address != 0 && gpu_memory->IsWithinGPUAddressRange(address) &&
+                        gpu_memory->IsFullyMappedRange(address, 1)) {
+                        detached_mapped_pointers.insert(
+                            MakeCbufKey(static_cast<u32>(index), tail_offset));
+                    }
+                }
+            }
+        }
+        detached_pointers_preclassified = true;
+    }
+    is_detached = true;
+    detached_reads_only = true;
+    detached_snapshots_released = false;
+    kepler_compute = nullptr;
+    return true;
+}
+
+void ComputeEnvironment::ReleaseDetachedSnapshots() {
+    detached_tex_pool.reset();
+    std::vector<u8>{}.swap(detached_cbuf_data);
+    detached_mapped_pointers.clear();
+    detached_pointers_preclassified = false;
+    detached_snapshots_released = true;
+}
+
 u32 ComputeEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
+    const u64 key{MakeCbufKey(cbuf_index, cbuf_offset)};
+    if (const auto it = cbuf_values.find(key); it != cbuf_values.end()) {
+        return it->second;
+    }
+    if (is_detached) {
+        if (cbuf_index >= detached_cbufs.size()) {
+            throw Shader::RuntimeError("Compute program reads constant buffer {}", cbuf_index);
+        }
+        const auto& cbuf{detached_cbufs[cbuf_index]};
+        ASSERT(cbuf.enabled);
+        u32 value{};
+        if (cbuf_offset < cbuf.size) {
+            if (cbuf.size - cbuf_offset < sizeof(u32) ||
+                cbuf.offset + cbuf_offset + sizeof(u32) > detached_cbuf_data.size()) {
+                throw DetachedShaderStateRequired{};
+            }
+            std::memcpy(&value, detached_cbuf_data.data() + cbuf.offset + cbuf_offset, sizeof(u32));
+        }
+        cbuf_values.emplace(key, value);
+        return value;
+    }
     const auto& qmd{kepler_compute->launch_description};
     if (cbuf_index >= qmd.const_buffer_config.size()) {
         throw Shader::RuntimeError("Compute program reads constant buffer {}", cbuf_index);
@@ -1393,27 +1543,40 @@ u32 ComputeEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
     if (cbuf_offset < cbuf.size) {
         value = gpu_memory->Read<u32>(cbuf.Address() + cbuf_offset);
     }
-    cbuf_values.emplace(MakeCbufKey(cbuf_index, cbuf_offset), value);
+    cbuf_values.emplace(key, value);
     return value;
 }
 
 Shader::TextureType ComputeEnvironment::ReadTextureType(u32 handle) {
-    const auto& regs{kepler_compute->regs};
-    const auto& qmd{kepler_compute->launch_description};
-    auto entry = ReadTextureInfo(regs.tic.Address(), regs.tic.limit, qmd.linked_tsc != 0, handle);
+    if (!is_detached && kepler_compute != nullptr) {
+        const auto& regs{kepler_compute->regs};
+        const auto& qmd{kepler_compute->launch_description};
+        via_header_index = qmd.linked_tsc != 0;
+        tex_header_address = regs.tic.Address();
+        tex_header_limit = regs.tic.limit;
+    }
+    auto entry = ReadTextureInfo(tex_header_address, tex_header_limit, via_header_index, handle);
     const Shader::TextureType result{ConvertTextureType(entry)};
     texture_types.emplace(handle, result);
     return result;
 }
 
 Shader::TexturePixelFormat ComputeEnvironment::ReadTexturePixelFormat(u32 handle) {
-    const auto& regs{kepler_compute->regs};
-    const auto& qmd{kepler_compute->launch_description};
-    auto entry = ReadTextureInfo(regs.tic.Address(), regs.tic.limit, qmd.linked_tsc != 0, handle);
+    if (!is_detached && kepler_compute != nullptr) {
+        const auto& regs{kepler_compute->regs};
+        const auto& qmd{kepler_compute->launch_description};
+        via_header_index = qmd.linked_tsc != 0;
+        tex_header_address = regs.tic.Address();
+        tex_header_limit = regs.tic.limit;
+    }
+    auto entry = ReadTextureInfo(tex_header_address, tex_header_limit, via_header_index, handle);
     const Shader::TexturePixelFormat result(ConvertTexturePixelFormat(entry));
     const bool inserted{texture_pixel_formats.emplace(handle, result).second};
-    if (inserted && result == Shader::TexturePixelFormat::R16_FLOAT &&
-        kepler_compute->IsNativeMode() && std::getenv("EDEN_NATIVE_DRAW_DIAGNOSTICS")) {
+    if (inserted && !is_detached && kepler_compute != nullptr &&
+        result == Shader::TexturePixelFormat::R16_FLOAT && kepler_compute->IsNativeMode() &&
+        std::getenv("EDEN_NATIVE_DRAW_DIAGNOSTICS")) {
+        const auto& regs{kepler_compute->regs};
+        const auto& qmd{kepler_compute->launch_description};
         const auto pair{Tegra::Texture::TexturePair(handle, qmd.linked_tsc != 0)};
         const u32 index{Tegra::Texture::TextureHeaderIndex(
             pair.first, regs.tic.limit,
