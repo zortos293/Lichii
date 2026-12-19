@@ -102,6 +102,7 @@ private:
     void CloseCachedReferenceLocked(std::unique_lock<std::mutex>& lk, const std::string& path);
     void CloseReferenceLocked(FileReference& reference);
     void CloseFileLocked(FileReference& reference);
+    void NotifyWritebackErrorLocked(const FileReference& reference);
     void EvictSingleReferenceLocked();
     void InsertReferenceIntoListLocked(FileReference& reference);
     void RemoveReferenceFromListLocked(FileReference& reference);
@@ -144,6 +145,7 @@ public:
     ~RealVfsDirectory() override;
 
     std::shared_ptr<const std::atomic_bool> WatchWritebackErrors() override;
+    bool Flush() override;
 
     VirtualFile GetFileRelative(std::string_view relative_path) const override;
     VirtualDir GetDirectoryRelative(std::string_view relative_path) const override;
@@ -166,6 +168,7 @@ public:
     Result DeleteFileWithResult(std::string_view name) override;
     bool Rename(std::string_view name) override;
     std::string GetFullPath() const override;
+    std::optional<std::filesystem::path> GetRealHostPath() const override;
     std::map<std::string, VfsEntryType, std::less<>> GetEntries() const override;
 
 private:
