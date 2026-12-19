@@ -25,6 +25,7 @@
 #endif
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
+#include "video_core/renderer_vulkan/vk_storage_view.h"
 #include "video_core/texture_cache/depth_image_reuse.h"
 #include "video_core/texture_cache/image_view_base.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
@@ -641,6 +642,32 @@ struct ImagePoolKey {
     bool operator==(const ImagePoolKey&) const = default;
 };
 
+/// How the host images of an image are created: its view format list, the host format that
+/// replaces SurfaceFormat's for some ASTC (decoded to RGBA8, or re-compressed to BC1 when opaque),
+/// the format that results and its texel (or block) size, and whether the transient image pool
+/// may hold them. Image::Image and Image::ScaleUp both take it from the image's own, unscaled
+/// info, so the original and the scaled image are what Image::CreatedFormat, CreatedTexelBytes
+/// and ViewFormats say.
+struct ImageHostFormats {
+    std::span<const VkFormat> view_formats;
+    std::optional<VkFormat> format_override;
+    VkFormat format{};
+    u32 texel_bytes{};
+    bool transient_reuse{};
+};
+
+[[nodiscard]] ImageHostFormats ChooseImageHostFormats(TextureCacheRuntime& runtime,
+                                                      const VideoCommon::ImageInfo& info);
+
+/// The scaled copy of an image of `info` (Image::ScaleUp), at `scaled_info`'s size and in the
+/// formats ChooseImageHostFormats gives `info`, not `scaled_info`: a scaled size could change the
+/// choice (a huge ASTC array is decided by its size). Taken from the transient image pool where
+/// the choice allows it; `reuse_key` is set to the pool key of the image, or left invalid.
+[[nodiscard]] vk::Image MakeScaledImage(TextureCacheRuntime& runtime,
+                                        const VideoCommon::ImageInfo& info,
+                                        const VideoCommon::ImageInfo& scaled_info,
+                                        VideoCommon::TransientImageReuseKey& reuse_key);
+
 class Image : public VideoCommon::ImageBase {
 public:
     explicit Image(TextureCacheRuntime&, const VideoCommon::ImageInfo& info, GPUVAddr gpu_addr,
@@ -702,6 +729,22 @@ public:
 
     [[nodiscard]] VkImageAspectFlags AspectMask() const noexcept {
         return aspect_mask;
+    }
+
+    /// The formats the image was created mutable for: more than one makes it mutable, and with
+    /// VK_KHR_image_format_list they are its view format list.
+    [[nodiscard]] std::span<const VkFormat> ViewFormats() const noexcept {
+        return created_view_formats;
+    }
+
+    /// The format the image was created with (its host format, after any ASTC override).
+    [[nodiscard]] VkFormat CreatedFormat() const noexcept {
+        return created_format;
+    }
+
+    /// The size of a texel (or block) of the image's host format.
+    [[nodiscard]] u32 CreatedTexelBytes() const noexcept {
+        return created_texel_bytes;
     }
 
     [[nodiscard]] VkImageUsageFlags UsageFlags() const noexcept {
@@ -889,6 +932,9 @@ private:
     std::vector<vk::ImageView> storage_image_views;
     std::vector<vk::ImageView> storage_layer_views; ///< By host level * layers + layer
     VkImageAspectFlags aspect_mask = 0;
+    std::span<const VkFormat> created_view_formats;
+    VkFormat created_format{};
+    u32 created_texel_bytes{};
     bool initialized = false;
 
     std::optional<Framebuffer> scale_framebuffer;
@@ -996,7 +1042,15 @@ private:
         std::array<std::array<vk::ImageView, Shader::NUM_TEXTURE_TYPES>,
                    static_cast<size_t>(Shader::ImageFormat::R32G32B32A32_UINT) + 1> formats;
         std::array<vk::ImageView, Shader::NUM_TEXTURE_TYPES> typeless;
+        /// Accesses StorageView refused, which are given the typeless view.
+        // No initializer: emplace() zeroes it, and one makes Clang + libstdc++ reject emplace().
+        std::array<std::array<bool, Shader::NUM_TEXTURE_TYPES>,
+                   static_cast<size_t>(Shader::ImageFormat::R32G32B32A32_UINT) + 1>
+            refused;
     };
+
+    [[nodiscard]] VkFormat TypelessStorageFormat() const;
+    [[nodiscard]] VkImageView TypelessStorageView(Shader::TextureType texture_type);
 
     [[nodiscard]] vk::ImageView MakeView(VkFormat vk_format, VkImageAspectFlags aspect_mask,
                                          std::optional<Shader::TextureType> texture_type = std::nullopt);
@@ -1016,6 +1070,10 @@ private:
     std::unique_ptr<NullImages> null_images;
     mutable std::array<vk::ImageView, Shader::NUM_TEXTURE_TYPES> image_views;
     std::optional<StorageViews> storage_views;
+    /// The backing image's host format, texel size, view format list and aspect (StorageView).
+    StorageViewImage storage_image;
+    /// The format of typeless storage views, or VK_FORMAT_UNDEFINED to take SurfaceFormat's.
+    VkFormat typeless_storage_format{};
     struct ReadFormatView {
         PixelFormat format;
         Shader::TextureType texture_type;
