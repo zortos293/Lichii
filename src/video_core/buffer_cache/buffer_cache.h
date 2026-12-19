@@ -2955,15 +2955,7 @@ bool BufferCache<P>::ComputeWritesHoldGpuData() {
                               native ? (std::min)(binding.size,
                                                   channel_state->compute_storage_write_marks[index])
                                      : binding.size;
-                          // Large native compute arenas (e.g. 8-64 MiB particle/physics heaps)
-                          // are written in slices, so requiring every byte to be GPU-modified
-                          // forces multi-second driver stalls mid-frame even after GPU writes.
-                          constexpr u32 LargeNativeArenaBytes = 1U << 20;
-                          if (native && size >= LargeNativeArenaBytes) {
-                              holds &= IsRegionGpuModified(binding.device_addr, size);
-                          } else {
-                              holds &= IsRegionFullyGpuModified(binding.device_addr, size);
-                          }
+                          holds &= IsRegionFullyGpuModified(binding.device_addr, size);
                       });
     ForEachEnabledBit(channel_state->enabled_compute_texture_buffers &
                           channel_state->written_compute_texture_buffers,

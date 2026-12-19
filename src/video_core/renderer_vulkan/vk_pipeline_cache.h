@@ -266,8 +266,7 @@ public:
 
     void TickFrame(bool allow_evict = true);
 
-    [[nodiscard]] ComputePipeline* CurrentComputePipeline(u64& native_key,
-                                                          bool* skipped_async = nullptr);
+    [[nodiscard]] ComputePipeline* CurrentComputePipeline(u64& native_key);
     /// EDEN_NX2_RENDER_UNLEND_DISPATCH, on the back: CurrentComputePipeline when it is a plain
     /// hit (the shader known, its entry built, no rebuild pending or due, no game hook acting);
     /// nullptr, having created or retired nothing, otherwise. A retire stamps GPURender's tick,
@@ -306,20 +305,6 @@ private:
         bool evicted{false};
     };
 
-    struct AsyncComputeBuild {
-        ComputePipelineLookupKey lookup{};
-        GPUVAddr code_address{};
-        std::unique_ptr<VideoCommon::ComputeEnvironment> environment;
-        std::shared_ptr<AsyncTranslationActivity> activity;
-        VideoCommon::ShaderJobHandle job;
-        ComputePipelineCacheEntry built;
-        std::chrono::microseconds gpu_setup_us{0};
-        std::chrono::microseconds translate_worker_us{0};
-        std::chrono::steady_clock::duration translate_wait{};
-        size_t snapshot_bytes{};
-        bool requires_synchronous_retry{false};
-    };
-
     [[nodiscard]] GraphicsPipeline* CurrentGraphicsPipelineSlowPath();
 
     [[nodiscard]] bool SkipPendingMeshDraw() const;
@@ -347,21 +332,8 @@ private:
     /// Finalizes a ready `AsyncRuntimeBuild` into `graphics_cache` and queues disk serialization.
     GraphicsPipeline* HarvestAsyncRuntimeBuild(AsyncRuntimeBuild& entry);
 
-    /// Harvests every completed entry in `async_runtime_builds` / `async_compute_builds`.
+    /// Harvests every completed entry in `async_runtime_builds`.
     void HarvestReadyAsyncGraphicsBuilds();
-    void HarvestReadyAsyncComputeBuilds();
-
-    /// Queues detached compute translation and creation onto `shader_jobs`.
-    AsyncSubmitResult StartAsyncComputePipeline(const ComputePipelineLookupKey& lookup,
-                                                const ShaderInfo* shader);
-
-    /// Finalizes a ready `AsyncComputeBuild` into `compute_cache` and queues disk serialization.
-    /// Returns false when invalidated or retryable so the caller retries synchronously.
-    bool HarvestAsyncComputeBuild(AsyncComputeBuild& entry);
-
-    void FinalizeComputeSerialization(const ComputePipelineCacheKey& key,
-                                      const ComputePipelineCacheEntry& entry,
-                                      VideoCommon::ComputeEnvironment& env);
 
     /// Completes and harvests all pending async runtime builds before shutting down `shader_jobs`.
     void DrainAsyncRuntimeBuilds();
@@ -441,8 +413,7 @@ private:
                                                      PipelineStatistics* statistics,
                                                      bool build_in_parallel,
                                                      std::shared_ptr<ShaderPools> emit_pools = nullptr,
-                                                     bool defer_local_memory = false,
-                                                     bool* retryable_failure = nullptr);
+                                                     bool defer_local_memory = false);
 
     /// Where CreateGraphicsPipeline and CreateComputePipeline build; `cpu_bytes` estimates the
     /// IR a deferred emission holds
@@ -552,13 +523,12 @@ private:
     u64 frame_count{};
     /// Wait budget of native draws for unbuilt pipelines left in this frame, in microseconds
     /// (native_async_draws = Bounded). Only touched on the GPU thread; reset in TickFrame.
-    s64 native_wait_budget_us{2000};
+    s64 native_wait_budget_us{8000};
     s64 native_wait_used_us{}; ///< Budget spent since the last 10 s log line.
     std::deque<std::pair<u64, std::unique_ptr<GraphicsPipeline>>> evicted_pipelines; ///< (tick, pipeline)
     std::unordered_set<u64> used_and_evicted; ///< Key hashes of pipelines used this session, evicted since
     std::unordered_set<u64> evicted_hashes;   ///< Key hashes of evicted pipelines not created again
     std::unordered_set<u64> synchronous_runtime_retries;
-    ::Common::unordered_set<ComputePipelineLookupKey> synchronous_compute_retries;
     VideoCommon::EvictedPointerSlots evicted_pointer_slots;
     /// The SPIR-V and stage infos of evicted pipelines, which build them again when used again
     VideoCommon::BoundedStore<GraphicsPipelineCacheKey, KeptGraphicsStages> kept_stages{0};
@@ -573,9 +543,6 @@ private:
     ::Common::unordered_map<GraphicsPipelineCacheKey, std::unique_ptr<AsyncRuntimeBuild>>
         async_runtime_builds;
     size_t pending_async_snapshot_bytes{};
-    ::Common::unordered_map<ComputePipelineLookupKey, std::unique_ptr<AsyncComputeBuild>>
-        async_compute_builds;
-    size_t pending_async_compute_snapshot_bytes{};
 
     ShaderPools main_pools;
     std::mutex spare_pools_mutex;

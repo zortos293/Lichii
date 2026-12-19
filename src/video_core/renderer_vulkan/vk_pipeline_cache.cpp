@@ -1056,18 +1056,10 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         device.SupportsTransformFeedbackProvokingVertexPreservation();
 
     const size_t cpu_threads = GetTotalPipelineWorkers();
-    size_t driver_threads =
+    const size_t driver_threads =
         device.HasBrokenParallelShaderCompiling()
             ? 1
             : std::min(cpu_threads, std::max<size_t>(std::thread::hardware_concurrency() / 2, 2));
-    if (device.IsAmdLegacyGcn()) {
-        driver_threads = std::min<size_t>(driver_threads, 2);
-    } else if (driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY) {
-        // NVIDIA's compiler saturates around 4 concurrent workers on large native shaders;
-        // spawning 12+ driver threads nearly doubles single-shader wait latency and starves
-        // guest CPU threads without improving total throughput.
-        driver_threads = std::min<size_t>(driver_threads, 4);
-    }
     if (device.IsExtGraphicsPipelineLibraryEnabled() &&
         !device.HasBrokenParallelShaderCompiling() &&
         !device.IsKhrPipelineExecutablePropertiesEnabled()) {
@@ -1077,7 +1069,8 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
     }
     shader_jobs.emplace(VideoCommon::ShaderJobConfig{
         .cpu_threads = cpu_threads,
-        .driver_threads = driver_threads,
+        .driver_threads = device.IsAmdLegacyGcn() ? std::min<size_t>(driver_threads, 2)
+                                                  : driver_threads,
         .name = "VkShader",
     });
 }
@@ -1381,7 +1374,7 @@ ComputePipelineLookupKey PipelineCache::DispatchLookupKey(
     return {key, qmd.local_pos_alloc + qmd.local_crs_alloc, high};
 }
 
-ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key, bool* skipped_async) {
+ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
     VideoCommon::GpuSplit::BackOwned("PipelineCache::CurrentComputePipeline");
 
     const ShaderInfo* const shader{ComputeShader()};
@@ -1396,7 +1389,6 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key, bool* sk
         .workgroup_size{qmd.block_dim_x, qmd.block_dim_y, qmd.block_dim_z},
     };
     const ComputePipelineLookupKey lookup{DispatchLookupKey(key)};
-    HarvestReadyAsyncComputeBuilds();
     auto it{FindComputePipeline(compute_cache, lookup)};
     if (it == compute_cache.end() && scheduled_compute_prebuild) {
         const bool nonblocking_async =
@@ -1420,63 +1412,6 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key, bool* sk
                                               std::move(stored_entry));
                 }
                 it = FindComputePipeline(compute_cache, lookup);
-            }
-        }
-    }
-    const bool consume_sync_retry =
-        it == compute_cache.end() && synchronous_compute_retries.erase(lookup) > 0;
-    const bool allow_async_compute =
-        it == compute_cache.end() && !consume_sync_retry && skipped_async != nullptr &&
-        use_asynchronous_shaders && NativeMode() != NativePendingMode::Wait && shader_jobs;
-    if (allow_async_compute) {
-        const auto log_skipped_compute = [] {
-            static std::atomic<u64> skipped{};
-            if ((skipped.fetch_add(1, std::memory_order_relaxed) & 255) == 0) {
-                LOG_INFO(Render_Vulkan,
-                         "Async shaders: {} compute dispatches skipped for unbuilt pipelines",
-                         skipped.load(std::memory_order_relaxed));
-            }
-        };
-        auto async_it = async_compute_builds.find(lookup);
-        AsyncSubmitResult submit_result = AsyncSubmitResult::Submitted;
-        if (async_it == async_compute_builds.end()) {
-            submit_result = StartAsyncComputePipeline(lookup, shader);
-            if (submit_result == AsyncSubmitResult::Submitted) {
-                async_it = async_compute_builds.find(lookup);
-            }
-        }
-        if (submit_result == AsyncSubmitResult::DeferredQueueFull) {
-            *skipped_async = true;
-            log_skipped_compute();
-            return nullptr;
-        }
-        if (async_it != async_compute_builds.end()) {
-            AsyncComputeBuild& pending = *async_it->second;
-            if (!pending.job.Ready() && NativeMode() == NativePendingMode::Bounded) {
-                const auto wait_begin = std::chrono::steady_clock::now();
-                const bool ready = WaitWithinBudget(
-                    native_wait_budget_us, native_wait_used_us,
-                    [&](std::chrono::microseconds timeout) {
-                        return shader_jobs->WaitFor(pending.job, timeout);
-                    });
-                pending.translate_wait += std::chrono::steady_clock::now() - wait_begin;
-                LogBoundedWaits();
-                (void)ready;
-            }
-            if (!pending.job.Ready()) {
-                *skipped_async = true;
-                log_skipped_compute();
-                return nullptr;
-            }
-            auto completed = std::move(async_it->second);
-            pending_async_compute_snapshot_bytes -= completed->snapshot_bytes;
-            async_compute_builds.erase(async_it);
-            if (HarvestAsyncComputeBuild(*completed)) {
-                it = FindComputePipeline(compute_cache, lookup);
-            } else {
-                // Consume the retry marker on this immediate synchronous fallback so future
-                // dispatches of other layouts or recoveries remain eligible for async translation.
-                synchronous_compute_retries.erase(lookup);
             }
         }
     }
@@ -1554,7 +1489,7 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key, bool* sk
     }
     if (!ServesLookup(it->first, lookup)) {
         // A rebuild for another dispatch's layout finished: this one needs its own.
-        return CurrentComputePipeline(native_key, skipped_async);
+        return CurrentComputePipeline(native_key);
     }
     if (VideoCommon::StutterTrace::Enabled() && !std::exchange(entry->used, true)) {
         VideoCommon::StutterTrace::CountLookup(
@@ -3323,7 +3258,6 @@ void PipelineCache::TickFrame(bool allow_evict) {
         graphics_libraries.Report();
     }
     HarvestReadyAsyncGraphicsBuilds();
-    HarvestReadyAsyncComputeBuilds();
     while (!evicted_pipelines.empty() && scheduler.IsFree(evicted_pipelines.front().first) &&
            (!evicted_pipelines.front().second || evicted_pipelines.front().second->IsBuilt())) {
         evicted_pipelines.pop_front();
@@ -4947,245 +4881,11 @@ void PipelineCache::HarvestReadyAsyncGraphicsBuilds() {
     }
 }
 
-void PipelineCache::HarvestReadyAsyncComputeBuilds() {
-    if (async_compute_builds.empty()) {
-        return;
-    }
-    std::vector<ComputePipelineLookupKey> ready_keys;
-    for (const auto& [key, entry] : async_compute_builds) {
-        if (entry->job.Ready()) {
-            ready_keys.push_back(key);
-        }
-    }
-    for (const ComputePipelineLookupKey& key : ready_keys) {
-        const auto it = async_compute_builds.find(key);
-        if (it == async_compute_builds.end()) {
-            continue;
-        }
-        auto entry = std::move(it->second);
-        pending_async_compute_snapshot_bytes -= entry->snapshot_bytes;
-        async_compute_builds.erase(it);
-        HarvestAsyncComputeBuild(*entry);
-    }
-}
-
-void PipelineCache::FinalizeComputeSerialization(const ComputePipelineCacheKey& key,
-                                                 const ComputePipelineCacheEntry& entry,
-                                                 VideoCommon::ComputeEnvironment& env) {
-    if (const char* directory = std::getenv("EDEN_NX2_SHADER_DUMP");
-        directory && !entry.pipeline && env.CanBeSerialized()) {
-        const auto path = std::filesystem::path{directory} /
-                          fmt::format("failed-compute-{:016x}-v{}.env", key.unique_hash,
-                                      CACHE_VERSION);
-        std::ofstream file{path, std::ios::binary};
-        if (file) {
-            env.Serialize(file, host_info.EnvironmentReadProperties());
-            LOG_INFO(Render_Vulkan, "Captured failed compute environment: {} written={}",
-                     path.string(), file.good());
-        }
-    }
-    if (!entry.pipeline || pipeline_cache_filename.empty()) {
-        return;
-    }
-    serialization_thread.QueueWork([this, key, env_ = std::move(env)] {
-        const std::array<const GenericEnvironment*, 1> envs{&env_};
-        const std::vector<u8> payload{VideoCommon::SerializePipelinePayload(
-            std::span(reinterpret_cast<const char*>(&key), sizeof(key)), envs,
-            host_info.EnvironmentReadProperties())};
-        if (!payload.empty()) {
-            cache_v2->Writer().Append(VideoCommon::ShaderCacheV2::RecordKind::Compute,
-                                      ComputeRecordKey(payload), payload);
-        }
-    });
-    QueueVulkanPipelineCacheFlush();
-}
-
-PipelineCache::AsyncSubmitResult PipelineCache::StartAsyncComputePipeline(
-    const ComputePipelineLookupKey& lookup, const ShaderInfo* shader) {
-    constexpr size_t MaxPendingComputeBuilds = 32;
-    constexpr size_t MaxPendingComputeSnapshotBytes = 32ULL << 20;
-    if (!shader_jobs) {
-        return AsyncSubmitResult::Unsupported;
-    }
-    HarvestReadyAsyncComputeBuilds();
-    if (async_compute_builds.size() >= MaxPendingComputeBuilds ||
-        pending_async_compute_snapshot_bytes >= MaxPendingComputeSnapshotBytes) {
-        return AsyncSubmitResult::DeferredQueueFull;
-    }
-    const auto& tic = kepler_compute->regs.tic;
-    const u64 incoming_pool_bytes = VideoCommon::TexturePoolBytes(tic.limit);
-    const std::optional<u64> pool_last =
-        VideoCommon::TexturePoolLastAddress(tic.Address(), tic.limit);
-    if (!VideoCommon::CanFlushTexturePool(tic.limit) || !pool_last ||
-        !gpu_memory->IsWithinGPUAddressRange(*pool_last)) {
-        return AsyncSubmitResult::Unsupported;
-    }
-    const auto& qmd = kepler_compute->launch_description;
-    const u32 enable_mask = qmd.const_buffer_enable_mask.Value();
-    size_t incoming_snapshot_bytes = static_cast<size_t>(incoming_pool_bytes);
-    for (size_t index = 0; index < Tegra::Engines::KeplerCompute::NumConstBuffers; ++index) {
-        if (((enable_mask >> index) & 1U) == 0) {
-            continue;
-        }
-        const u32 size = qmd.const_buffer_config[index].size.Value();
-        if (size == 0) {
-            continue;
-        }
-        if (size > Tegra::Engines::Maxwell3D::Regs::MaxConstBufferSize) {
-            return AsyncSubmitResult::Unsupported;
-        }
-        incoming_snapshot_bytes += size;
-    }
-    if (incoming_snapshot_bytes > MaxPendingComputeSnapshotBytes ||
-        pending_async_compute_snapshot_bytes >
-            MaxPendingComputeSnapshotBytes - incoming_snapshot_bytes) {
-        return AsyncSubmitResult::DeferredQueueFull;
-    }
-
-    const auto setup_begin = std::chrono::steady_clock::now();
-    gpu_memory->FlushRegion(tic.Address(), incoming_pool_bytes);
-    auto tex_pool_snapshot = std::make_shared<std::vector<u8>>(incoming_pool_bytes);
-    gpu_memory->ReadBlockUnsafe(tic.Address(), tex_pool_snapshot->data(), incoming_pool_bytes);
-
-    const GPUVAddr program_base{kepler_compute->regs.code_loc.Address()};
-    auto env = std::make_unique<ComputeEnvironment>(*kepler_compute, *gpu_memory, program_base,
-                                                    qmd.program_start, shader->lowered_native);
-    env->SetCachedSize(shader->size_bytes);
-    if (!env->DetachFromLiveState(tex_pool_snapshot)) {
-        return AsyncSubmitResult::Unsupported;
-    }
-
-    std::vector<AsyncRange> tracked_ranges;
-    bool unbounded_reads = env->HasUnboundInstructions();
-    const auto [code_addr, code_size] = env->CodeGuestRange();
-    if (code_size == 0) {
-        unbounded_reads = true;
-    } else {
-        const auto spans = gpu_memory->GetSubmappedDeviceRange(code_addr, code_size);
-        if (spans.empty()) {
-            unbounded_reads = true;
-        } else {
-            for (const auto& [daddr, span_size] : spans) {
-                tracked_ranges.push_back({daddr, span_size});
-            }
-        }
-    }
-
-    auto entry = std::make_unique<AsyncComputeBuild>();
-    entry->lookup = lookup;
-    entry->code_address = program_base + qmd.program_start;
-    entry->snapshot_bytes = tex_pool_snapshot->size() + env->DetachedCbufBytes();
-    entry->environment = std::move(env);
-    entry->activity = RegisterAsyncTranslation(std::move(tracked_ranges), unbounded_reads);
-    struct AsyncComputeCpuGuard {
-        explicit AsyncComputeCpuGuard(std::shared_ptr<AsyncTranslationActivity> activity_)
-            : activity{std::move(activity_)} {}
-        ~AsyncComputeCpuGuard() {
-            if (activity) {
-                activity->MarkCpuDone();
-            }
-        }
-        std::shared_ptr<AsyncTranslationActivity> activity;
-    };
-    auto cpu_guard = std::make_shared<AsyncComputeCpuGuard>(entry->activity);
-    entry->gpu_setup_us = std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now() - setup_begin);
-    AsyncComputeBuild* const raw_entry = entry.get();
-    const u64 code_bytes = shader->size_bytes;
-    entry->job = shader_jobs->Submit({
-        .priority = VideoCommon::ShaderJobPriority::Soon,
-        .cpu_bytes = TranslationBytes(code_bytes),
-        .cpu = [this, raw_entry, cpu_guard = std::move(cpu_guard)](
-                   VideoCommon::ShaderJobContext& ctx) -> VideoCommon::ShaderDriverStage {
-            if (ctx.StopRequested() ||
-                (raw_entry->activity && raw_entry->activity->IsInvalidated())) {
-                return {};
-            }
-            const auto translate_begin = std::chrono::steady_clock::now();
-            std::shared_ptr<ShaderPools> emit_pools = TakeSparePools();
-            ShaderPools& pools = *emit_pools;
-            try {
-                raw_entry->built = CreateComputePipeline(
-                    pools, raw_entry->lookup, *raw_entry->environment, nullptr, true,
-                    std::move(emit_pools), false, &raw_entry->requires_synchronous_retry);
-            } catch (const VideoCommon::DetachedShaderStateRequired&) {
-                raw_entry->requires_synchronous_retry = true;
-            }
-            if (emit_pools) {
-                ReturnPools(std::move(emit_pools));
-            }
-            raw_entry->translate_worker_us =
-                std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - translate_begin);
-            return {};
-        },
-    });
-    VideoCommon::ShaderJobScheduler* const scheduler_ptr = &*shader_jobs;
-    const VideoCommon::ShaderJobHandle job_handle = entry->job;
-    entry->activity->SetCancelCallback(
-        [scheduler_ptr, job_handle] { scheduler_ptr->Cancel(job_handle); });
-    pending_async_compute_snapshot_bytes += entry->snapshot_bytes;
-    async_compute_builds.emplace(lookup, std::move(entry));
-    return AsyncSubmitResult::Submitted;
-}
-
-bool PipelineCache::HarvestAsyncComputeBuild(AsyncComputeBuild& entry) {
-    const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
-    ReportRuntimePipeline(
-        RuntimeBuild::Compute, entry.gpu_setup_us + entry.translate_wait,
-        fmt::format("pipeline={:016x} s6:{:016x} address={:#x} translate_wait_ms={:.1f} "
-                    "translate_worker_ms={:.1f} async=1",
-                    entry.lookup.key.Hash(), entry.lookup.key.unique_hash, entry.code_address,
-                    ms(entry.translate_wait), ms(entry.translate_worker_us)));
-    const bool job_failed = entry.job.Exception() != nullptr;
-    if (entry.requires_synchronous_retry || job_failed ||
-        (entry.activity && entry.activity->IsInvalidated())) {
-        if (entry.built.pipeline) {
-            retired_compute_pipelines.emplace_back(scheduler.CurrentTick(),
-                                                   std::move(entry.built.pipeline));
-        }
-        if (entry.requires_synchronous_retry || job_failed) {
-            constexpr size_t MaxRetryKeys = 8192;
-            if (synchronous_compute_retries.size() >= MaxRetryKeys) {
-                synchronous_compute_retries.erase(synchronous_compute_retries.begin());
-            }
-            synchronous_compute_retries.insert(entry.lookup);
-        }
-        return false;
-    }
-    entry.built.dispatch_key = entry.lookup;
-    const auto stored_key =
-        entry.built.pipeline
-            ? TranslatedComputeKey(entry.lookup, entry.built.depends_on_local_memory_layout)
-            : entry.lookup;
-    auto [cache_it, inserted] = compute_cache.try_emplace(stored_key);
-    if (!inserted && cache_it->second.pipeline) {
-        // Keep an already-published usable pipeline rather than replacing it with a late async
-        // build that may have seen stale/null pointer slots.
-        if (entry.built.pipeline) {
-            retired_compute_pipelines.emplace_back(scheduler.CurrentTick(),
-                                                   std::move(entry.built.pipeline));
-        }
-        if (entry.environment) {
-            entry.environment->ReleaseDetachedSnapshots();
-        }
-        return true;
-    }
-    cache_it->second = std::move(entry.built);
-    if (entry.environment) {
-        entry.environment->ReleaseDetachedSnapshots();
-        FinalizeComputeSerialization(entry.lookup.key, cache_it->second, *entry.environment);
-    }
-    return true;
-}
-
 void PipelineCache::DrainAsyncRuntimeBuilds() {
     ClearAsyncTranslationCallbacks();
     if (!shader_jobs) {
         async_runtime_builds.clear();
         pending_async_snapshot_bytes = 0;
-        async_compute_builds.clear();
-        pending_async_compute_snapshot_bytes = 0;
         return;
     }
     for (auto& [key, entry] : async_runtime_builds) {
@@ -5194,12 +4894,6 @@ void PipelineCache::DrainAsyncRuntimeBuilds() {
     }
     async_runtime_builds.clear();
     pending_async_snapshot_bytes = 0;
-    for (auto& [key, entry] : async_compute_builds) {
-        shader_jobs->RunOrWait(entry->job);
-        HarvestAsyncComputeBuild(*entry);
-    }
-    async_compute_builds.clear();
-    pending_async_compute_snapshot_bytes = 0;
 }
 
 std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
@@ -5281,15 +4975,38 @@ ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(const ComputePipe
     const auto lookup = DispatchLookupKey(key);
     auto entry{CreateComputePipeline(pools, lookup, env, nullptr, true, std::move(emit_pools))};
     entry.dispatch_key = lookup;
-    FinalizeComputeSerialization(key, entry, env);
+    if (const char* directory = std::getenv("EDEN_NX2_SHADER_DUMP");
+        directory && !entry.pipeline && env.CanBeSerialized()) {
+        const auto path = std::filesystem::path{directory} /
+                          fmt::format("failed-compute-{:016x}-v{}.env", key.unique_hash, CACHE_VERSION);
+        std::ofstream file{path, std::ios::binary};
+        if (file) {
+            env.Serialize(file, host_info.EnvironmentReadProperties());
+            LOG_INFO(Render_Vulkan, "Captured failed compute environment: {} written={}",
+                     path.string(), file.good());
+        }
+    }
+    if (!entry.pipeline || pipeline_cache_filename.empty()) {
+        return entry;
+    }
+    serialization_thread.QueueWork([this, key, env_ = std::move(env)] {
+        const std::array<const GenericEnvironment*, 1> envs{&env_};
+        const std::vector<u8> payload{VideoCommon::SerializePipelinePayload(
+            std::span(reinterpret_cast<const char*>(&key), sizeof(key)), envs,
+            host_info.EnvironmentReadProperties())};
+        if (!payload.empty()) {
+            cache_v2->Writer().Append(VideoCommon::ShaderCacheV2::RecordKind::Compute,
+                                      ComputeRecordKey(payload), payload);
+        }
+    });
+    QueueVulkanPipelineCacheFlush();
     return entry;
 }
 
 ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(
     ShaderPools& pools, const ComputePipelineLookupKey& lookup, Shader::Environment& env,
     PipelineStatistics* statistics, bool build_in_parallel,
-    std::shared_ptr<ShaderPools> emit_pools, bool defer_local_memory,
-    bool* retryable_failure) try {
+    std::shared_ptr<ShaderPools> emit_pools, bool defer_local_memory) try {
     SCOPE_EXIT {
         if (emit_pools) {
             ReturnPools(std::move(emit_pools));
@@ -5420,10 +5137,6 @@ ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(
     return {.failure = exception.what(),
             .refused_bound_buffer = VideoCommon::RetryableComputeHandleBank(env, exception.bank)};
 } catch (const Shader::Exception& exception) {
-    if (retryable_failure != nullptr) {
-        *retryable_failure = true;
-        return {};
-    }
     LOG_ERROR(Render_Vulkan, "Compute pipeline compilation failed shader={:#016x} pipeline={:#016x}: {}",
               lookup.key.unique_hash, lookup.key.Hash(), exception.what());
     return {.failure = exception.what()};

@@ -3999,14 +3999,10 @@ void RasterizerVulkan::DispatchCompute() {
     }
 
     u64 native_key{};
-    bool skipped_async = false;
     ComputePipeline* const pipeline{[&] {
         VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::PipelineLookup};
-        return pipeline_cache.CurrentComputePipeline(native_key, &skipped_async);
+        return pipeline_cache.CurrentComputePipeline(native_key);
     }()};
-    if (skipped_async) {
-        return;
-    }
     if (!pipeline) {
         if (kepler_compute->IsNativeMode()) throw Shader::RuntimeError("Native compute pipeline unavailable");
         return;
