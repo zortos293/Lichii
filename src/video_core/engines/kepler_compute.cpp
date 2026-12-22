@@ -676,6 +676,16 @@ bool KeplerCompute::DispatchNativeCompute(const NativeQmdScheduler::Descriptor& 
     if (!launch_description.block_dim_x || !launch_description.block_dim_y || !launch_description.block_dim_z)
         return false;
     dlss_chain.output_pass = false;
+    // Settle an outstanding prefix before any other replacement can take this launch.
+    const bool continuing = !deferred_launches.empty();
+    if (continuing) {
+        if (!dlss_chain.active && ProcessOutputMotionChain()) {
+            return true;
+        }
+        if (!ReplayOutputMotionChain()) {
+            return false;
+        }
+    }
     // Fortune's Weave's evaluation is 13 dispatches. Bound incomplete evaluations, including
     // skipped dispatches, so a missing output pass cannot keep the chain active indefinitely.
     constexpr u32 max_dispatches = 64;
@@ -838,7 +848,7 @@ bool KeplerCompute::DispatchNativeCompute(const NativeQmdScheduler::Descriptor& 
     if (BypassOotBaseNetwork()) {
         return true;
     }
-    if (!dlss_chain.active && ProcessOutputMotionChain()) {
+    if (!continuing && !dlss_chain.active && ProcessOutputMotionChain()) {
         return true;
     }
     bool dispatched = true;
@@ -1998,69 +2008,67 @@ bool KeplerCompute::ProcessOutputMotionChain() {
             (std::min)(output_motion_recent_count + 1, static_cast<u32>(OutputMotionHistory));
     };
     if (!OutputMotionReplacementEnabled()) {
-        output_motion_chain_ready = false;
-        output_motion_skip_next = 0;
-        record();
         return false;
     }
+    const auto next = deferred_launches.size();
     if (const auto pass = DecodeOutputMotionPass()) {
-        const bool done = TryOutputMotionUpscale(*pass);
-        if (done) {
-            const bool chain_complete = !output_motion_chain.empty() &&
-                                        output_motion_skip_next == output_motion_chain.size();
-            if (output_motion_chain.empty() || output_motion_skip_next == 0) {
-                // No pass of the learned chain ran this frame, so the recent list holds a full
-                // copy of the current chain (the title and gameplay can use different programs).
+        // A partial match must run natively even if the output could be replaced.
+        if ((next == 0 || next == output_motion_chain.size()) && TryOutputMotionUpscale(*pass)) {
+            if (next == 0) {
                 LearnOutputMotionChain(current);
                 output_motion_chain_ready = !output_motion_chain.empty();
-            } else if (!chain_complete) {
-                // A partial skip leaves no complete chain in the recent list. Record one full
-                // frame without skipping so the next output pass can learn the current chain.
-                output_motion_chain_ready = false;
-            } else {
-                output_motion_chain_ready = true;
+                deferred_launches.reserve(output_motion_chain.size());
             }
-            output_motion_skip_next = 0;
+            deferred_launches.clear();
             record();
             return true;
         }
         output_motion_chain_ready = false;
-        output_motion_skip_next = 0;
+    } else if (output_motion_chain_ready && !indirect_compute && !indirect_list_slot &&
+               next < output_motion_chain.size() && current == output_motion_chain[next]) {
+        deferred_launches.push_back(
+            {launch_description, regs.code_loc, regs.tic, regs.tsc, regs.tex_cb_index});
         record();
-        return false;
-    }
-    bool skip{};
-    if (output_motion_chain_ready && !output_motion_chain.empty() && !indirect_compute &&
-        !indirect_list_slot) {
-        const auto matches = [&](const OutputMotionDispatch& entry) {
-            return entry.program == current.program && entry.grid == current.grid &&
-                   entry.block == current.block;
-        };
-        if (output_motion_skip_next < output_motion_chain.size() &&
-            matches(output_motion_chain[output_motion_skip_next])) {
-            ++output_motion_skip_next;
-            skip = true;
-        } else if (matches(output_motion_chain.front())) {
-            output_motion_skip_next = 1;
-            skip = true;
-        } else {
-            output_motion_skip_next = 0;
-        }
-    } else {
-        output_motion_skip_next = 0;
-    }
-    record();
-    if (skip) {
-        static bool logged{};
-        if (!std::exchange(logged, true)) {
-            LOG_INFO(HW_GPU,
-                     "Output-resolution motion upscale: skipping the {}-pass reconstruction "
-                     "network",
-                     output_motion_chain.size());
-        }
         return true;
     }
+    record();
     return false;
+}
+
+bool KeplerCompute::ReplayOutputMotionChain() {
+    if (deferred_launches.empty()) {
+        return true;
+    }
+    output_motion_chain_ready = false;
+    const DeferredLaunch current{launch_description, regs.code_loc, regs.tic, regs.tsc,
+                                 regs.tex_cb_index};
+    const auto indirect = std::exchange(indirect_compute, std::nullopt);
+    const auto slot = std::exchange(indirect_list_slot, std::nullopt);
+    const auto restore = [&](const DeferredLaunch& saved) {
+        launch_description = saved.launch;
+        regs.code_loc = saved.code;
+        regs.tic = saved.tic;
+        regs.tsc = saved.tsc;
+        regs.tex_cb_index = saved.tex_cb_index;
+    };
+    SCOPE_EXIT {
+        restore(current);
+        indirect_compute = indirect;
+        indirect_list_slot = slot;
+        deferred_launches.clear();
+    };
+    for (const auto& saved : deferred_launches) {
+        restore(saved);
+        try {
+            rasterizer->DispatchCompute();
+        } catch (const VideoCommon::FireEmblemUpscale::DispatchReplaced&) {
+            continue;
+        } catch (const Shader::Exception& error) {
+            LOG_ERROR(HW_GPU, "Output motion replay failed: {}", error.what());
+            return false;
+        }
+    }
+    return true;
 }
 
 bool KeplerCompute::TryScarletUpscale() {

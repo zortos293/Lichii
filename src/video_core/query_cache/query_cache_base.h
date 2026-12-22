@@ -72,10 +72,7 @@ public:
         // A write can overlap only the timestamp, outside the normal four-byte probe.
         if (has_pending_timestamps.load(std::memory_order_acquire)) {
             std::scoped_lock lock(cache_mutex);
-            auto it = pending_timestamps.lower_bound(addr >= 15 ? addr - 15 : 0);
-            while (it != pending_timestamps.end() && it->first < addr + size) {
-                it = pending_timestamps.erase(it);
-            }
+            CancelPendingTimestamps(addr, size);
         }
         IterateCache<true>(addr, size,
                            [this](QueryLocation location) { InvalidateQuery(location); });
@@ -407,6 +404,17 @@ protected:
     }
 
     using ContentCache = ::Common::unordered_map<u64, ::Common::unordered_map<u32, QueryLocation>>;
+
+    // Caller holds cache_mutex. A wide report occupies [base, base + 16).
+    void CancelPendingTimestamps(DAddr addr, u64 size) {
+        auto it = pending_timestamps.lower_bound(addr >= 15 ? addr - 15 : 0);
+        while (it != pending_timestamps.end() && it->first < addr + size) {
+            it = pending_timestamps.erase(it);
+        }
+        if (pending_timestamps.empty()) {
+            has_pending_timestamps.store(false, std::memory_order_release);
+        }
+    }
 
     bool IsWideQuery(QueryLocation location);
     void InvalidateQuery(QueryLocation location);

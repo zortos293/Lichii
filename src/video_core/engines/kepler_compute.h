@@ -343,9 +343,9 @@ private:
     static constexpr size_t OutputMotionHistory = 64;
     /// Validates a direct full-viewport 2x output-motion pass before it is dispatched.
     std::optional<OutputMotionPass> DecodeOutputMotionPass() const;
-    /// Draws the pass with the built-in temporal upscale (no guest network or host DLSS/FSR).
+    /// Tries the host upscaler and the depthless temporal fallback.
     bool TryOutputMotionUpscale(const OutputMotionPass& pass);
-    /// Replaces/skips the validated output pass and its learned preceding network passes.
+    /// Defers matching network launches until output replacement succeeds or replay is needed.
     bool ProcessOutputMotionChain();
     /// Learns the preceding chain from the recent dispatches, bounded by an image-storing pass.
     void LearnOutputMotionChain(const OutputMotionDispatch& output);
@@ -353,7 +353,17 @@ private:
     std::array<OutputMotionDispatch, OutputMotionHistory> output_motion_recent{};
     u32 output_motion_recent_count{};
     u32 output_motion_recent_head{};
-    u32 output_motion_skip_next{};
+    // Direct launches only. Keep the bindings that DispatchCompute reads, without
+    // copying the full register file or re-running QMD releases on fallback.
+    struct DeferredLaunch {
+        LaunchParams launch;
+        decltype(Regs::code_loc) code;
+        decltype(Regs::tic) tic;
+        decltype(Regs::tsc) tsc;
+        u32 tex_cb_index;
+    };
+    std::vector<DeferredLaunch> deferred_launches;
+    bool ReplayOutputMotionChain();
     bool output_motion_chain_ready{};
     void CaptureLegendsZAInputs();
     void TryLegendsZAUpscale();

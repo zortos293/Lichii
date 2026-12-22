@@ -318,11 +318,18 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         const u64 timestamp = has_timestamp ? impl->gpu.GetTicks() : 0;
         WriteImmediate(addr, cpu_addr, payload, has_timestamp, mirrored, timestamp);
         streamer->AddSyncValue(cpu_addr, payload, has_timestamp ? 8 : 4);
-        if (has_timestamp && !mirrored && Settings::CurrentProgramIsSwitch2()) {
+        // Immediate payloads bypass region invalidation. Retire older reports before
+        // WFI can append their timestamps after this newer payload.
+        const bool defer = has_timestamp && !mirrored && Settings::CurrentProgramIsSwitch2();
+        if (defer || (has_pending_timestamps.load(std::memory_order_acquire) &&
+                      page_filter.Any(cpu_addr, has_timestamp ? 16 : 4))) {
             std::scoped_lock lock(cache_mutex);
-            page_filter.Mark(cpu_addr, 16);
-            pending_timestamps.insert_or_assign(cpu_addr, timestamp);
-            has_pending_timestamps.store(true, std::memory_order_release);
+            CancelPendingTimestamps(cpu_addr, has_timestamp ? 16 : 4);
+            if (defer) {
+                page_filter.Mark(cpu_addr, 16);
+                pending_timestamps.emplace(cpu_addr, timestamp);
+                has_pending_timestamps.store(true, std::memory_order_release);
+            }
         }
         return;
     }
@@ -476,11 +483,12 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         std::scoped_lock lock(cache_mutex);
         auto it1 = cached_queries.try_emplace(cont_addr);
         page_filter.Mark(cpu_addr, 16);
+        if (!pending_timestamps.empty()) {
+            CancelPendingTimestamps(cpu_addr, has_timestamp ? 16 : 4);
+        }
         if (sync_timestamp) {
-            pending_timestamps.insert_or_assign(cpu_addr, report_timestamp);
+            pending_timestamps.emplace(cpu_addr, report_timestamp);
             has_pending_timestamps.store(true, std::memory_order_release);
-        } else {
-            pending_timestamps.erase(cpu_addr);
         }
         auto& sub_container = it1.first->second;
         auto [it_current, inserted] = sub_container.try_emplace(base, query_location);
