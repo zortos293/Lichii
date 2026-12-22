@@ -324,7 +324,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         if (defer || (has_pending_timestamps.load(std::memory_order_acquire) &&
                       page_filter.Any(cpu_addr, has_timestamp ? 16 : 4))) {
             std::scoped_lock lock(cache_mutex);
-            CancelPendingTimestamps(cpu_addr, has_timestamp ? 16 : 4);
+            CancelPendingTimestamps(cpu_addr, has_timestamp ? 16 : 4, sizeof(u64));
             if (defer) {
                 page_filter.Mark(cpu_addr, 16);
                 pending_timestamps.emplace(cpu_addr, timestamp);

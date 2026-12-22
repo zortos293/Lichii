@@ -329,6 +329,7 @@ private:
         GPUVAddr program{};
         std::array<u32, 3> grid{};
         std::array<u32, 3> block{};
+        bool publishes_completion{};
         bool operator==(const OutputMotionDispatch&) const = default;
     };
     struct OutputMotionPass {
@@ -346,9 +347,11 @@ private:
     /// Tries the host upscaler and the depthless temporal fallback.
     bool TryOutputMotionUpscale(const OutputMotionPass& pass);
     /// Defers matching network launches until output replacement succeeds or replay is needed.
-    bool ProcessOutputMotionChain();
+    bool ProcessOutputMotionChain(const NativeQmdScheduler::Descriptor& qmd);
+    bool DependsOnOutputMotionChain() const;
     /// Learns the preceding chain from the recent dispatches, bounded by an image-storing pass.
     void LearnOutputMotionChain(const OutputMotionDispatch& output);
+    GPUVAddr output_motion_program{};
     std::vector<OutputMotionDispatch> output_motion_chain;
     std::array<OutputMotionDispatch, OutputMotionHistory> output_motion_recent{};
     u32 output_motion_recent_count{};

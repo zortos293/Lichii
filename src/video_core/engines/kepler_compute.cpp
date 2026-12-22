@@ -679,10 +679,10 @@ bool KeplerCompute::DispatchNativeCompute(const NativeQmdScheduler::Descriptor& 
     // Settle an outstanding prefix before any other replacement can take this launch.
     const bool continuing = !deferred_launches.empty();
     if (continuing) {
-        if (!dlss_chain.active && ProcessOutputMotionChain()) {
+        if (!dlss_chain.active && ProcessOutputMotionChain(qmd)) {
             return true;
         }
-        if (!ReplayOutputMotionChain()) {
+        if (!ReplayOutputMotionChain() && DependsOnOutputMotionChain()) {
             return false;
         }
     }
@@ -848,7 +848,7 @@ bool KeplerCompute::DispatchNativeCompute(const NativeQmdScheduler::Descriptor& 
     if (BypassOotBaseNetwork()) {
         return true;
     }
-    if (!continuing && !dlss_chain.active && ProcessOutputMotionChain()) {
+    if (!continuing && !dlss_chain.active && ProcessOutputMotionChain(qmd)) {
         return true;
     }
     bool dispatched = true;
@@ -1955,6 +1955,7 @@ bool KeplerCompute::TryOutputMotionUpscale(const OutputMotionPass& pass) {
 }
 
 void KeplerCompute::LearnOutputMotionChain(const OutputMotionDispatch& output) {
+    output_motion_program = output.program;
     output_motion_chain.clear();
     std::vector<OutputMotionDispatch> chain;
     bool bounded{};
@@ -1964,6 +1965,11 @@ void KeplerCompute::LearnOutputMotionChain(const OutputMotionDispatch& output) {
         const auto& recent = output_motion_recent[index];
         if (recent.program == output.program && recent.grid == output.grid &&
             recent.block == output.block) {
+            break;
+        }
+        // Only learn the suffix after the last guest-visible completion.
+        if (recent.publishes_completion) {
+            bounded = true;
             break;
         }
         const auto& handles = NativeImageHandles(recent.program);
@@ -1993,13 +1999,14 @@ void KeplerCompute::LearnOutputMotionChain(const OutputMotionDispatch& output) {
     }
 }
 
-bool KeplerCompute::ProcessOutputMotionChain() {
+bool KeplerCompute::ProcessOutputMotionChain(const NativeQmdScheduler::Descriptor& qmd) {
     const OutputMotionDispatch current{
         .program = regs.code_loc.Address() + launch_description.program_start,
         .grid = {launch_description.grid_dim_x.Value(), launch_description.grid_dim_y.Value(),
                  launch_description.grid_dim_z.Value()},
         .block = {launch_description.block_dim_x.Value(), launch_description.block_dim_y.Value(),
                   launch_description.block_dim_z.Value()},
+        .publishes_completion = NativeQmdScheduler::PublishesCompletion(qmd),
     };
     const auto record = [&] {
         output_motion_recent[output_motion_recent_head] = current;
@@ -2024,7 +2031,8 @@ bool KeplerCompute::ProcessOutputMotionChain() {
             return true;
         }
         output_motion_chain_ready = false;
-    } else if (output_motion_chain_ready && !indirect_compute && !indirect_list_slot &&
+    } else if (output_motion_chain_ready && !current.publishes_completion &&
+               !indirect_compute && !indirect_list_slot &&
                next < output_motion_chain.size() && current == output_motion_chain[next]) {
         deferred_launches.push_back(
             {launch_description, regs.code_loc, regs.tic, regs.tsc, regs.tex_cb_index});
@@ -2033,6 +2041,15 @@ bool KeplerCompute::ProcessOutputMotionChain() {
     }
     record();
     return false;
+}
+
+bool KeplerCompute::DependsOnOutputMotionChain() const {
+    // A rejected replay must not suppress an unrelated launch. Check the program
+    // even if changed constants or dimensions now prevent output decoding.
+    const GPUVAddr program = regs.code_loc.Address() + launch_description.program_start;
+    return program == output_motion_program || DecodeOutputMotionPass().has_value() ||
+           std::any_of(output_motion_chain.begin(), output_motion_chain.end(),
+                       [program](const auto& entry) { return entry.program == program; });
 }
 
 bool KeplerCompute::ReplayOutputMotionChain() {

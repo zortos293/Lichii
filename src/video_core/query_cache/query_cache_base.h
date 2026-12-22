@@ -406,9 +406,15 @@ protected:
     using ContentCache = ::Common::unordered_map<u64, ::Common::unordered_map<u32, QueryLocation>>;
 
     // Caller holds cache_mutex. A wide report occupies [base, base + 16).
-    void CancelPendingTimestamps(DAddr addr, u64 size) {
+    // Payload writes replace only the bytes they touch. Explicit invalidation
+    // retires the whole report, including the first eight bytes.
+    void CancelPendingTimestamps(DAddr addr, u64 size, u64 field_offset = 0) {
+        const auto end = addr + size;
+        if (end <= field_offset) {
+            return;
+        }
         auto it = pending_timestamps.lower_bound(addr >= 15 ? addr - 15 : 0);
-        while (it != pending_timestamps.end() && it->first < addr + size) {
+        while (it != pending_timestamps.end() && it->first < end - field_offset) {
             it = pending_timestamps.erase(it);
         }
         if (pending_timestamps.empty()) {
