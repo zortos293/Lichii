@@ -234,12 +234,14 @@ private:
             return;
         }
         // Stamps skipped here read as mapped from now on, and their slots can answer for older
-        // stamps: give them this tick, which is never earlier than theirs.
-        const u64 skipped = (std::min)(stamp - edge_max_stamp - 1, Window - 1);
+        // stamps: give them this tick, which is never earlier than theirs. The edge starts at the
+        // first of them, so they keep it past the window too.
+        const u64 first = edge_max_stamp + 1;
+        const u64 skipped = (std::min)(stamp - first, Window - 1);
         RaiseSlots(stamp - skipped, skipped, tick);
         edge_max_stamp = stamp;
         if (tick != last_edge_tick) {
-            AddEdge(stamp, tick);
+            AddEdge(first, tick);
         }
     }
 
