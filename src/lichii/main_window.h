@@ -29,6 +29,7 @@
 #include "common/nextendo.h"
 #include "common/nextendo_game_catalog.h"
 #include "common/settings_enums.h"
+#include "lichii/boot_scan_wait.h"
 #include "core/file_sys/nup_writer.h"
 #include "frontend_common/content_manager.h"
 #include "input_common/drivers/tas_input.h"
@@ -170,16 +171,6 @@ enum class EmulatedDirectoryTarget {
 namespace VkDeviceInfo {
 class Record;
 }
-
-/// How BootGame waits for the game list scan before booting.
-/// Direct launches wait for the whole scan because updates and DLC only reach the content
-/// provider through it. Library selections keep their old visible-row behaviour, and a launch
-/// that already made the decision passes None so it is not gated again.
-enum class BootScanWait {
-    None,
-    VisibleRows,
-    FullScan,
-};
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -600,7 +591,7 @@ private:
     std::unique_ptr<Ui::MainWindow> ui;
 
     std::unique_ptr<DiscordRPC::DiscordInterface> discord_rpc;
-    std::unique_ptr<PlayTime::PlayTimeManager> play_time_manager;
+    std::shared_ptr<PlayTime::PlayTimeManager> play_time_manager;
     std::shared_ptr<InputCommon::InputSubsystem> input_subsystem;
     std::chrono::steady_clock::time_point last_controller_autodetect{};
     std::string controller_autodetect_key;
@@ -707,6 +698,9 @@ private:
     bool emulation_running = false;
     std::optional<CompatibilityReporting::Session> report_session;
     bool boot_in_progress = false;
+    /// The boot failsafe fired while the scan was still running: it must not be stopped
+    /// synchronously, or a scan blocked in a filesystem call would freeze the GUI.
+    bool boot_scan_stalled = false;
     bool mod_store_open = false;
     QMetaObject::Connection startup_qlaunch_connection;
     QMetaObject::Connection library_launch_connection;

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <QPointer>
 #include <algorithm>
 #include <map>
 #include <set>
@@ -9,6 +10,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QSet>
+#include <QRunnable>
 #include <QThreadPool>
 #include <QTimer>
 
@@ -28,10 +30,10 @@
 
 GameListModel::GameListModel(std::shared_ptr<FileSys::VfsFilesystem> vfs_,
                              FileSys::ManualContentProvider* provider_,
-                             const PlayTime::PlayTimeManager& play_time_manager_,
+                             std::shared_ptr<PlayTime::PlayTimeManager> play_time_manager_,
                              Core::System& system_, QObject* parent)
     : QStandardItemModel{parent}, vfs{std::move(vfs_)}, provider{provider_},
-      play_time_manager{play_time_manager_}, system{system_} {
+      play_time_manager{std::move(play_time_manager_)}, system{system_} {
     watcher = new QFileSystemWatcher(this);
     external_watcher = new QFileSystemWatcher(this);
 
@@ -293,7 +295,7 @@ void GameListModel::SetFolderSize(const QString& game_path, u64 size_bytes) {
 }
 
 void GameListModel::UpdatePlayTime(u64 program_id) {
-    const auto seconds = play_time_manager.GetPlayTime(program_id);
+    const auto seconds = play_time_manager->GetPlayTime(program_id);
     const auto update = [&](QStandardItem* parent) {
         for (int row = 0; row < parent->rowCount(); ++row) {
             auto* game = parent->child(row, COLUMN_NAME);
@@ -386,6 +388,38 @@ void GameListModel::StopWorker() {
     current_worker->disconnect();
     current_worker->Stop();
     current_worker.release()->deleteLater();
+}
+
+void GameListModel::DetachWorker() {
+    scan_enabled = false;
+    scan_in_progress = false;
+    if (!current_worker) {
+        emit DetachedWorkerFinished();
+        return;
+    }
+    // The worker may be blocked in a filesystem call, where a stop request is only visible
+    // between calls. Drop our reference instead of waiting here: it can no longer reach the
+    // model, and a pool thread waits for run() to return before deleting it, so the worker
+    // outlives its own final accesses.
+    GameListWorker* const worker = current_worker.release();
+    detached_worker_running = true;
+    worker->disconnect();
+    worker->RequestStop();
+    QThreadPool::globalInstance()->start(QRunnable::create(
+        [guard = QPointer<GameListModel>(this), worker] {
+            worker->WaitForFinished();
+            if (guard) {
+                QMetaObject::invokeMethod(
+                    guard.data(),
+                    [guard] {
+                        guard->detached_worker_running = false;
+                        emit guard->DetachedWorkerFinished();
+                    },
+                    Qt::QueuedConnection);
+            }
+            QMetaObject::invokeMethod(worker, &QObject::deleteLater,
+                                      Qt::QueuedConnection);
+        }));
 }
 
 void GameListModel::RefreshContent(bool reload_keys) {

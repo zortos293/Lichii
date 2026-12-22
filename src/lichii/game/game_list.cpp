@@ -154,10 +154,10 @@ private:
 };
 
 GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvider* provider_,
-                   PlayTime::PlayTimeManager& play_time_manager_, Core::System& system_,
-                   MainWindow* parent)
+                   std::shared_ptr<PlayTime::PlayTimeManager> play_time_manager_,
+                   Core::System& system_, MainWindow* parent)
     : QWidget{parent}, vfs{std::move(vfs_)}, provider{provider_},
-      play_time_manager{play_time_manager_}, system{system_} {
+      play_time_manager{std::move(play_time_manager_)}, system{system_} {
 
     setObjectName(QStringLiteral("spotlightGameList"));
     this->main_window = parent;
@@ -215,6 +215,8 @@ GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvid
     });
     connect(item_model, &GameListModel::PopulatingCompleted, this,
             &GameList::PopulatingCompleted);
+    connect(item_model, &GameListModel::DetachedWorkerFinished, this,
+            &GameList::DetachedWorkerFinished);
 
     connect(item_model, &GameListModel::ShowList, this, &GameList::ShowList);
     connect(item_model, &GameListModel::SaveConfig, this, &GameList::SaveConfig);
@@ -453,6 +455,14 @@ void GameList::SetScanEnabled(bool enabled, bool stop_worker) {
     item_model->SetScanEnabled(enabled, stop_worker);
 }
 
+void GameList::DetachWorker() {
+    item_model->DetachWorker();
+}
+
+bool GameList::HasDetachedWorker() const {
+    return item_model->HasDetachedWorker();
+}
+
 void GameList::SaveInterfaceLayout() {
     tree_view->SaveInterfaceLayout();
 }
@@ -617,6 +627,7 @@ void GameList::OnRowsReady() {
     artwork_saved.clear();
 
     QueueArtworkLookups();
+    emit RowsReady();
 }
 
 QString GameList::GameTitle(u64 program_id) const {
