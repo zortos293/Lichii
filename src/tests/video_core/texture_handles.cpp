@@ -1097,7 +1097,8 @@ struct PredicatedHandleProgram {
     Value handle;
     IR::Inst* sample{};
 
-    PredicatedHandleProgram(u32 displacement, bool guarded_sampler, bool unrelated_predicate) {
+    PredicatedHandleProgram(u32 displacement, bool guarded_sampler, bool unrelated_predicate,
+                             u32 shift = 3) {
         const auto make = [this] { return block_pool.Create(shader.pool); };
         entry = make();
         offset_body = make();
@@ -1124,7 +1125,8 @@ struct PredicatedHandleProgram {
         entry->AddBranch(offset_merge);
 
         shader.insertion_block = offset_body;
-        const Value shifted{shader.Emit(Opcode::ShiftLeftLogical32, {index, Value{3U}})};
+        const Value element = shift == 4 ? shader.Emit(Opcode::FindUMsb32, {index}) : index;
+        const Value shifted{shader.Emit(Opcode::ShiftLeftLogical32, {element, Value{shift}})};
         offset_body->AddBranch(offset_merge);
 
         shader.insertion_block = offset_merge;
@@ -1217,6 +1219,21 @@ struct PredicatedHandleProgram {
 
 TEST_CASE("A predicated shift and cbuf handle keeps its indexed descriptor array",
           "[video_core][texture_handles]") {
+    SECTION("Guarded bit index uses a 16-byte stride") {
+        PredicatedHandleProgram fixture{8, false, false, 4};
+        fixture.shader.env.cbuf_values = {{{4, 8}, 0x123}, {{0, 0xc8}, 0x24000000}};
+        fixture.shader.env.expected_handle = 0x24000123;
+        fixture.shader.Run();
+        const auto& descriptor{fixture.shader.Descriptor(*fixture.sample)};
+        CHECK(descriptor.size_shift == 4U);
+        CHECK(descriptor.count == 32U);
+        const auto* selection = fixture.sample->Arg(0).InstRecursive();
+        REQUIRE(selection->GetOpcode() == Opcode::UMin32);
+        const auto* element = selection->Arg(0).InstRecursive();
+        REQUIRE(element->GetOpcode() == Opcode::ShiftRightLogical32);
+        CHECK(element->Arg(1).U32() == 4U);
+        CHECK(element->Arg(0).Resolve() == fixture.offset.Resolve());
+    }
     // Offsets are bytes: displacement 0 has a bare Phi offset, 8 and 16 an added constant.
     for (const u32 displacement : {0U, 8U, 16U}) {
         CAPTURE(displacement);

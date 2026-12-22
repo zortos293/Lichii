@@ -394,7 +394,7 @@ bool IsStorageImageOpcode(IR::Opcode opcode) {
 u32 DescriptorSizeShift(const ConstBufferAddr& cbuf) {
     return cbuf.count <= 1              ? DESCRIPTOR_SIZE_SHIFT
            : cbuf.handle_program != ~0U ? 0U
-                                        : DynamicDescriptorSizeShift(cbuf.dynamic_offset);
+                                        : cbuf.size_shift;
 }
 
 TextureType ResolvedTextureType(Environment& env, const TextureInst& texture_inst,
@@ -1459,6 +1459,7 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
             .secondary_offset = rhs->offset,
             .secondary_shift_left = rhs->shift_left,
             .dynamic_offset = lhs->dynamic_offset,
+            .size_shift = lhs->size_shift,
             .count = lhs->count,
             .has_secondary = true,
         };
@@ -1591,6 +1592,7 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
         .secondary_offset = 0,
         .secondary_shift_left = 0,
         .dynamic_offset = dynamic_offset,
+        .size_shift = size_shift,
         .count = (std::min)(DynamicDescriptorCount(base_offset, size_shift,
                                                    (std::min)({DESCRIPTOR_MAX_COUNT, sampled_limit,
                                                                resource_limit})),

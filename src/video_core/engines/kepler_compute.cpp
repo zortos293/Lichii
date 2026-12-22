@@ -1849,9 +1849,7 @@ void KeplerCompute::TryLegendsZAUpscale() {
 
 namespace {
 bool OutputMotionReplacementEnabled() {
-    // Use the built-in temporal upscaler for this layout even when the game's own DLSS option
-    // is on: the guest network's 2x2 feature grid softens the image and costs more than the rest
-    // of the frame. The explicit native override still restores the guest network.
+    // The native override disables output replacement.
     static const char* const mode = std::getenv("EDEN_NX2_DLSS_REPLACEMENT");
     return !(mode && std::string_view{mode} == "native");
 }
@@ -1906,6 +1904,13 @@ std::optional<KeplerCompute::OutputMotionPass> KeplerCompute::DecodeOutputMotion
         output->Address() == depth->Address()) {
         return std::nullopt;
     }
+    // Fermi2D surfaces discard TIC swizzles. Only check channels we sample.
+    using Texture::SwizzleSource;
+    if (input->x_source != SwizzleSource::R || input->y_source != SwizzleSource::G ||
+        input->z_source != SwizzleSource::B || motion->x_source != SwizzleSource::R ||
+        motion->y_source != SwizzleSource::G) {
+        return std::nullopt;
+    }
     return OutputMotionPass{
         .jitter = params->jitter,
         .scale = params->scale,
@@ -1918,14 +1923,17 @@ std::optional<KeplerCompute::OutputMotionPass> KeplerCompute::DecodeOutputMotion
 }
 
 bool KeplerCompute::TryOutputMotionUpscale(const OutputMotionPass& pass) {
-    // Use the built-in temporal upscale for this layout: no guest DLSS network and no host
-    // NVIDIA DLSS/FSR pass. The network's 2x2 feature grid softens the image and its dispatches
-    // cost more than the rest of the frame.
-    const bool done = rasterizer->AccelerateTemporalUpscale(
-        UpscaleSurface(pass.input, RenderTargetFormat::B10G11R11_FLOAT),
-        UpscaleSurface(pass.output, RenderTargetFormat::R16G16B16A16_FLOAT),
-        UpscaleSurface(pass.motion, RenderTargetFormat::R16G16_FLOAT), nullptr, pass.jitter,
-        pass.scale, true);
+    const auto upscale = [&](const Texture::TICEntry* depth) {
+        return rasterizer->AccelerateTemporalUpscale(
+            UpscaleSurface(pass.input, RenderTargetFormat::B10G11R11_FLOAT),
+            UpscaleSurface(pass.output, RenderTargetFormat::R16G16B16A16_FLOAT),
+            UpscaleSurface(pass.motion, RenderTargetFormat::R16G16_FLOAT), depth, pass.jitter,
+            pass.scale, true);
+    };
+    // Both NVIDIA DLSS and FSR 3.1 need the D24 binding validated above.
+    // Keep the temporal fallback if the host cannot create a compatible view.
+    const auto depth = ConstBuffer0Image(0x244);
+    const bool done = (depth && upscale(&*depth)) || upscale(nullptr);
     static bool logged{};
     if (!logged) {
         LOG_INFO(HW_GPU, "Output-resolution motion upscale {}x{} to {}x{}: {}", pass.width / 2,
