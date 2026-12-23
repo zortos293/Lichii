@@ -28,6 +28,7 @@
 #include "core/hle/kernel/k_scheduler.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
+#include "core/savestate/manager.h"
 #include "video_core/nx2_refused_shaders.h"
 
 namespace Core::Nx2Debug {
@@ -434,6 +435,10 @@ json HostMemoryReport() {
 }
 
 std::string GuestThreadsReport(System& system, const std::function<void(std::string)>& early) {
+    const auto threads_held = system.SaveStates().HoldThreads();
+    if (!threads_held) {
+        return "A save state is being saved or loaded.\n";
+    }
     Kernel::KernelCore& kernel = system.Kernel();
     system.RegisterHostThread();
 
