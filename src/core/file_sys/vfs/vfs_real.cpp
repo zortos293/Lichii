@@ -15,6 +15,7 @@
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/string_util.h"
 #include "core/file_sys/errors.h"
 #include "core/file_sys/vfs/vfs.h"
 #include "core/file_sys/vfs/vfs_real.h"
@@ -69,6 +70,67 @@ bool IsWithinRoot(std::string_view root, std::string_view full_path) {
         return false;
 
     return full_path.size() == root.size() || full_path[root.size()] == '/' || full_path[root.size()] == '\\';
+}
+
+bool IsExtractionComponent(std::string_view name) {
+    if (!IsArchivePathComponent(name)) {
+        return false;
+    }
+#ifdef _WIN32
+    if (!Common::IsValidUTF8(name) || name.back() == '.' || name.back() == ' ' ||
+        name.find_first_of("<>\"|?*") != std::string_view::npos ||
+        std::ranges::any_of(name, [](unsigned char c) { return c < 32; })) {
+        return false;
+    }
+
+    // DOS device names are reserved even with an extension.
+    std::string device{name.substr(0, name.find('.'))};
+    while (!device.empty() && device.back() == ' ') {
+        device.pop_back();
+    }
+    for (char& c : device) {
+        if (c >= 'a' && c <= 'z') {
+            c = static_cast<char>(c - 'a' + 'A');
+        }
+    }
+    if (device == "CON" || device == "PRN" || device == "AUX" || device == "NUL" ||
+        device == "CONIN$" || device == "CONOUT$") {
+        return false;
+    }
+    if (device.starts_with("COM") || device.starts_with("LPT")) {
+        const auto number = std::string_view{device}.substr(3);
+        if ((number.size() == 1 && number.front() >= '0' && number.front() <= '9') ||
+            number == "\xC2\xB9" || number == "\xC2\xB2" || number == "\xC2\xB3") {
+            return false;
+        }
+    }
+#endif
+    return true;
+}
+
+bool CanCreateExtractionEntry(std::string_view path, bool directory) {
+    namespace fs = std::filesystem;
+    const fs::path host_path{FS::ToU8String(path)};
+#ifdef _WIN32
+    // Reject every reparse tag, including junctions.
+    const auto attributes = GetFileAttributesW(host_path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        return GetLastError() == ERROR_FILE_NOT_FOUND;
+    }
+    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        return false;
+    }
+#endif
+    std::error_code ec;
+    const auto status = fs::symlink_status(host_path, ec);
+    if (ec) {
+        return ec == std::errc::no_such_file_or_directory;
+    }
+    if (directory) {
+        return fs::is_directory(status);
+    }
+    // Truncating an existing hard link can also change a file outside the extraction tree.
+    return fs::is_regular_file(status) && fs::hard_link_count(host_path, ec) == 1 && !ec;
 }
 
 constexpr FS::FileAccessMode ModeFlagsToFileAccessMode(OpenMode mode) {
@@ -290,6 +352,27 @@ VirtualDir RealVfsFilesystem::CreateDirectory(std::string_view path_, OpenMode p
         return nullptr;
     }
     return std::make_shared<RealVfsDirectory>(*this, path, perms);
+}
+
+VirtualDir RealVfsFilesystem::CreateExtractionDirectory(std::string_view base_path,
+                                                        std::string_view relative_path) {
+    if (relative_path.empty() || relative_path.front() == '/' || relative_path.front() == '\\') {
+        return nullptr;
+    }
+    const auto path = FS::SanitizePath(base_path, FS::DirectorySeparator::PlatformDefault);
+    const auto components = FS::SplitPathComponents(relative_path);
+    if (!std::ranges::all_of(components, IsExtractionComponent) || !FS::CreateDirs(path)) {
+        return nullptr;
+    }
+
+    VirtualDir dir = std::make_shared<RealVfsDirectory>(*this, path, OpenMode::ReadWrite, true);
+    for (const auto component : components) {
+        dir = dir->CreateSubdirectory(component);
+        if (!dir) {
+            return nullptr;
+        }
+    }
+    return dir;
 }
 
 VirtualDir RealVfsFilesystem::CopyDirectory(std::string_view old_path_,
@@ -621,10 +704,10 @@ std::vector<VirtualDir> RealVfsDirectory::IterateEntries<RealVfsDirectory, VfsDi
 }
 
 RealVfsDirectory::RealVfsDirectory(RealVfsFilesystem& base_, const std::string& path_,
-                                   OpenMode perms_)
+                                   OpenMode perms_, bool extraction_)
     : base(base_), path(FS::RemoveTrailingSlash(path_)), parent_path(FS::GetParentPath(path)),
-      path_components(FS::SplitPathComponentsCopy(path)), perms(perms_) {
-    if (!FS::Exists(path) && True(perms & OpenMode::Write)) {
+      path_components(FS::SplitPathComponentsCopy(path)), perms(perms_), extraction(extraction_) {
+    if (!extraction && !FS::Exists(path) && True(perms & OpenMode::Write)) {
         void(FS::CreateDirs(path));
     }
 }
@@ -667,6 +750,9 @@ VirtualDir RealVfsDirectory::GetSubdirectory(std::string_view name) const {
 }
 
 VirtualFile RealVfsDirectory::CreateFileRelative(std::string_view relative_path) {
+    if (extraction) {
+        return CreateFile(relative_path);
+    }
     const auto full_path = FS::SanitizePath(path + '/' + std::string(relative_path));
     if (!FS::CreateParentDirs(full_path) || !IsWithinRoot(FS::SanitizePath(path), full_path)) {
         return nullptr;
@@ -675,6 +761,9 @@ VirtualFile RealVfsDirectory::CreateFileRelative(std::string_view relative_path)
 }
 
 VirtualDir RealVfsDirectory::CreateDirectoryRelative(std::string_view relative_path) {
+    if (extraction) {
+        return CreateSubdirectory(relative_path);
+    }
     const auto full_path = FS::SanitizePath(path + '/' + std::string(relative_path));
     return base.CreateDirectory(full_path, perms);
 }
@@ -737,12 +826,32 @@ VirtualDir RealVfsDirectory::GetParentDirectory() const {
 
 VirtualDir RealVfsDirectory::CreateSubdirectory(std::string_view name) {
     const std::string subdir_path = (path + '/').append(name);
-    return base.CreateDirectory(subdir_path, perms);
+    if (!extraction) {
+        return base.CreateDirectory(subdir_path, perms);
+    }
+    if (!IsExtractionComponent(name)) {
+        return nullptr;
+    }
+    const auto normalized = FS::SanitizePath(subdir_path, FS::DirectorySeparator::PlatformDefault);
+    if (!CanCreateExtractionEntry(normalized, true) || !FS::CreateDir(normalized)) {
+        return nullptr;
+    }
+    return std::make_shared<RealVfsDirectory>(base, normalized, perms, true);
 }
 
 VirtualFile RealVfsDirectory::CreateFile(std::string_view name) {
     const std::string file_path = (path + '/').append(name);
-    return base.CreateFile(file_path, perms);
+    if (!extraction) {
+        return base.CreateFile(file_path, perms);
+    }
+    if (!IsExtractionComponent(name)) {
+        return nullptr;
+    }
+    const auto normalized = FS::SanitizePath(file_path, FS::DirectorySeparator::PlatformDefault);
+    if (!CanCreateExtractionEntry(normalized, false)) {
+        return nullptr;
+    }
+    return base.CreateFile(normalized, perms);
 }
 
 bool RealVfsDirectory::DeleteSubdirectory(std::string_view name) {

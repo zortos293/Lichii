@@ -25,6 +25,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include <fmt/format.h>
 
+#include "common/fs/file.h"
+#include "common/fs/path_util.h"
+#include "common/fs/symlink.h"
 #include "common/hex_util.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
@@ -412,6 +415,83 @@ TEST_CASE("RomFS with a valid tree extracts", "[core][file_sys]") {
     const auto file = root->GetFileRelative("a/f");
     REQUIRE(file != nullptr);
     REQUIRE(file->ReadAllBytes() == std::vector<u8>{'h', 'i'});
+}
+
+TEST_CASE("RomFS requires a single nonempty name for each child", "[core][file_sys]") {
+    const std::array<std::string, 7> invalid_names{
+        "", ".", "..", "a/b", "a\\b", "a:b", std::string{"a\0b", 3},
+    };
+    for (const auto& name : invalid_names) {
+        RomFSBuilder file;
+        file.AddDirectory(0, Empty, Empty, 0, "");
+        file.AddFile(0, Empty, name, "hi");
+        CHECK(ExtractRomFS(MakeFile(file.Build())) == nullptr);
+
+        RomFSBuilder dir;
+        dir.AddDirectory(0, Empty, 0x18, Empty, "");
+        dir.AddDirectory(0, Empty, Empty, Empty, name);
+        CHECK(ExtractRomFS(MakeFile(dir.Build())) == nullptr);
+    }
+}
+
+TEST_CASE("RomFS host extraction refuses output links", "[core][file_sys]") {
+    namespace fs = std::filesystem;
+    const auto temp = fs::temp_directory_path() /
+                      fmt::format("lichii-romfs-{}", std::chrono::steady_clock::now()
+                                                         .time_since_epoch().count());
+    REQUIRE(fs::create_directory(temp));
+    SCOPE_EXIT {
+        std::error_code ec;
+        fs::remove_all(temp, ec);
+    };
+    const auto outside = temp / "outside";
+    REQUIRE(fs::create_directory(outside));
+
+    RealVfsFilesystem vfs;
+    const auto base = Common::FS::PathToUTF8String(temp);
+    const auto source = ExtractRomFS(MakeFile(MakeSmallRomFS().Build()));
+    REQUIRE(source);
+    const auto output = vfs.CreateExtractionDirectory(base, "dump/romfs");
+    REQUIRE(output);
+
+    SECTION("Regular nested files are created and can be overwritten") {
+        REQUIRE(VfsRawCopyD(source, output));
+        REQUIRE(VfsRawCopyD(source, output));
+        const auto file = output->GetFileRelative("a/f");
+        REQUIRE(file);
+        CHECK(file->ReadAllBytes() == std::vector<u8>{'h', 'i'});
+    }
+    SECTION("An existing directory link is refused at the root and below it") {
+        if (!Common::FS::CreateSymlink(outside, temp / "dump" / "romfs" / "a")) {
+            SKIP("Host cannot create directory links");
+        }
+        CHECK_FALSE(VfsRawCopyD(source, output));
+        CHECK_FALSE(vfs.CreateExtractionDirectory(base, "dump/romfs/a/child"));
+        CHECK(fs::is_empty(outside));
+    }
+    SECTION("A dangling file link is refused") {
+        REQUIRE(fs::create_directory(temp / "dump" / "romfs" / "a"));
+        std::error_code ec;
+        fs::create_symlink(outside / "missing", temp / "dump" / "romfs" / "a" / "f", ec);
+        if (ec) {
+            SKIP("Host cannot create file links");
+        }
+        CHECK_FALSE(VfsRawCopyD(source, output));
+        CHECK(fs::is_empty(outside));
+    }
+    SECTION("An existing hard link is refused before truncation") {
+        REQUIRE(fs::create_directory(temp / "dump" / "romfs" / "a"));
+        const auto target = outside / "sentinel";
+        using namespace Common::FS;
+        REQUIRE(WriteStringToFile(target, FileType::BinaryFile, "unchanged") == 9);
+        std::error_code ec;
+        fs::create_hard_link(target, temp / "dump" / "romfs" / "a" / "f", ec);
+        if (ec) {
+            SKIP("Host cannot create hard links");
+        }
+        CHECK_FALSE(VfsRawCopyD(source, output));
+        CHECK(ReadStringFromFile(target, FileType::BinaryFile) == "unchanged");
+    }
 }
 
 TEST_CASE("RomFS rejects a directory that is its own sibling", "[core][file_sys]") {

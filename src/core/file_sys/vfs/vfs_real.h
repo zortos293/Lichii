@@ -57,6 +57,8 @@ public:
     VirtualDir OpenDirectory(std::string_view path, OpenMode perms = OpenMode::Read) override;
     VirtualDir CreateDirectory(std::string_view path,
                                OpenMode perms = OpenMode::ReadWrite) override;
+    VirtualDir CreateExtractionDirectory(std::string_view base_path,
+                                         std::string_view relative_path) override;
     VirtualDir CopyDirectory(std::string_view old_path, std::string_view new_path) override;
     VirtualDir MoveDirectory(std::string_view old_path, std::string_view new_path) override;
     bool DeleteDirectory(std::string_view path) override;
@@ -140,7 +142,7 @@ class RealVfsDirectory : public VfsDirectory {
 
 public:
     RealVfsDirectory(RealVfsFilesystem& base, const std::string& path,
-                     OpenMode perms = OpenMode::Read);
+                     OpenMode perms = OpenMode::Read, bool extraction = false);
     ~RealVfsDirectory() override;
 
     std::shared_ptr<const std::atomic_bool> WatchWritebackErrors() override;
@@ -177,6 +179,7 @@ private:
     std::string parent_path;
     std::vector<std::string> path_components;
     OpenMode perms;
+    bool extraction;
 };
 
 } // namespace FileSys

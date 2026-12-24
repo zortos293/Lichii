@@ -361,11 +361,22 @@ void WebBrowser::ExtractOfflineRomFS() {
               Common::FS::PathToUTF8String(offline_cache_dir));
 
     const auto extracted_romfs_dir = FileSys::ExtractRomFS(offline_romfs);
+    if (!extracted_romfs_dir) {
+        return;
+    }
 
-    const auto temp_dir = system.GetFilesystem()->CreateDirectory(
-        Common::FS::PathToUTF8String(offline_cache_dir), FileSys::OpenMode::ReadWrite);
+    const auto& cache = Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir);
+    const auto temp_dir = system.GetFilesystem()->CreateExtractionDirectory(
+        Common::FS::PathToUTF8String(cache),
+        Common::FS::PathToUTF8String(offline_cache_dir.lexically_relative(cache)));
 
-    FileSys::VfsRawCopyD(extracted_romfs_dir, temp_dir);
+    if (!FileSys::VfsRawCopyD(extracted_romfs_dir, temp_dir)) {
+        LOG_ERROR(Service_AM, "Failed to extract offline RomFS");
+        // Leave no partial cache behind: later opens would treat the copied
+        // document as a complete extraction and skip copying the rest.
+        system.GetFilesystem()->DeleteDirectory(
+            Common::FS::PathToUTF8String(offline_cache_dir));
+    }
 }
 
 void WebBrowser::WebBrowserExit(WebExitReason exit_reason, std::string last_url) {
