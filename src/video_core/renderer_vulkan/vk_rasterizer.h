@@ -27,6 +27,7 @@
 #include "video_core/oot_network.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_vulkan/blit_image.h"
+#include "video_core/renderer_vulkan/line_rasterization.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_descriptor_buffer.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
@@ -376,16 +377,15 @@ private:
     void UpdatePrimitiveRestartEnable(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateRasterizerDiscardEnable(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateConservativeRasterizationMode(Tegra::Engines::Maxwell3D::Regs& regs);
-    void UpdateLineStippleEnable(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateLineStipple(Tegra::Engines::Maxwell3D::Regs& regs);
-    void UpdateLineRasterizationMode(Tegra::Engines::Maxwell3D::Regs& regs);
+    /// The line rasterization mode and stipple enable, chosen together from the device's features.
+    void UpdateLineRasterization(Tegra::Engines::Maxwell3D::Regs& regs,
+                                 const GraphicsPipeline* pipeline);
     void UpdateDepthBiasEnable(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateLogicOpEnable(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateDepthClampEnable(Tegra::Engines::Maxwell3D::Regs& regs);
-    void UpdateAlphaToCoverageEnable(Tegra::Engines::Maxwell3D::Regs& regs,
-                                     const GraphicsPipeline* pipeline = nullptr);
-    void UpdateAlphaToOneEnable(Tegra::Engines::Maxwell3D::Regs& regs,
-                                const GraphicsPipeline* pipeline = nullptr);
+    void UpdateAlphaToCoverageEnable();
+    void UpdateAlphaToOneEnable();
     void UpdateFrontFace(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateStencilOp(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateStencilTestEnable(Tegra::Engines::Maxwell3D::Regs& regs);
@@ -782,6 +782,12 @@ private:
     /// for it: it gets a depth bias towards the far value and depth clamping (see
     /// UpdateDynamicStates).
     bool far_plane_draw{};
+    /// The bound pipeline's HasLineState, when dynamic states were recorded
+    bool line_state_draw{};
+    /// PipelineAllowsSmoothLines of the last draw, when dynamic states were recorded
+    bool smooth_allowed_draw{};
+    /// PipelineAlphaStates of the last draw, when dynamic states were recorded
+    AlphaStates alpha_states_draw{};
     /// EDEN_NX2_RENDER_UNLEND: the view GPURender records an unlent draw from (DrawEngine).
     Tegra::Engines::Maxwell3D* render_engine{};
     /// Set in a lent gather that reached GPURender's caches (images, queries, shaders).

@@ -54,6 +54,7 @@
 #include "video_core/renderer_vulkan/blit_image.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/framebuffer_clear_layers.h"
+#include "video_core/renderer_vulkan/line_rasterization.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/renderer_vulkan/mesh_fallback.h"
 #include "video_core/renderer_vulkan/vk_ocarina_camera_motion.h"
@@ -7283,6 +7284,35 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
         flags[Dirty::DepthBiasEnable] = true;
         flags[Dirty::PrimitiveRestartEnable] = true;
     }
+    // The dynamic line stipple enable follows the bound pipeline's line state, not the draw's
+    // topology: a line draw with tessellation has a patch list pipeline, and the topology of an
+    // emulated mesh draw is not tracked.
+    const bool line_state = pipeline != nullptr && pipeline->HasLineState();
+    if (line_state != line_state_draw) {
+        line_state_draw = line_state;
+        flags[Dirty::LineStippleEnable] = true;
+    }
+    // Likewise the line mode follows the multisample state, which can rule out smooth lines.
+    const auto& alpha_control = regs.anti_alias_alpha_control;
+    const bool smooth_allowed = PipelineAllowsSmoothLines(
+        pipeline, alpha_control.alpha_to_coverage != 0,
+        device.SupportsAlphaToOne() && alpha_control.alpha_to_one != 0);
+    if (smooth_allowed != smooth_allowed_draw) {
+        smooth_allowed_draw = smooth_allowed;
+        flags[Dirty::LineRasterizationMode] = true;
+    }
+    // A new pipeline raises neither of these, though one that doesn't write color 0 turns both off.
+    const bool asks_alpha =
+        alpha_control.alpha_to_coverage != 0 || alpha_control.alpha_to_one != 0;
+    const GraphicsPipeline* const alpha_pipeline =
+        pipeline == nullptr && asks_alpha ? pipeline_cache.CurrentGraphicsPipeline() : pipeline;
+    const AlphaStates alpha_states = PipelineAlphaStates(
+        alpha_pipeline, alpha_control.alpha_to_coverage != 0, alpha_control.alpha_to_one != 0);
+    if (alpha_states != alpha_states_draw) {
+        alpha_states_draw = alpha_states;
+        flags[Dirty::AlphaToCoverageEnable] = true;
+        flags[Dirty::AlphaToOneEnable] = true;
+    }
     const bool far_plane = pipeline != nullptr && pipeline->OnFarPlane() &&
                            !PolygonOffsetEnabled(regs, topology) && ViewportKeepsDepth(regs);
     if (far_plane || far_plane != far_plane_draw) {
@@ -7362,11 +7392,10 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
         }
         UpdateLogicOpEnable(regs);
         UpdateDepthClampEnable(regs);
-        UpdateLineRasterizationMode(regs);
-        UpdateLineStippleEnable(regs);
+        UpdateLineRasterization(regs, pipeline);
         UpdateConservativeRasterizationMode(regs);
-        UpdateAlphaToCoverageEnable(regs, pipeline);
-        UpdateAlphaToOneEnable(regs, pipeline);
+        UpdateAlphaToCoverageEnable();
+        UpdateAlphaToOneEnable();
     }
 
     if (device.IsExtExtendedDynamicState3BlendingSupported()) {
@@ -7829,55 +7858,39 @@ void RasterizerVulkan::UpdateConservativeRasterizationMode(Tegra::Engines::Maxwe
     });
 }
 
-void RasterizerVulkan::UpdateLineStippleEnable(Tegra::Engines::Maxwell3D::Regs& regs) {
-    if (!state_tracker.TouchLineStippleEnable()) {
+void RasterizerVulkan::UpdateLineRasterization(Tegra::Engines::Maxwell3D::Regs& regs,
+                                               const GraphicsPipeline* pipeline) {
+    // Both together: whether a draw may stipple depends on its line mode, so a change of either
+    // records both.
+    const bool mode_changed = state_tracker.TouchLineRasterizationMode();
+    const bool stipple_changed = state_tracker.TouchLineStippleEnable();
+    if (!mode_changed && !stipple_changed) {
         return;
     }
-
-    if (!device.SupportsDynamicState3LineStippleEnable()) {
-        return;
-    }
-
-    RecordDynamic([enable = regs.line_stipple_enable](vk::CommandBuffer cmdbuf) {
-        cmdbuf.SetLineStippleEnableEXT(enable);
-    });
-}
-
-void RasterizerVulkan::UpdateLineRasterizationMode(Tegra::Engines::Maxwell3D::Regs& regs) {
-    if (!device.IsExtLineRasterizationSupported()) {
-        return;
-    }
-    if (!state_tracker.TouchLineRasterizationMode()) {
-        return;
-    }
-
-    if (!device.SupportsDynamicState3LineRasterizationMode()) {
-        static std::once_flag warn_missing_rect;
-        std::call_once(warn_missing_rect, [] {
-            LOG_WARNING(Render_Vulkan,
-                        "Driver lacks rectangular line rasterization support; skipping dynamic "
-                        "line state updates");
-        });
-        return;
-    }
-
     const bool wants_smooth = regs.line_anti_alias_enable != 0;
-    VkLineRasterizationModeEXT mode = VK_LINE_RASTERIZATION_MODE_RECTANGULAR_EXT;
-    if (wants_smooth) {
-        if (device.SupportsSmoothLines()) {
-            mode = VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_EXT;
-        } else {
-            static std::once_flag warn_missing_smooth;
-            std::call_once(warn_missing_smooth, [] {
-                LOG_WARNING(Render_Vulkan,
-                            "Line anti-aliasing requested but smoothLines feature unavailable; "
-                            "using rectangular rasterization");
-            });
-        }
+    const LineRasterizationSupport support = GetLineRasterizationSupport(device);
+    // Only a pipeline with line rasterization state has a stipple factor and pattern.
+    const LineRasterization line = ChooseLineRasterizationForPipeline(
+        support, wants_smooth, smooth_allowed_draw, regs.line_stipple_enable != 0, pipeline);
+    if (wants_smooth && !support.smooth) {
+        static std::once_flag warn_missing_smooth;
+        std::call_once(warn_missing_smooth, [] {
+            LOG_WARNING(Render_Vulkan,
+                        "Line anti-aliasing requested, but the device has no smooth "
+                        "line rasterization (VK_EXT_line_rasterization smoothLines); "
+                        "drawing the lines unsmoothed");
+        });
     }
-    RecordDynamic([mode](vk::CommandBuffer cmdbuf) {
-        cmdbuf.SetLineRasterizationModeEXT(mode);
-    });
+    if (support.extension && device.SupportsDynamicState3LineRasterizationMode()) {
+        RecordDynamic([mode = line.mode](vk::CommandBuffer cmdbuf) {
+            cmdbuf.SetLineRasterizationModeEXT(mode);
+        });
+    }
+    if (device.SupportsDynamicState3LineStippleEnable()) {
+        RecordDynamic([enable = line.stipple](vk::CommandBuffer cmdbuf) {
+            cmdbuf.SetLineStippleEnableEXT(enable);
+        });
+    }
 }
 
 void RasterizerVulkan::UpdateDepthBiasEnable(Tegra::Engines::Maxwell3D::Regs& regs) {
@@ -7919,25 +7932,19 @@ void RasterizerVulkan::UpdateDepthClampEnable(Tegra::Engines::Maxwell3D::Regs& r
         [is_enabled](vk::CommandBuffer cmdbuf) { cmdbuf.SetDepthClampEnableEXT(is_enabled); });
 }
 
-void RasterizerVulkan::UpdateAlphaToCoverageEnable(Tegra::Engines::Maxwell3D::Regs& regs,
-                                                   const GraphicsPipeline* pipeline) {
+void RasterizerVulkan::UpdateAlphaToCoverageEnable() {
     if (!state_tracker.TouchAlphaToCoverageEnable()) {
         return;
     }
     if (!device.SupportsDynamicState3AlphaToCoverageEnable()) {
         return;
     }
-    const GraphicsPipeline* const gp =
-        pipeline != nullptr ? pipeline : pipeline_cache.CurrentGraphicsPipeline();
-    const bool enable = gp != nullptr && gp->SupportsAlphaToCoverage() &&
-                        regs.anti_alias_alpha_control.alpha_to_coverage != 0;
-    RecordDynamic([enable](vk::CommandBuffer cmdbuf) {
+    RecordDynamic([enable = alpha_states_draw.to_coverage](vk::CommandBuffer cmdbuf) {
         cmdbuf.SetAlphaToCoverageEnableEXT(enable ? VK_TRUE : VK_FALSE);
     });
 }
 
-void RasterizerVulkan::UpdateAlphaToOneEnable(Tegra::Engines::Maxwell3D::Regs& regs,
-                                              const GraphicsPipeline* pipeline) {
+void RasterizerVulkan::UpdateAlphaToOneEnable() {
     if (!state_tracker.TouchAlphaToOneEnable()) {
         return;
     }
@@ -7949,11 +7956,7 @@ void RasterizerVulkan::UpdateAlphaToOneEnable(Tegra::Engines::Maxwell3D::Regs& r
         });
         return;
     }
-    const GraphicsPipeline* const gp =
-        pipeline != nullptr ? pipeline : pipeline_cache.CurrentGraphicsPipeline();
-    const bool enable = gp != nullptr && gp->SupportsAlphaToOne() &&
-                        regs.anti_alias_alpha_control.alpha_to_one != 0;
-    RecordDynamic([enable](vk::CommandBuffer cmdbuf) {
+    RecordDynamic([enable = alpha_states_draw.to_one](vk::CommandBuffer cmdbuf) {
         cmdbuf.SetAlphaToOneEnableEXT(enable ? VK_TRUE : VK_FALSE);
     });
 }

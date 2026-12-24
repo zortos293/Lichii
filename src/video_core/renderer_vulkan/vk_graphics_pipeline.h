@@ -207,6 +207,26 @@ public:
         return on_far_plane;
     }
 
+    /// Chains its line rasterization state, the only place its line stipple factor and pattern
+    /// come from: without it the pipeline never stipples (ChainsLineState).
+    [[nodiscard]] bool HasLineState() const noexcept {
+        return chains_line_state;
+    }
+
+    /// Built with sample shading on, which is never dynamic.
+    [[nodiscard]] bool UsesSampleShading() const noexcept {
+        return sample_shading > 0;
+    }
+
+    /// Whether a pipeline for `state` with the stages in `infos` chains its line rasterization
+    /// state: the device has VK_EXT_line_rasterization and the topology it draws is a line one.
+    /// That is its input assembly topology (tessellation stages make it a patch list), or for a
+    /// mesh pipeline drawn through `mesh_emulation` (null if none) the emulation's.
+    [[nodiscard]] static bool LineStateFor(
+        const Device& device, const FixedPipelineState& state,
+        const std::array<const Shader::Info*, NUM_STAGES>& infos,
+        const MeshEmulationSetup* mesh_emulation);
+
     /// Color components of a render target the fragment shader writes, as VkColorComponentFlags
     VkColorComponentFlags ColorOutputMask(size_t render_target) const noexcept {
         return (color_output_mask >> (render_target * 4)) & 0xF;
@@ -735,6 +755,8 @@ private:
     /// the texture cache cuts them (CutsAttachmentlessRenderArea).
     u32 bounding_scissors{};
     bool on_far_plane{};
+    bool chains_line_state{}; ///< HasLineState
+    u32 sample_shading{};     ///< the setting's percentage when this was made
     u32 color_output_mask{};
     /// Generic attributes the vertex stage loads, and with static vertex input the vertex
     /// buffers they read.
