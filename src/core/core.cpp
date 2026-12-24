@@ -22,6 +22,7 @@
 #include "common/nx2_activity.h"
 #include "common/nx2_sampler.h"
 #include "common/adpf.h"
+#include "common/save_vault.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
@@ -755,6 +756,12 @@ struct System::Impl {
         services.reset();
         service_manager.reset();
         fs_controller.Reset();
+        if (!Common::SaveVault::WaitForPendingSnapshots(std::chrono::milliseconds{2000})) {
+            LOG_WARNING(Core,
+                        "SaveVault snapshot drain did not complete within 2000 ms; continuing "
+                        "shutdown");
+        }
+        Common::NoteShutdownProgress();
         core_timing.ClearPendingEvents();
         app_loader.reset();
         Common::NoteShutdownProgress();

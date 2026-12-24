@@ -158,6 +158,7 @@ add_executable(tests
     core/vfs_vector.cpp
     core/vfs_bounds.cpp
     core/compressed_storage_read_count.cpp
+    core/save_vault_vfs.cpp
     core/vfs_real.cpp
     core/vfs_file_flush.cpp
     core/kip_ini.cpp
@@ -691,6 +692,11 @@ add_executable(update_checker_tests
     ../frontend_common/update_installer.cpp)
 target_link_libraries(update_checker_tests PRIVATE common Catch2::Catch2WithMain)
 add_test(NAME update_checker_tests COMMAND update_checker_tests)
+
+add_executable(save_vault_tests
+    common/save_vault.cpp)
+target_link_libraries(save_vault_tests PRIVATE common Catch2::Catch2WithMain)
+add_test(NAME save_vault_tests COMMAND save_vault_tests)
 
 # A libFuzzer target for the shader cache v2 reader, where the compiler has libFuzzer. Built on
 # request: ninja shader_cache_v2_fuzzer, then shader_cache_v2_fuzzer <corpus directory>
