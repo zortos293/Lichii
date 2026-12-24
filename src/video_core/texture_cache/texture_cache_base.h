@@ -21,6 +21,7 @@
 // TODO: find out which don't require stable iters
 #include <unordered_map>
 #include "video_core/page_filter.h"
+#include "video_core/rasterizer_download_area.h"
 #include "common/container/unordered_map.h"
 #include "common/container/unordered_set.h"
 #include <vector>
@@ -599,6 +600,23 @@ public:
     /// Download contents of host images to guest memory in a region
     void DownloadMemory(DAddr cpu_addr, size_t size);
 
+    /// Save states (RasterizerInterface::FlushGuestImages, ReloadGuestImages). The flush
+    /// downloads every GPU-modified image, as DownloadMemory does for a region. The reload
+    /// deletes every image: each is made again from guest memory at its next use. It drops the
+    /// stale page marks: guest memory is whole after a load.
+    VideoCore::GuestImageStats FlushGuestImages();
+    bool CanTickForState();
+    [[nodiscard]] bool CanDrainImageFences();
+    [[nodiscard]] bool ImageFencesDrained() const;
+    void BeginStateBoundary();
+    void EndStateBoundary();
+    VideoCore::GuestImageStats ReloadGuestImages();
+    /// Save states: the native order marks the cache would have if every image were deleted now
+    /// (ForEachNativeOrderMark), as runs. A load puts back those of its save (after
+    /// ReloadGuestImages, which clears them).
+    [[nodiscard]] std::vector<std::pair<DAddr, u64>> NativeOrderRuns();
+    void RestoreNativeOrderRuns(std::span<const std::pair<DAddr, u64>> runs);
+
     std::optional<VideoCore::RasterizerDownloadArea> GetFlushArea(DAddr cpu_addr, u64 size);
 
     /// Remove images in a region
@@ -664,7 +682,8 @@ public:
     void DownloadImageIntoBuffer(Image* image, BufferType buffer, size_t buffer_offset,
                                  std::span<const VideoCommon::BufferImageCopy> copies,
                                  GPUVAddr address = 0, size_t size = 0,
-                                 std::optional<bool> stencil_low_override = std::nullopt);
+                                 std::optional<bool> stencil_low_override = std::nullopt,
+                                 DAddr destination = 0);
 
     /// Return true when a CPU region is modified from the GPU
     [[nodiscard]] bool IsRegionGpuModified(DAddr addr, size_t size);
@@ -760,8 +779,17 @@ private:
     [[nodiscard]] bool TryUnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t size,
                                          bool can_download);
     void LandPendingDownloads(WritebackRanges::TickedRanges& landed);
+
+    /// Whether the host image has all its data and a way to copy it to guest memory. A save
+    /// state can save and reload such an image.
+    [[nodiscard]] bool HasDownloadPath(const ImageBase& image) const noexcept;
+
+    /// Downloads these images to guest memory, the oldest modification first. A range in
+    /// `landed` that a write-back with a newer tick put there keeps that data.
+    template <bool Saving = false>
     void DownloadImages(std::span<ImageId> images,
-                        std::span<const WritebackRanges::TickedRange> landed);
+                        std::span<const WritebackRanges::TickedRange> landed = {},
+                        VideoCore::GuestImageStats* stats = nullptr);
 
     void RefreshContents(Image& image, ImageId image_id);
     void NoteHostOutOfMemory(std::string_view operation, const ImageBase& image);
@@ -1107,6 +1135,7 @@ private:
         /// The image's address space: gpu_addr is in it, whichever channel is bound on landing.
         size_t address_space{};
         bool gob_view{};
+        bool check_mapping{};
     };
     std::deque<AsyncOverlapDownload> async_overlap_downloads;
     /// The GPU memory of an address space the cache has seen, or null.
@@ -1157,8 +1186,12 @@ private:
     /// The memory manager a downloaded image is written back through (see WriteBackMemory), or
     /// null when no live address space maps it.
     std::shared_ptr<Tegra::MemoryManager> WriteBackMemory(const ImageBase& image);
+    VideoCore::GuestImageStats UnmatchedDownloads();
+    /// Does the image still map to the device ranges recorded at registration?
+    [[nodiscard]] bool WritesBackToItsMemory(ImageId id, const ImageBase& image);
     /// Swizzles a downloaded image into guest memory through WriteBackMemory's memory manager and
     /// clears its stale pages. False, writing nothing, when there is none.
+    template <bool Saving = false>
     bool WriteBackImage(const ImageBase& image, std::span<const BufferImageCopy> copies,
                         std::span<const u8> data, const KeepRanges& keep = {});
     /// Clears every device range [gpu_addr, gpu_addr + size) maps to in memory.
@@ -1216,6 +1249,7 @@ private:
     struct BufferDownload {
         GPUVAddr address;
         size_t size;
+        DAddr destination{};
         size_t data_offset{};
         size_t row_bytes{};
         size_t row_pitch{};
@@ -1234,6 +1268,8 @@ private:
 
     // TODO: This data structure is not optimal and it should be reworked
 
+    ImageFlagBits eviction_exclusions{ImageFlagBits::IsDecoding};
+    bool state_boundary{};
     std::vector<PendingDownload> uncommitted_downloads;
     std::deque<std::vector<PendingDownload>> committed_downloads;
     std::vector<AsyncBuffer> uncommitted_async_buffers;

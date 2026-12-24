@@ -3,12 +3,15 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bitset>
 #include <condition_variable>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <string_view>
 #include <thread>
 #include "common/container/unordered_map.h"
 #include "common/container/unordered_set.h"
@@ -17,9 +20,7 @@
 #include "common/assert.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
-#ifdef HAS_NCE
 #include "common/settings.h"
-#endif
 #include "common/thread.h"
 #include "common/thread_worker.h"
 #include "core/arm/arm_interface.h"
@@ -94,6 +95,10 @@ struct KernelCore::Impl {
     }
 
     Result Initialize(KernelCore& kernel) {
+        // A copy for the whole run: the setting can change while a game runs.
+        layout_seed = Settings::values.rng_seed_enabled.GetValue()
+                          ? Settings::values.rng_seed.GetValue()
+                          : DefaultLayoutSeed;
         hardware_timer.emplace(kernel);
         hardware_timer->Initialize();
 
@@ -922,6 +927,9 @@ struct KernelCore::Impl {
     std::array<std::optional<Kernel::KScheduler>, Core::Hardware::NUM_CPU_CORES> schedulers{};
 
     bool is_multicore{};
+    /// The layout seed with the RNG seed setting off: any value, the same in every boot.
+    static constexpr u32 DefaultLayoutSeed = 0x4C494348;
+    u32 layout_seed{DefaultLayoutSeed};
     std::atomic_bool is_shutting_down{};
     u32 single_core_thread_id{};
 
@@ -1125,6 +1133,13 @@ void KernelCore::RunServer(std::unique_ptr<Service::ServerManager>&& server_mana
     manager->LoopProcess();
 }
 
+void KernelCore::ForEachServerManager(const std::function<void(Service::ServerManager&)>& func) {
+    std::scoped_lock lk{impl->server_lock};
+    for (auto& manager : impl->server_managers) {
+        func(*manager);
+    }
+}
+
 u32 KernelCore::CreateNewObjectID() {
     return impl->next_object_id++;
 }
@@ -1184,12 +1199,21 @@ static std::jthread RunHostThreadFunc(KernelCore& kernel, KProcess* process, std
     });
 }
 
+/// The parameter of a service process, with its name (cut to the field's size). The name is
+/// what a log line or the save state stop point shows for the process.
+static Svc::CreateProcessParameter NamedProcessParameter(std::string_view name) {
+    Svc::CreateProcessParameter parameter{};
+    const size_t length = (std::min)(name.size(), parameter.name.size() - 1);
+    std::copy_n(name.begin(), length, parameter.name.begin());
+    return parameter;
+}
+
 std::jthread KernelCore::RunOnHostCoreProcess(std::string&& process_name,
                                               std::function<void()> func) {
     // Make a new process.
     KProcess* process = KProcess::Create(*this);
-    ASSERT(R_SUCCEEDED(
-        process->Initialize(*this, Svc::CreateProcessParameter{}, GetSystemResourceLimit(), false)));
+    ASSERT(R_SUCCEEDED(process->Initialize(*this, NamedProcessParameter(process_name),
+                                           GetSystemResourceLimit(), false)));
 
     // Ensure that we don't hold onto any extra references.
     SCOPE_EXIT {
@@ -1218,8 +1242,8 @@ void KernelCore::RunOnGuestCoreProcess(std::string&& process_name, std::function
 
     // Make a new process.
     KProcess* process = KProcess::Create(*this);
-    ASSERT(R_SUCCEEDED(
-        process->Initialize(*this, Svc::CreateProcessParameter{}, GetSystemResourceLimit(), false)));
+    ASSERT(R_SUCCEEDED(process->Initialize(*this, NamedProcessParameter(process_name),
+                                           GetSystemResourceLimit(), false)));
 
     // Ensure that we don't hold onto any extra references.
     SCOPE_EXIT {
@@ -1265,6 +1289,10 @@ u32 KernelCore::GetCurrentHostThreadID() const {
 
 KThread* KernelCore::GetCurrentEmuThread() const {
     return impl->GetCurrentEmuThread(Impl::tls_data);
+}
+
+u32 KernelCore::LayoutSeed() const {
+    return impl->layout_seed;
 }
 
 void KernelCore::SetCurrentEmuThread(KThread* thread) {
@@ -1461,7 +1489,43 @@ struct KernelCore::SlabHeapContainer {
     KSlabHeap<KThread::LockWithPriorityInheritanceInfo> lock_info;
     KSlabHeap<KEventInfo> event_info;
     KSlabHeap<KDebug> debug;
+
+    void ForEach(const auto& func) {
+        func("KClientSession", client_session);
+        func("KEvent", event);
+        func("KPort", port);
+        func("KProcess", process);
+        func("KResourceLimit", resource_limit);
+        func("KSession", session);
+        func("KLightSession", light_session);
+        func("KSharedMemory", shared_memory);
+        func("KSharedMemoryInfo", shared_memory_info);
+        func("KThread", thread);
+        func("KTransferMemory", transfer_memory);
+        func("KCodeMemory", code_memory);
+        func("KDeviceAddressSpace", device_address_space);
+        func("KPageBuffer", page_buffer);
+        func("KThreadLocalPage", thread_local_page);
+        func("KObjectName", object_name);
+        func("KSessionRequest", session_request);
+        func("KSecureSystemResource", secure_system_resource);
+        func("KThread::LockWithPriorityInheritanceInfo", lock_info);
+        func("KEventInfo", event_info);
+        func("KDebug", debug);
+    }
 };
+
+void KernelCore::ForEachSlabHeap(const std::function<void(const SlabHeapInfo&)>& func) const {
+    auto& heaps = *slab_heap_container;
+    const auto report = [&func](const char* name, const auto& heap) {
+        func({.name = name,
+              .start = heap.GetSlabHeapAddress(),
+              .object_size = heap.GetObjectSize(),
+              .slot_count = heap.GetObjectSize() != 0 ? heap.GetSlabHeapSize() : 0,
+              .free_head = heap.GetFreeHead()});
+    };
+    heaps.ForEach(report);
+}
 
 template <typename T>
 KSlabHeap<T>& KernelCore::SlabHeap() {
@@ -1533,3 +1597,5 @@ template KSlabHeap<KEventInfo>& KernelCore::SlabHeap();
 template KSlabHeap<KDebug>& KernelCore::SlabHeap();
 
 } // namespace Kernel
+
+#include "core/savestate/kernel_core_capture.inc"

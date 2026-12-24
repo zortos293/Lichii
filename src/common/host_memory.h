@@ -10,6 +10,7 @@
 #include <optional>
 #include <stop_token>
 #include <utility>
+#include <vector>
 #include "common/common_funcs.h"
 #include "common/common_types.h"
 
@@ -73,11 +74,35 @@ public:
     /// the working set, like HintCold. Returns {resident bytes looked at, bytes trimmed}.
     std::pair<size_t, size_t> TrimZeroPages(std::stop_token stop = {}) const;
 
+    /// A mapped range in the fastmem arena, relative to its base.
+    struct MappedView {
+        size_t address{};
+        size_t size{};
+    };
+    /// What is mapped in [virtual_offset, virtual_offset + length), in address order, with one
+    /// look-up. Empty on a host that keeps no record of its views (every host but Windows).
+    [[nodiscard]] std::vector<MappedView> MappedViews(size_t virtual_offset, size_t length) const;
+
     /// Bytes ClearBackingRegion has filled with zeros (memset) since start.
     static u64 ZeroFilledBytes() noexcept;
 
     /// Bytes Map, Unmap and Protect have covered since start.
     static u64 MappedBytes() noexcept;
+
+#ifdef _WIN32
+    /// A stopped load can report a broken partial remap and keep the game suspended.
+    /// Outside a load the caller cannot recover from losing a retained view.
+    class MappingRestore {
+    public:
+        explicit MappingRestore(const HostMemory& arena);
+        ~MappingRestore();
+        MappingRestore(const MappingRestore&) = delete;
+        MappingRestore& operator=(const MappingRestore&) = delete;
+
+    private:
+        const HostMemory* previous;
+    };
+#endif
 
     /// Pages the kernel hands out (cleared or not).
     void MarkUsed(size_t physical_offset, size_t length);
@@ -87,6 +112,20 @@ public:
 
     /// A new kernel on this memory: everything a previous one used may hold data.
     void ForgetContents();
+
+    /// The backing memory is tracked in granules of this size.
+    static constexpr size_t GranuleSize = size_t{1} << 16;
+
+    [[nodiscard]] size_t NumGranules() const noexcept {
+        return num_granules;
+    }
+
+    /// True when the kernel handed out memory in this granule at least once. Memory in other
+    /// granules was never used through the kernel's page allocator. A save state uses it to
+    /// find the memory that can hold data.
+    [[nodiscard]] bool IsGranuleUsed(size_t index) const noexcept {
+        return (granules[index].load(std::memory_order_relaxed) & GranuleUsed) != 0;
+    }
 
     [[nodiscard]] u8* BackingBasePointer() noexcept {
         return backing_base;
@@ -153,5 +192,15 @@ private:
     // Windows requires it for kernels whom lack proper support for some functions!
     bool fallback_buffer{false};
 };
+
+/// Bit k: page k of the `pages` (at most 64) 4 KiB pages at `address` is in the working set,
+/// so that a read takes no page fault (Windows; Linux: in RAM, on a host of 4 KiB pages). No
+/// value when the host cannot tell. A save state pass uses it on the backing memory.
+[[nodiscard]] std::optional<u64> PagesInWorkingSet(const u8* address, size_t pages);
+
+/// Takes page k at `address` out of the working set for each bit k of `pages` (Windows:
+/// VirtualUnlock, as ZeroTrim does). The content stays, and a read brings the page back.
+/// Returns the count of pages that it asked to leave. Does nothing on other hosts.
+u64 LeaveWorkingSet(const u8* address, u64 pages);
 
 } // namespace Common

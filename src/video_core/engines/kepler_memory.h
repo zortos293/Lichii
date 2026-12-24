@@ -37,8 +37,15 @@ namespace Tegra::Engines {
     (offsetof(Tegra::Engines::KeplerMemory::Regs, field_name) / sizeof(u32))
 
 class KeplerMemory final : public EngineInterface {
+    friend struct ::VideoCommon::GpuTrace::StateAccess;
+
 public:
     explicit KeplerMemory(MemoryManager& memory_manager);
+
+    /// An inline upload started and has not received all its data (Upload::State::InFlight).
+    [[nodiscard]] bool UploadInFlight() const {
+        return upload_state.InFlight();
+    }
     ~KeplerMemory() override;
 
     /// Binds a rasterizer to this engine.

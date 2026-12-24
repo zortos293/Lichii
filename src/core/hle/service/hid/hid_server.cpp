@@ -1704,4 +1704,8 @@ std::shared_ptr<ResourceManager> IHidServer::GetResourceManager() {
     return resource_manager;
 }
 
+void IHidServer::CaptureHostState(Core::SaveState::HostCapture& capture) {
+    resource_manager->CaptureHostState(capture);
+}
+
 } // namespace Service::HID

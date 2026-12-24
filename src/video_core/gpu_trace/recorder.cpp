@@ -305,6 +305,10 @@ bool Snapshot(Recorder& r, Core::System& system) {
     for (const auto& channel : channels) {
         if (channel->initialized) {
             StateAccess::Settle(*channel);
+            if (!StateAccess::UploadsFit(*channel)) {
+                r.last_error = "an unfinished GPU upload exceeds 16 MiB";
+                return false;
+            }
         }
     }
     r.writer = std::make_unique<Writer>(r.options.path);
@@ -501,11 +505,10 @@ void NoteDeviceWrite(DAddr address, u64 size) {
     }
 }
 
-void OnGpuShutdown() {
+void FinishRecording() {
     auto& r = Get();
     std::scoped_lock lock{r.mutex};
     if (r.writer) {
-        LOG_INFO(HW_GPU, "GPU trace: the GPU stopped, ending the recording");
         Finish(r);
     } else if (g_requested) {
         Release(r);

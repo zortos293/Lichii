@@ -22,6 +22,7 @@
 #include <fstream>
 #include <mutex>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <fmt/format.h>
@@ -925,6 +926,7 @@ RasterizerVulkan::~RasterizerVulkan() {
     VideoCommon::GpuSplit::Get().WatchRenderLocks({});
     VideoCommon::GpuSplit::Get().SetIdleHook(nullptr, nullptr);
     VideoCommon::GpuSplit::Get().SetRenderFlushHook(nullptr, nullptr);
+    VideoCommon::GpuSplit::Get().SetLendHooks(nullptr, nullptr, nullptr);
     // The channels are gone by now, and submitting invalidates the state tracker's flags.
     state_tracker.ClearChannel();
     scheduler.WaitWorker();
@@ -4777,6 +4779,8 @@ void RasterizerVulkan::Nx2NoteInlineQmdGrid(DAddr device_addr, u32 x, u32 y, u32
 }
 
 void RasterizerVulkan::Nx2ReadListSlots(std::span<const u32> slots, std::span<u32> words) {
+    // The readback records copies and waits for them (Scheduler::Finish): GPURender's scheduler.
+    RENDER_LEND(Nx2ReadListSlots(slots, words))
     buffer_cache_runtime.Nx2Slots().Read(slots, words);
 }
 
@@ -5728,6 +5732,127 @@ void RasterizerVulkan::FlushAndInvalidateRegion(DAddr addr, u64 size,
         FlushRegion(addr, size, which);
     }
     InvalidateRegion(addr, size, which);
+}
+
+bool RasterizerVulkan::WaitFenceWork(std::chrono::milliseconds limit) {
+    if (VideoCommon::GpuSplit::LendsToRender()) {
+        bool done{};
+        VideoCommon::GpuSplit::Get().LendRender([&] { done = WaitFenceWork(limit); });
+        if (done) {
+            NoteSyncLent(); // The fence synced every report. Without it the list stays.
+        }
+        return done;
+    }
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + limit;
+    try {
+        gpu.InvalidateGPUCache();
+        std::scoped_lock lock{texture_cache.mutex};
+        if (!texture_cache.CanDrainImageFences()) {
+            return false;
+        }
+    } catch (...) {
+        return false;
+    }
+    const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
+    if (remaining.count() <= 0 || !fence_manager.WaitFenceWork(remaining) ||
+        Clock::now() >= deadline) {
+        return false;
+    }
+    // The forced fence has submitted the pending downloads and retired their callbacks.
+    {
+        std::scoped_lock lock{texture_cache.mutex};
+        if (!texture_cache.ImageFencesDrained()) {
+            return false;
+        }
+    }
+    // The scheduler owns this submission even if the stop times out. Leave its read
+    // downloads pending until the GPU completes it.
+    const u64 tick = scheduler.Flush();
+    while (!IsGpuTickDone(tick)) {
+        if (Clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds{50});
+    }
+    if (Clock::now() >= deadline) {
+        return false;
+    }
+    std::scoped_lock lock{buffer_cache.mutex};
+    return buffer_cache.LandReadDownloads();
+}
+
+VideoCore::ListPlaceholders RasterizerVulkan::DropGuestBuffers(bool write_back) {
+    RENDER_LEND_RESULT(DropGuestBuffers(write_back))
+    // Both save and load drain fence writes before dropping buffers.
+    if (!write_back) {
+        pipeline_cache.DropAsyncRuntimeBuilds();
+        pipeline_cache.DropGuestShaders();
+    }
+    VideoCore::ListPlaceholders placeholders;
+    {
+        std::scoped_lock lock{buffer_cache.mutex};
+        const auto [owed_words, qmd_grids] = buffer_cache.DropAllBuffers(write_back);
+        placeholders = {owed_words, qmd_grids};
+    }
+    scheduler.Finish();
+    return placeholders;
+}
+
+VideoCore::SamplesCounterState RasterizerVulkan::SamplesCounter() {
+    RENDER_LEND_RESULT(SamplesCounter())
+    return query_cache_runtime.SamplesCounter();
+}
+
+std::optional<u64> RasterizerVulkan::SaveSamplesCounter() {
+    RENDER_LEND_RESULT(SaveSamplesCounter())
+    return query_cache_runtime.SaveSamplesCounter();
+}
+
+void RasterizerVulkan::RestoreSamplesCounter(std::optional<u64> count) {
+    RENDER_LEND(RestoreSamplesCounter(count))
+    query_cache_runtime.RestoreSamplesCounter(count);
+}
+
+void RasterizerVulkan::BeginStateBoundary() {
+    texture_cache.BeginStateBoundary();
+}
+
+void RasterizerVulkan::EndStateBoundary() {
+    texture_cache.EndStateBoundary();
+}
+
+bool RasterizerVulkan::CanAdvanceState(bool tick) {
+    gpu.InvalidateGPUCache();
+    std::scoped_lock lock{texture_cache.mutex};
+    return tick ? texture_cache.CanTickForState() : texture_cache.CanDrainImageFences();
+}
+
+VideoCore::GuestImageStats RasterizerVulkan::FlushGuestImages() {
+    RENDER_LEND_RESULT(FlushGuestImages())
+    // CPU writes into GPU-written memory are applied first, as in FlushRegion: a download must
+    // not write the GPU's older copy over them.
+    gpu.InvalidateGPUCache();
+    std::scoped_lock lock{texture_cache.mutex};
+    return texture_cache.FlushGuestImages();
+}
+
+VideoCore::GuestImageStats RasterizerVulkan::ReloadGuestImages() {
+    RENDER_LEND_RESULT(ReloadGuestImages())
+    std::scoped_lock lock{texture_cache.mutex};
+    return texture_cache.ReloadGuestImages();
+}
+
+std::vector<std::pair<DAddr, u64>> RasterizerVulkan::NativeOrderRuns() {
+    RENDER_LEND_RESULT(NativeOrderRuns())
+    std::scoped_lock lock{texture_cache.mutex};
+    return texture_cache.NativeOrderRuns();
+}
+
+void RasterizerVulkan::RestoreNativeOrderRuns(std::span<const std::pair<DAddr, u64>> runs) {
+    RENDER_LEND(RestoreNativeOrderRuns(runs))
+    std::scoped_lock lock{texture_cache.mutex};
+    texture_cache.RestoreNativeOrderRuns(runs);
 }
 
 void RasterizerVulkan::WaitForIdle() {
@@ -7230,7 +7355,7 @@ bool AccelerateDMA::DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
         }
         texture_cache.DownloadImageIntoBuffer(image, buffer->Handle(), offset, copy_span,
                                               buffer_operand.address, buffer_size,
-                                              stencil_low_override);
+                                              stencil_low_override, buffer->CpuAddr() + offset);
     }
     return true;
 }

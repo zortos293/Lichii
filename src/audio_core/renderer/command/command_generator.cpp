@@ -423,13 +423,13 @@ void CommandGenerator::GenerateLightLimiterEffectCommand(const s16 buffer_offset
         const auto& result_state{*reinterpret_cast<LightLimiterInfo::StatisticsInternal*>(
             &effect_context.GetDspSharedResultState(effect_index))};
         command_buffer.GenerateLightLimiterCommand(node_id, buffer_offset, parameter, result_state,
-                                                   state, effect_info.IsEnabled(),
+                                                   state, effect_info,
                                                    effect_info.GetWorkbuffer(-1));
     } else {
         const auto& parameter{
             *reinterpret_cast<LightLimiterInfo::ParameterVersion1*>(effect_info.GetParameter())};
         command_buffer.GenerateLightLimiterCommand(node_id, buffer_offset, parameter, state,
-                                                   effect_info.IsEnabled(),
+                                                   effect_info,
                                                    effect_info.GetWorkbuffer(-1));
     }
 }

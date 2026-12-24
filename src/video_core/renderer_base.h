@@ -7,6 +7,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -101,6 +102,13 @@ public:
     /// How many NVIDIA DLSS evaluations ran so far and the mode of the last one
     [[nodiscard]] virtual DlssStatus GetDlssStatus() const {
         return {};
+    }
+
+    /// Waits at most `limit` until every frame composited so far was presented: false when one
+    /// is still queued then. A save state calls it, so no frame of the time before a load is
+    /// presented after it.
+    [[nodiscard]] virtual bool WaitPresent([[maybe_unused]] std::chrono::milliseconds limit) {
+        return true;
     }
 
     /// Host GPU busy time of the last sampled frame, nullopt when it isn't measured

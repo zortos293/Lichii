@@ -29,7 +29,7 @@
 namespace Service {
 
 SessionRequestHandler::SessionRequestHandler(Kernel::KernelCore& kernel_, const char* service_name_)
-    : kernel{kernel_} {}
+    : kernel{kernel_}, handler_name{service_name_} {}
 
 SessionRequestHandler::~SessionRequestHandler() = default;
 
@@ -260,6 +260,18 @@ void HLERequestContext::ParseCommandBuffer(u32_le* src_cmdbuf, bool incoming) {
 
     command = rp.Pop<u32_le>();
     rp.Skip(1, false); // The command is actually an u64, but we don't use the high part.
+}
+
+std::span<const u32> HLERequestContext::RequestWords() const {
+    const size_t handles = handle_descriptor_header
+                               ? 1 + 2 * handle_descriptor_header->send_current_pid.Value() +
+                                     incoming_copy_handles.size() + incoming_move_handles.size()
+                               : 0;
+    const size_t count = 2 + handles + 2 * buffer_x_descriptors.size() +
+                         3 * (buffer_a_descriptors.size() + buffer_b_descriptors.size() +
+                              buffer_w_descriptors.size()) +
+                         command_header->data_size.Value() + 2 * buffer_c_descriptors.size();
+    return std::span{cmd_buf}.first((std::min)(cmd_buf.size(), count));
 }
 
 Result HLERequestContext::PopulateFromIncomingCommandBuffer(u32_le* src_cmdbuf) {
