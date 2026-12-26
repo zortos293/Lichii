@@ -54,15 +54,42 @@ void Append(std::vector<u8>& bytes, const T& value) {
 }
 } // Anonymous namespace
 
-TEST_CASE("GPU traces preserve independent list and layer HDR decisions", "[video_core][gpu_trace]") {
+TEST_CASE("GPU trace submits distinguish gate counts from HDR", "[video_core][gpu_trace]") {
+    SubmitRecord submit{};
+    CHECK(submit.GateCount(1) == 0);
+    CHECK_FALSE(submit.GuestHdr(1).has_value());
+    for (const u32 word : {0u, 1u, 2u}) {
+        submit.gates_and_hdr = word;
+        CHECK(submit.GateCount(2) == word);
+        CHECK_FALSE(submit.GuestHdr(2).has_value());
+        CHECK(submit.GateCount(3) == 0);
+        if (word == 0) {
+            CHECK_FALSE(submit.GuestHdr(3).has_value());
+        } else {
+            CHECK(submit.GuestHdr(3) == (word == 2));
+        }
+    }
+    for (const auto hdr : {std::optional<bool>{}, std::optional{false}, std::optional{true}}) {
+        for (const u32 count : {0u, 1u, 2u, static_cast<u32>(Tegra::MaxGateWords)}) {
+            submit.gates_and_hdr = SubmitRecord::Pack(count, hdr);
+            CHECK(submit.GateCount(FormatVersion) == count);
+            CHECK(submit.GuestHdr(FormatVersion) == hdr);
+        }
+    }
+}
+
+TEST_CASE("GPU traces preserve independent list and layer HDR", "[video_core][gpu_trace]") {
     const Tests::TempDir directory{"lichii-gpu-trace-hdr"};
     const auto path = directory / "hdr.lxtrace";
     {
         Writer writer{path};
         REQUIRE(writer.IsOpen());
         SubmitRecord submit{};
-        submit.guest_hdr = EncodeHdr(true);
-        writer.WritePod(RecordType::Submit, submit);
+        submit.gates_and_hdr = SubmitRecord::Pack(1, true);
+        std::vector<u8> commands;
+        Append(commands, submit);
+        Append(commands, GateValueRecord{0x1234, 5, 42});
+        writer.Write(RecordType::Submit, commands);
         PresentLayer layer{};
         layer.layer_hdr = EncodeHdr(false);
         const PresentRecord header{0, 1, 0};
@@ -75,8 +102,16 @@ TEST_CASE("GPU traces preserve independent list and layer HDR decisions", "[vide
     Reader reader{path};
     const auto submit = reader.Next();
     REQUIRE(submit);
-    REQUIRE(submit->payload.size() == sizeof(SubmitRecord));
-    CHECK(DecodeHdr(reader.Version(), submit->As<SubmitRecord>().guest_hdr) == true);
+    REQUIRE(submit->payload.size() == sizeof(SubmitRecord) + sizeof(GateValueRecord));
+    const auto& header = submit->As<SubmitRecord>();
+    CHECK(header.gates_and_hdr == 0x80000001u);
+    CHECK(header.GuestHdr(reader.Version()) == true);
+    CHECK(header.GateCount(reader.Version()) == 1);
+    GateValueRecord gate{};
+    std::memcpy(&gate, submit->payload.data() + sizeof(SubmitRecord), sizeof(gate));
+    CHECK(gate.address_low == 0x1234);
+    CHECK(gate.address_high == 5);
+    CHECK(gate.value == 42);
     const auto present = reader.Next();
     REQUIRE(present);
     REQUIRE(present->payload.size() == sizeof(PresentRecord) + sizeof(PresentLayer));

@@ -218,20 +218,29 @@ void WriteSubmit(const Tegra::CommandList& list, s32 channel, Recorder& r) {
     }
     const std::span<const u32> words{reinterpret_cast<const u32*>(list.submitted_words.data()),
                                      list.submitted_words.size()};
+    static_assert(Tegra::MaxGateWords < (1u << 30));
+    const auto gate_count = static_cast<u32>(list.gate_values.size());
     const SubmitRecord header{channel,
                               static_cast<u32>(entries.size()),
                               static_cast<u32>(prefetch.size()),
                               static_cast<u32>(list.submitted_offsets.size()),
                               words.size(),
                               static_cast<u32>(list.deferred_entries.size()),
-                              EncodeHdr(list.guest_hdr)};
-    const std::array<std::span<const u8>, 6> parts{
+                              SubmitRecord::Pack(gate_count, list.guest_hdr)};
+    std::vector<GateValueRecord> gates;
+    gates.reserve(list.gate_values.size());
+    for (const auto& gate : list.gate_values) {
+        gates.push_back({static_cast<u32>(gate.address), static_cast<u32>(gate.address >> 32),
+                         gate.value});
+    }
+    const std::array<std::span<const u8>, 7> parts{
         Bytes(header),
         ArrayBytes(std::span<const u64>{entries}),
         ArrayBytes(std::span<const u32>{prefetch}),
         ArrayBytes(std::span<const u32>{list.submitted_offsets}),
         ArrayBytes(words),
-        ArrayBytes(std::span<const u32>{list.deferred_entries})};
+        ArrayBytes(std::span<const u32>{list.deferred_entries}),
+        ArrayBytes(std::span<const GateValueRecord>{gates})};
     r.writer->Write(RecordType::Submit, parts);
 }
 

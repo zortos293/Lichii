@@ -26,7 +26,9 @@ inline constexpr std::array<char, 8> Magic{'L', 'X', 'G', 'T', 'R', 'A', 'C', 'E
 /// dma_registers, inline_to_memory_registers) in place of the DMA semaphore's three words, and the
 /// QMD states no longer hold their descriptors.
 /// 3: submitted lists and presented layers carry independent HDR answers.
-inline constexpr u32 FormatVersion = 3;
+/// 4: Submit also records semaphore gates. Version 2 used the last word for just the
+/// gate count (zero before gate capture), and version 3 used it for just the HDR answer.
+inline constexpr u32 FormatVersion = 4;
 /// The oldest format Reader reads (StateAccess::Restore takes its state records as they were).
 inline constexpr u32 OldestFormatVersion = 1;
 inline constexpr u64 PageBits = 12;
@@ -143,7 +145,7 @@ struct MemoryRecord {
     Hash hash;
 };
 
-// Reuse one padding word per record. Older versions never encoded a decision.
+// Before version 3 the trace carried no HDR decisions.
 constexpr u32 EncodeHdr(std::optional<bool> answer) {
     return answer ? (*answer ? 2u : 1u) : 0u;
 }
@@ -157,7 +159,8 @@ constexpr std::optional<bool> DecodeHdr(u32 version, u32 value) {
 
 /// Followed by u64 GPFIFO entries[entry_count], u32 prefetch words[prefetch_count], u32
 /// submitted_offsets[offset_count], u32 submitted words[word_count] and u32
-/// deferred_entries[deferred_count] (entries whose words weren't copied at submit).
+/// deferred_entries[deferred_count] (entries whose words weren't copied at submit), then
+/// GateValueRecord[GateCount(version)].
 struct SubmitRecord {
     s32 channel;
     u32 entry_count;
@@ -165,7 +168,31 @@ struct SubmitRecord {
     u32 offset_count;
     u64 word_count;
     u32 deferred_count;
-    u32 guest_hdr{};
+    u32 gates_and_hdr{};
+
+    // Keep the 32-byte header and the alignment of the following u64 entries.
+    static constexpr u32 Pack(u32 gate_count, std::optional<bool> hdr) {
+        return gate_count | (EncodeHdr(hdr) << 30);
+    }
+
+    constexpr u32 GateCount(u32 version) const {
+        if (version < 4) {
+            return version == 2 ? gates_and_hdr : 0;
+        }
+        return gates_and_hdr & 0x3fffffff;
+    }
+
+    constexpr std::optional<bool> GuestHdr(u32 version) const {
+        return DecodeHdr(version, version == 3 ? gates_and_hdr : gates_and_hdr >> 30);
+    }
+};
+static_assert(sizeof(SubmitRecord) == 32);
+
+/// CommandList::GateValue: what a semaphore word held just before the list was copied.
+struct GateValueRecord {
+    u32 address_low;
+    u32 address_high;
+    u32 value;
 };
 
 struct PresentLayer {
