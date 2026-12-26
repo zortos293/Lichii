@@ -4,6 +4,27 @@ Graphical enhancements and visual quality improvments. This doesn't cover textur
 
 ## Visual Enhancements
 
+### LSFG 4.0
+
+In [builds with LSFG 4.0 enabled](../Build.md#optional-lsfg-40-backend), you can choose it
+separately from the original **Lossless Scaling (LSFG)**. Existing profiles keep their selection.
+
+1. In Steam, open the local files for your copy of Lossless Scaling. Use a `Lossless.dll`
+   that contains the 4.0 model. The file name alone does not identify the model.
+2. Close Lichii and copy that file into the `lossless` folder of the Lichii user directory.
+   Keep a copy of your previous file if you plan to switch back. Lichii reads model data
+   from the file without loading it as executable code.
+3. In Graphics, choose Vulkan and SDR output. Enable Frame Generation, select
+   **Lossless Scaling (LSFG 4.0)** and start with a fixed **2×** multiplier.
+
+Fixed 3× and 4× are available if the GPU and display can keep up. Target Frame Rate mode
+adds at most one midpoint per game frame. If the game or display stalls, Lichii can skip
+intermediate frames. It never substitutes a one-third sample for a midpoint.
+
+Check the status bar during play. **Optical Flow** means the built-in backend took over.
+Check the log for model or GPU errors and make sure HDR is off. If the presentation format
+also prevents Optical Flow, the status bar shows **Unavailable**.
+
 ### Native HDR output
 
 **HDR output is Off by default.** Set Graphics > HDR output to Auto to present the native HDR
@@ -31,7 +52,7 @@ the peak.
 While HDR is active, anti-aliasing, post-processing and FSR/SGSR/FSR 3 upscaling are off, and
 the window is scaled bilinearly. Upscalers that replace a game's own network (DLSS, FSR 3.1 in
 Ocarina of Time) run inside the game's frame and keep working. Frame generation (Lichii Optical
-Flow and LSFG) keeps working: it interpolates the HDR10 or scRGB frame as presented. It needs the
+Flow and the original LSFG) keeps working: it interpolates the HDR10 or scRGB frame as presented. It needs the
 GPU to write that format from a compute shader; where it can't, the status bar shows FG UNAVAILABLE
 and the log says why.
 

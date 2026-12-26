@@ -224,8 +224,12 @@ void PerformanceOverlay::updateStats(const Core::PerfStatsResults& results,
               Settings::values.scaling_filter.GetValue()),
     };
     if (Settings::values.frame_gen.GetValue()) {
-        chips << label(ConfigurationShared::frame_gen_type_texts_map,
-                       Settings::values.frame_gen_type.GetValue());
+        auto type = Settings::values.frame_gen_type.GetValue();
+        if (type == Settings::FrameGenType::Lsfg4 &&
+            renderer.GetFrameGenStatus().state == VideoCore::FrameGenState::Lsfg4Fallback) {
+            type = Settings::FrameGenType::OpticalFlow;
+        }
+        chips << label(ConfigurationShared::frame_gen_type_texts_map, type);
     }
     chips.removeAll(QString{});
     if (m_shaders > 0) {

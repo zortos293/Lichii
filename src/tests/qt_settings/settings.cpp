@@ -275,6 +275,45 @@ private slots:
         QVERIFY(toggle->shortcut.controller_keyseq.empty());
     }
 
+    void FrameGeneratorProfileRoundTrip() {
+        using Type = Settings::FrameGenType;
+        auto& setting = Settings::values.frame_gen_type;
+        const auto original = setting.GetValue(true);
+        const bool global = setting.UsingGlobal();
+        const bool configuring = Settings::IsConfiguringGlobal();
+        Settings::SetConfiguringGlobal(true);
+        setting.SetGlobal(true);
+        SCOPE_EXIT {
+            setting.SetValue(original);
+            setting.SetGlobal(global);
+            Settings::SetConfiguringGlobal(configuring);
+        };
+        setting.SetValue(Type::Lsfg4);
+        QWidget source;
+        ConfigurationShared::Builder builder(&source, true);
+        std::vector<std::function<void(bool)>> apply;
+        auto* widget = builder.BuildWidget(&setting, apply);
+        QVERIFY(widget && widget->combobox);
+        auto* combo = widget->combobox;
+        const int legacy = combo->findData(static_cast<u32>(Type::Lsfg));
+        QVERIFY(legacy >= 0);
+        const int lsfg4 = combo->findData(static_cast<u32>(Type::Lsfg4));
+#ifdef HAS_LSFG4
+        QVERIFY(lsfg4 >= 0);
+        QCOMPARE(combo->currentIndex(), lsfg4);
+#else
+        QCOMPARE(lsfg4, -1);
+        QCOMPARE(combo->currentData().toUInt(), static_cast<u32>(setting.GetDefault()));
+#endif
+        QCOMPARE(apply.size(), 1U);
+        apply.front()(false);
+        QCOMPARE(setting.GetValue(), Type::Lsfg4);
+        combo->setCurrentIndex(legacy);
+        combo->activated(legacy);
+        apply.front()(false);
+        QCOMPARE(setting.GetValue(), Type::Lsfg);
+    }
+
     void PresetsAndInheritance() {
         Settings::SetConfiguringGlobal(false);
         QWidget source;

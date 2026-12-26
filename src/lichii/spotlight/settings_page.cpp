@@ -4160,6 +4160,8 @@ QString SettingsPage::ClosedSettingLabel(const QComboBox* source, u32 setting_id
         switch (static_cast<Settings::FrameGenType>(value)) {
         case Settings::FrameGenType::Lsfg:
             return tr("LSFG");
+        case Settings::FrameGenType::Lsfg4:
+            return tr("LSFG 4.0");
         case Settings::FrameGenType::OpticalFlow:
             return tr("Optical Flow");
         case Settings::FrameGenType::NvidiaDlssG:
