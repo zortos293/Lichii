@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -22,6 +23,7 @@
 #include "tests/core/system_test_context.h"
 #include "video_core/fence_manager.h"
 #include "video_core/gpu.h"
+#include "video_core/page_filter.h"
 #include "video_core/renderer_null/null_rasterizer.h"
 
 // A named namespace, not an anonymous one: with the classes local to this file, GCC calls the
@@ -119,6 +121,96 @@ protected:
         submission.wrong_owner |= std::this_thread::get_id() != submission.owner;
         submission.submitted = queued;
         ++submissions;
+        submission.cv.notify_all();
+    }
+
+private:
+    Submission& submission;
+};
+
+struct NotifyingTextureCache : Cache {
+    struct Overwrite {
+        DAddr addr{};
+        size_t size{};
+        std::optional<u64> max_image_tick;
+        bool operator==(const Overwrite&) const = default;
+    };
+
+    VideoCommon::PageFilter page_filter;
+    std::mutex* buffer_mutex{};
+    std::atomic<u64> mod_tick{42};
+    bool buffer_lock_held{};
+    std::vector<Overwrite> overwrites;
+
+    u64 ModificationTick() const noexcept {
+        return mod_tick.load(std::memory_order_relaxed);
+    }
+
+    void NoteBufferOverwrite(DAddr addr, size_t size, std::optional<u64> max_image_tick) {
+        if (buffer_mutex != nullptr) {
+            if (buffer_mutex->try_lock()) {
+                buffer_mutex->unlock();
+            } else {
+                buffer_lock_held = true;
+            }
+        }
+        overwrites.push_back({addr, size, max_image_tick});
+    }
+};
+
+struct ReportingBufferCache : Cache {
+    std::vector<std::pair<DAddr, size_t>> next_landed;
+    std::atomic<u64>* bump_texture_tick{};
+
+    template <typename Ranges>
+    void PopAsyncFlushes(Ranges* landed) {
+        if (bump_texture_tick != nullptr) {
+            bump_texture_tick->fetch_add(1, std::memory_order_relaxed);
+        }
+        if (landed != nullptr) {
+            for (const auto& range : next_landed) {
+                landed->push_back(range);
+            }
+        }
+        next_landed.clear();
+    }
+};
+
+struct NotifyTraits {
+    using FenceType = std::shared_ptr<Fence>;
+    using TextureCacheType = NotifyingTextureCache;
+    using BufferCacheType = ReportingBufferCache;
+    using QueryCacheType = Cache;
+    static constexpr bool HAS_ASYNC_CHECK = true;
+};
+
+class NotifyFenceManager final : public VideoCommon::FenceManager<NotifyTraits> {
+public:
+    NotifyFenceManager(VideoCore::RasterizerInterface& rasterizer_, Tegra::GPU& gpu_,
+                       NotifyingTextureCache& texture, ReportingBufferCache& buffer, Cache& query,
+                       Submission& submission_)
+        : VideoCommon::FenceManager<NotifyTraits>{rasterizer_, gpu_, texture, buffer, query},
+          submission{submission_} {}
+    ~NotifyFenceManager() override { StopFenceThread(); }
+    u64 queued{};
+
+protected:
+    std::shared_ptr<Fence> CreateFence(bool stubbed) override {
+        return std::make_shared<Fence>(stubbed, queued + 1);
+    }
+    void QueueFence(std::shared_ptr<Fence>& fence) override { queued = fence->tick; }
+    bool IsFenceSignaled(std::shared_ptr<Fence>& fence) const override {
+        std::scoped_lock lock{submission.mutex};
+        return submission.submitted >= fence->tick;
+    }
+    void WaitFence(std::shared_ptr<Fence>& fence) override {
+        std::unique_lock lock{submission.mutex};
+        submission.cv.wait_for(lock, std::chrono::seconds{2},
+                               [&] { return submission.submitted >= fence->tick; });
+    }
+    void SubmitDeferredWork() override {
+        std::scoped_lock lock{submission.mutex};
+        submission.submitted = queued;
         submission.cv.notify_all();
     }
 
@@ -407,4 +499,36 @@ TEST_CASE("Successful GPU sync requests complete in queue order",
     CHECK(gpu.WaitForSyncOperation(first));
     CHECK(gpu.WaitForSyncOperation(second));
     CHECK_FALSE(gpu.HasSyncRequestFailed());
+}
+
+TEST_CASE("Fence buffer flushes notify overlapping texture pages before fence callbacks",
+          "[video_core][split_fence_wait][buffer_overwrite]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    Tegra::GPU gpu{system, false, false};
+    Null::RasterizerNull rasterizer{gpu};
+    NotifyingTextureCache texture;
+    ReportingBufferCache buffer;
+    Cache query;
+    Submission submission;
+    texture.buffer_mutex = &buffer.mutex;
+    texture.page_filter.Mark(0x10000, 0x1000);
+    buffer.next_landed = {{0x10400, 0x800}, {0x20000, 0x1000}};
+    buffer.bump_texture_tick = &texture.mod_tick;
+
+    const auto previous = Settings::values.gpu_fence_behavior.GetValue();
+    SCOPE_EXIT { Settings::values.gpu_fence_behavior.SetValue(previous); };
+    Settings::values.gpu_fence_behavior.SetValue(Settings::GpuFenceBehavior::Accurate);
+
+    size_t overwrites_at_callback = 0;
+    {
+        NotifyFenceManager manager{rasterizer, gpu, texture, buffer, query, submission};
+        manager.SignalFence([&] { overwrites_at_callback = texture.overwrites.size(); });
+        manager.WaitPendingFences(true);
+    }
+    CHECK(overwrites_at_callback == 1);
+    CHECK_FALSE(texture.buffer_lock_held);
+    CHECK(texture.ModificationTick() > 42);
+    CHECK(texture.overwrites ==
+          std::vector<NotifyingTextureCache::Overwrite>{{0x10400, 0x800, u64{42}}});
 }

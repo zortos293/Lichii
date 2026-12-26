@@ -1600,7 +1600,8 @@ void BufferCache<P>::ForgetEarlyLanded(DAddr device_addr, u64 size) {
 }
 
 template <class P>
-void BufferCache<P>::WriteReadDownloads(u64 tick, VideoCore::AsyncReadback::Landing landed_by) {
+void BufferCache<P>::WriteReadDownloads(u64 tick, VideoCore::AsyncReadback::Landing landed_by,
+                                        LandedBufferRanges* landed_ranges) {
     if (!ReadChecks()) {
         size_t completed = 0;
         while (completed < read_downloads.size() &&
@@ -1674,6 +1675,9 @@ void BufferCache<P>::WriteReadDownloads(u64 tick, VideoCore::AsyncReadback::Land
                 copy_addr, copy.size, [&](DAddr start, DAddr end) {
                     WriteDownloadedMemory(cpu_written, start, data + (start - copy_addr),
                                           end - start);
+                    if (landed_ranges != nullptr) {
+                        landed_ranges->emplace_back(start, static_cast<size_t>(end - start));
+                    }
                 });
         }
         // EDEN_NX2_READ_CHECK: what early downloads brought, for the reads they serve.
@@ -1739,7 +1743,7 @@ void BufferCache<P>::WriteReadDownloads(u64 tick, VideoCore::AsyncReadback::Land
 }
 
 template <class P>
-void BufferCache<P>::WriteCompletedReadDownloads() {
+void BufferCache<P>::WriteCompletedReadDownloads(LandedBufferRanges* landed_ranges) {
     if (read_downloads.empty() || !ResolvePendingReadDownload(read_downloads.front()) ||
         !runtime.IsFree(read_downloads.front().tick)) {
         return;
@@ -1752,7 +1756,7 @@ void BufferCache<P>::WriteCompletedReadDownloads() {
         }
         max_free_tick = read_downloads[i].tick;
     }
-    WriteReadDownloads(max_free_tick);
+    WriteReadDownloads(max_free_tick, VideoCore::AsyncReadback::Landing::Completed, landed_ranges);
 }
 
 template <class P>
@@ -2970,8 +2974,8 @@ void BufferCache<P>::CommitAsyncFlushes() {
 }
 
 template <class P>
-void BufferCache<P>::PopAsyncFlushes() {
-    PopAsyncBuffers();
+void BufferCache<P>::PopAsyncFlushes(LandedBufferRanges* landed_ranges) {
+    PopAsyncBuffers(landed_ranges);
 }
 
 template <class P>
@@ -3017,10 +3021,10 @@ void BufferCache<P>::WriteDownloadedMemory(const Common::RangeSet<DAddr>& cpu_wr
 }
 
 template <class P>
-void BufferCache<P>::PopAsyncBuffers() {
+void BufferCache<P>::PopAsyncBuffers(LandedBufferRanges* landed_ranges) {
     // The host GPU is past this fence: the read downloads taken before its copies are complete,
     // and go to guest memory first. Those taken after took their bytes out of its copies.
-    WriteCompletedReadDownloads();
+    WriteCompletedReadDownloads(landed_ranges);
     if (async_buffers.empty()) {
         return;
     }
@@ -3053,6 +3057,9 @@ void BufferCache<P>::PopAsyncBuffers() {
             WriteDownloadedMemory(cpu_written, start, &read_mapped_memory[start - device_addr],
                                   end - start);
             gpu_modified_ranges.Subtract(start, end - start);
+            if (landed_ranges != nullptr) {
+                landed_ranges->emplace_back(start, static_cast<size_t>(end - start));
+            }
         });
     }
     async_buffers_death_ring.emplace_back(*async_buffer);

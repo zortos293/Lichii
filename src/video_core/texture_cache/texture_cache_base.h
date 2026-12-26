@@ -301,6 +301,9 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     /// What a CPU write of [cpu_addr, +size) does to an image over it.
     void MarkImageWritten(ImageId image_id, Image& image, DAddr cpu_addr, size_t size);
 
+    /// Records that a GPU buffer write or DMA copy overwrote [cpu_addr, +size) over `image`.
+    void NoteImageBufferOverwrite(ImageBase& image, DAddr cpu_addr, size_t size);
+
     /// SparseTiles images: binds and uploads the parts written since the last upload.
     void RefreshSparseTiles(Image& image);
 
@@ -452,6 +455,10 @@ public:
         return frame_tick;
     }
 
+    [[nodiscard]] u64 ModificationTick() const noexcept {
+        return modification_tick;
+    }
+
     [[nodiscard]] u64 SamplingChangeSerial() const noexcept {
         return g_sampling_change_serial.load(std::memory_order_relaxed);
     }
@@ -594,6 +601,13 @@ public:
     /// the destination ranges that took buffer cache GPU writes, which guest memory lacks.
     void WriteDmaCopy(GPUVAddr src_addr, GPUVAddr dest_addr, size_t size,
                       std::span<const std::pair<DAddr, size_t>> gpu_written_dest);
+
+    /// Records that GPU buffer bytes landed in guest memory over [cpu_addr, +size), so stale
+    /// overlapping GpuModified images do not overwrite them or force spurious readback flushes.
+    /// When `max_image_tick` is set, images (and waiting overlap write-backs) modified after that
+    /// tick are newer than the buffer download and are left untouched.
+    void NoteBufferOverwrite(DAddr cpu_addr, size_t size,
+                             std::optional<u64> max_image_tick = std::nullopt);
 
     /// Copies any existing GPU-modified cached images covered by a compute shader's storage-buffer
     /// write range into the GPU buffer before the dispatch, preserving untouched pixels on partial
@@ -1164,7 +1178,8 @@ private:
     void CancelAsyncOverlapDownloads(DAddr cpu_addr, u64 size);
     /// The guest wrote [cpu_addr, cpu_addr + size): waiting write-backs keep those bytes (they
     /// are newer) and still land the rest; one written all over is cancelled.
-    void KeepGuestWrite(DAddr cpu_addr, u64 size);
+    void KeepGuestWrite(DAddr cpu_addr, u64 size,
+                        std::optional<u64> max_download_tick = std::nullopt);
     void CancelAsyncOverlapDownloadsGpu(size_t as_id, GPUVAddr gpu_addr, u64 size);
     u64 async_overlap_cancels{};
     u64 join_writebacks{};

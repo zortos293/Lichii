@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <optional>
+#include <utility>
 #include <vector>
 #include <boost/container/small_vector.hpp>
 
@@ -122,6 +123,45 @@ struct ImageBase {
         return gpu_addr < overlap_end && overlap_gpu_addr < gpu_addr_end;
     }
 
+    /// Records guest byte range [begin, end) overwritten by GPU buffer writes or DMA copies while
+    /// GpuModified stayed set. Returns true when the entire image range is covered.
+    bool NoteGpuBufferOverwrite(DAddr begin, DAddr end) {
+        if (begin >= end || cpu_addr >= cpu_addr_end ||
+            True(flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous))) {
+            return false;
+        }
+        const DAddr image_begin = static_cast<DAddr>(cpu_addr);
+        const DAddr image_end = static_cast<DAddr>(cpu_addr_end);
+        begin = (std::max)(begin, image_begin);
+        end = (std::min)(end, image_end);
+        if (begin >= end) {
+            return false;
+        }
+        gpu_buffer_overwritten_ranges.emplace_back(begin, end);
+        std::ranges::sort(gpu_buffer_overwritten_ranges);
+        boost::container::small_vector<std::pair<DAddr, DAddr>, 2> merged;
+        for (const auto& range : gpu_buffer_overwritten_ranges) {
+            if (!merged.empty() && range.first <= merged.back().second) {
+                merged.back().second = (std::max)(merged.back().second, range.second);
+            } else {
+                merged.push_back(range);
+            }
+        }
+        gpu_buffer_overwritten_ranges = std::move(merged);
+        return gpu_buffer_overwritten_ranges.size() == 1 &&
+               gpu_buffer_overwritten_ranges.front().first <= image_begin &&
+               image_end <= gpu_buffer_overwritten_ranges.front().second;
+    }
+
+    [[nodiscard]] bool IsRangeGpuBufferOverwritten(DAddr begin, DAddr end) const noexcept {
+        if (begin >= end || gpu_buffer_overwritten_ranges.empty()) {
+            return false;
+        }
+        return std::ranges::any_of(gpu_buffer_overwritten_ranges, [begin, end](const auto& range) {
+            return range.first <= begin && end <= range.second;
+        });
+    }
+
     void CheckBadOverlapState();
     void CheckAliasState();
 
@@ -151,6 +191,9 @@ struct ImageBase {
     /// memory without rewriting it; cleared on MarkModification or when gpu_written is cleared.
     std::vector<u64> cpu_replaced_layers;
     std::vector<std::pair<u64, u64>> cpu_replaced_ranges;
+    /// Contiguous guest byte ranges [begin, end) overwritten by GPU buffer writes or DMA copies
+    /// while GpuModified remained set. Cleared by MarkModification.
+    boost::container::small_vector<std::pair<DAddr, DAddr>, 2> gpu_buffer_overwritten_ranges;
     u64 scale_tick = 0;
     bool has_scaled = false;
     /// Its scaled copy got no memory: the image stays at its own size and never asks again.
