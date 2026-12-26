@@ -1195,22 +1195,28 @@ bool TextureCache<P>::WritebackPendingOver(DAddr cpu_addr, u64 size) const {
 }
 
 template <class P>
-void TextureCache<P>::KeepGuestWrite(DAddr cpu_addr, u64 size) {
+void TextureCache<P>::KeepGuestWrite(DAddr cpu_addr, u64 size,
+                                     std::optional<u64> max_download_tick) {
     // A write-back's image is newer than what guest memory held, and the guest's write is newer
     // still: guest memory as the console has it is the image's bytes with the write over them.
     // Cancelling the whole write-back for a write to part of it left the rest stale.
     constexpr size_t MaxGuestKeeps = 32;
+    const u64 keep_tick =
+        max_download_tick
+            ? (*max_download_tick < (std::numeric_limits<u64>::max)() ? *max_download_tick + 1
+                                                                      : *max_download_tick)
+            : modification_tick + 1;
     for (auto& download : async_overlap_downloads) {
         const DAddr download_end = download.cpu_addr + download.size;
-        if (download.cancelled || download_end <= cpu_addr ||
-            cpu_addr + size <= download.cpu_addr) {
+        if (download.cancelled || (max_download_tick && download.tick > *max_download_tick) ||
+            download_end <= cpu_addr || cpu_addr + size <= download.cpu_addr) {
             continue;
         }
         const DAddr begin = (std::max)(cpu_addr, download.cpu_addr);
         const DAddr end = (std::min)(cpu_addr + size, download_end);
-        // The guest's bytes are newer than every image's contents so far, and older than those
-        // of images modified from now on.
-        WritebackRanges::NoteTick(download.keep_ticks, begin, end, modification_tick + 1);
+        // The guest's bytes are newer than every image's contents up to `max_download_tick`
+        // (or so far), and older than those of images modified after.
+        WritebackRanges::NoteTick(download.keep_ticks, begin, end, keep_tick);
         // Coalesce every overlapping or touching range (a write can bridge two), so the checks
         // below see the distinct ranges.
         auto& keep = download.keep;
@@ -3181,7 +3187,8 @@ void TextureCache<P>::PrepareRenderTargets(bool is_clear, u32 clear_layers, u32 
                 if ((image.flags & rt_fast_mask) == ImageFlagBits::GpuModified &&
                     !image.info.forced_flushed && image.aliased_images.empty() &&
                     image.overlapping_images.empty() && image.first_written_frame != 0 &&
-                    image.storage_written_levels == 0) [[likely]] {
+                    image.storage_written_levels == 0 &&
+                    image.gpu_buffer_overwritten_ranges.empty()) [[likely]] {
                     image.modification_tick = ++modification_tick;
                     if (image.last_lru_tick != frame_tick) [[unlikely]] {
                         image.last_lru_tick = frame_tick;
@@ -3612,17 +3619,22 @@ void TextureCache<P>::NoteImageBufferOverwrite(ImageBase& image, DAddr cpu_addr,
 }
 
 template <class P>
-void TextureCache<P>::NoteBufferOverwrite(DAddr cpu_addr, size_t size) {
+void TextureCache<P>::NoteBufferOverwrite(DAddr cpu_addr, size_t size,
+                                          std::optional<u64> max_image_tick) {
     if (size == 0) {
         return;
     }
     if (!async_overlap_downloads.empty()) {
-        KeepGuestWrite(cpu_addr, size);
+        KeepGuestWrite(cpu_addr, size, max_image_tick);
     }
     ClearStale(cpu_addr, size);
-    ForEachImageInRegion(cpu_addr, size, [this, cpu_addr, size](ImageId, Image& image) {
-        NoteImageBufferOverwrite(image, cpu_addr, size);
-    });
+    ForEachImageInRegion(
+        cpu_addr, size, [this, cpu_addr, size, max_image_tick](ImageId, Image& image) {
+            if (max_image_tick && image.modification_tick > *max_image_tick) {
+                return;
+            }
+            NoteImageBufferOverwrite(image, cpu_addr, size);
+        });
 }
 
 template <class P>
@@ -3998,10 +4010,12 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
         const bool is_sparse = True(image.flags & ImageFlagBits::Sparse);
         const bool overlaps_read =
             is_sparse || (image.cpu_addr < read_end && cpu_addr < image.cpu_addr_end);
-        if (overlaps_read && !is_sparse && False(image.flags & ImageFlagBits::NonContiguous) &&
-            image.IsRangeGpuBufferOverwritten((std::max)(cpu_addr, static_cast<DAddr>(image.cpu_addr)),
-                                              (std::min)(read_end,
-                                                         static_cast<DAddr>(image.cpu_addr_end)))) {
+        // The core disarms read traps for [page_begin, page_end) and retains the returned area,
+        // so only skip the image when buffer overwrites cover its entire overlap with those pages.
+        if (!is_sparse && False(image.flags & ImageFlagBits::NonContiguous) &&
+            image.IsRangeGpuBufferOverwritten(
+                (std::max)(page_begin, static_cast<DAddr>(image.cpu_addr)),
+                (std::min)(page_end, static_cast<DAddr>(image.cpu_addr_end)))) {
             return;
         }
         // Sub-page sibling images on the same 4 KiB page lose their read trap when

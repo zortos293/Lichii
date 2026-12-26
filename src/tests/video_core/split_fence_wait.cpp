@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -128,12 +129,24 @@ private:
 };
 
 struct NotifyingTextureCache : Cache {
+    struct Overwrite {
+        DAddr addr{};
+        size_t size{};
+        std::optional<u64> max_image_tick;
+        bool operator==(const Overwrite&) const = default;
+    };
+
     VideoCommon::PageFilter page_filter;
     std::mutex* buffer_mutex{};
+    std::atomic<u64> mod_tick{42};
     bool buffer_lock_held{};
-    std::vector<std::pair<DAddr, size_t>> overwrites;
+    std::vector<Overwrite> overwrites;
 
-    void NoteBufferOverwrite(DAddr addr, size_t size) {
+    u64 ModificationTick() const noexcept {
+        return mod_tick.load(std::memory_order_relaxed);
+    }
+
+    void NoteBufferOverwrite(DAddr addr, size_t size, std::optional<u64> max_image_tick) {
         if (buffer_mutex != nullptr) {
             if (buffer_mutex->try_lock()) {
                 buffer_mutex->unlock();
@@ -141,15 +154,19 @@ struct NotifyingTextureCache : Cache {
                 buffer_lock_held = true;
             }
         }
-        overwrites.emplace_back(addr, size);
+        overwrites.push_back({addr, size, max_image_tick});
     }
 };
 
 struct ReportingBufferCache : Cache {
     std::vector<std::pair<DAddr, size_t>> next_landed;
+    std::atomic<u64>* bump_texture_tick{};
 
     template <typename Ranges>
     void PopAsyncFlushes(Ranges* landed) {
+        if (bump_texture_tick != nullptr) {
+            bump_texture_tick->fetch_add(1, std::memory_order_relaxed);
+        }
         if (landed != nullptr) {
             for (const auto& range : next_landed) {
                 landed->push_back(range);
@@ -497,6 +514,7 @@ TEST_CASE("Fence buffer flushes notify overlapping texture pages before fence ca
     texture.buffer_mutex = &buffer.mutex;
     texture.page_filter.Mark(0x10000, 0x1000);
     buffer.next_landed = {{0x10400, 0x800}, {0x20000, 0x1000}};
+    buffer.bump_texture_tick = &texture.mod_tick;
 
     const auto previous = Settings::values.gpu_fence_behavior.GetValue();
     SCOPE_EXIT { Settings::values.gpu_fence_behavior.SetValue(previous); };
@@ -510,5 +528,7 @@ TEST_CASE("Fence buffer flushes notify overlapping texture pages before fence ca
     }
     CHECK(overwrites_at_callback == 1);
     CHECK_FALSE(texture.buffer_lock_held);
-    CHECK(texture.overwrites == std::vector<std::pair<DAddr, size_t>>{{0x10400, 0x800}});
+    CHECK(texture.ModificationTick() > 42);
+    CHECK(texture.overwrites ==
+          std::vector<NotifyingTextureCache::Overwrite>{{0x10400, 0x800, u64{42}}});
 }
