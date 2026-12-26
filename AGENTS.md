@@ -23,6 +23,7 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 0400A4802437E000 | Drag x Drive Global Jam |
 | 040041E0212AE000 | Fast Fusion |
 | 04008A90274EC000 | Minecraft Switch 2 Edition |
+| 0100D71004694000 | Minecraft (Switch 1) |
 | 04005B902517C000 | Kirby Air Riders Global Test Ride |
 | 040057C02159A000 | Nintendo Switch 2 Welcome Tour |
 | 040004F027560000 | Orbitals Global Friends Pass |
@@ -213,4 +214,4 @@ GPU traces, shader caches, shader and RADV dumps, macro captures and bug bundles
 ## Toggles and merging
 
 - Experiment switches (env flags that pick between candidate fixes) never merge to nx2. A proven fix ships as unconditional behaviour, and a disproven one is dropped.
-- Diagnostic tools (frame dump, `EDEN_NX2_REJECT_HASH`, traces, the debug server) stay in nx2, off unless their variable is set. Exception: the stall recording is always on, but not in stable builds.
+- Diagnostic tools (frame dump, `EDEN_NX2_REJECT_HASH`, traces, the debug server) stay in nx2, off unless their variable is set. Exceptions: the stall recording and the bad command report are always on, but not in stable builds.
