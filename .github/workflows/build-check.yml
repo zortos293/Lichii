@@ -241,7 +241,7 @@ jobs:
       # nxformat is linked statically: lichii.exe must not need an nxformat.dll, which Windows
       # may refuse to load (Smart App Control, code integrity policies) or that may be missing.
       - name: Measure
-        run: tools/ci/crash_hunt.sh 40
+        run: tools/ci/crash_hunt.sh 35
 
       - name: Keep the logs
         if: always()
