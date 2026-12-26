@@ -8604,6 +8604,8 @@ void MainWindow::UpdateStatusBar() {
         fullscreen_shader_active = enabled && left > 0;
     }
 
+    // The performance overlay reads both status strings from this sample.
+    UpdateFrameGenButton();
     emit statsUpdated(results, shader_notify);
 
     QString fpsText = tr("Game: %1 FPS").arg(std::round(results.average_game_fps), 0, 'f', 0);
@@ -8644,7 +8646,6 @@ void MainWindow::UpdateStatusBar() {
                                                     : QString{});
     ingame_bar->SetStats(results.average_game_fps, frame_gen_fps, results.frametime * 1000.0,
                          at_target, session_status_text);
-    UpdateFrameGenButton();
     UpdateInGameGraphicsSummary();
 }
 
