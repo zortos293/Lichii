@@ -41,7 +41,11 @@ public:
     ~OcarinaUpscaler();
 
     [[nodiscard]] bool EvaluationFailed() const;
-    /// Save the 1440p temporal scene copy before the game adds its HUD.
+    /// Whether the last recorded DLSS result is linear HDR light.
+    [[nodiscard]] bool RecordedHdr() const;
+    /// Whether HDR recording was available and enabled for that frame.
+    [[nodiscard]] bool HdrEnabled() const;
+    /// Keep the 1440p scene before the HUD in case an SDR layer presents this frame.
     void SaveSceneReference(VkImageView color);
     /// Composite the HUD from the guest image over the matching 4K scene.
     void Composite4k(VkImageView native_composite, u64 frame);
@@ -66,5 +70,11 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl;
 };
+
+/// Whether DLSS takes Ocarina's picture in HDR, with the highlights above SDR white. The game does
+/// its own HDR tone mapping while it is told the display is HDR, so this follows the last status
+/// returned to this guest while HDR is allowed. EDEN_NX2_ZELDA_HDR=0 cuts the picture at
+/// SDR white as before.
+[[nodiscard]] bool OcarinaTakesHdr();
 
 } // namespace Vulkan
