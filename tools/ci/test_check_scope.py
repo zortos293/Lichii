@@ -49,10 +49,15 @@ class CheckScopeTest(unittest.TestCase):
             self.assertEqual(needed(file), {"build", "arm"}, file)
         self.assertEqual(needed("src/core/memory_other.h"), {"build"})
 
+    def test_mac_only_sources_need_macos(self) -> None:
+        for file in ("src/input_common/drivers/joycon2_ble_macos.mm", "src/lichii/Info.plist"):
+            self.assertEqual(needed(file), {"build", "macos"}, file)
+        self.assertEqual(needed("src/input_common/drivers/joycon2_ble_bluez.cpp"), {"build"})
+
     def test_unknown_changes_run_everything(self) -> None:
-        self.assertEqual(needed(*["docs/a.md"] * 300), {"build", "arm", "scripts"})
-        self.assertEqual(needed(limit=0), {"build", "arm", "scripts"})
-        self.assertEqual(needed("docs/a.md", limit=0), {"build", "arm", "scripts"})
+        self.assertEqual(needed(*["docs/a.md"] * 300), {"build", "arm", "macos", "scripts"})
+        self.assertEqual(needed(limit=0), {"build", "arm", "macos", "scripts"})
+        self.assertEqual(needed("docs/a.md", limit=0), {"build", "arm", "macos", "scripts"})
 
     def test_a_manual_run_leaves_out_arm(self) -> None:
         self.assertEqual(needed(), {"build", "scripts"})

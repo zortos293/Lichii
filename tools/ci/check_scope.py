@@ -6,7 +6,8 @@
 
 A file builds unless it is listed here as one that neither the build nor its tests read, so a new
 folder builds until someone adds it. A list as long as the limit may be cut off and runs everything;
-a limit of 0 says that the changes are unknown. An empty list, as in a manual run, leaves out ARM.
+a limit of 0 says that the changes are unknown. An empty list, as in a manual run, leaves out ARM
+and macOS.
 
 usage: check_scope.py <file limit of the API>
 """
@@ -23,6 +24,7 @@ READ = re.compile(
     r"|tools/ci/(?:cmake_probe_cache\.py|prune-caches\.sh)$"
 )
 ARM = re.compile(r"src/core/arm/|src/core/memory\.(?:cpp|h)$|src/tests/core/arm_cpu_guest")
+MACOS = re.compile(r".*\.mm$|src/input_common/drivers/.*macos|src/lichii/Info\.plist$")
 # CMake and Qt resource files too: test_check_scope.py checks that they don't read a path above.
 SCRIPTS = re.compile(
     r"tools/ci/|\.github/workflows/(?:build-check|release-binaries)\.yml$"
@@ -32,10 +34,12 @@ SCRIPTS = re.compile(
 
 def scope(files: list[str], limit: int) -> dict[str, bool]:
     if not files or len(files) >= limit:
-        return {"build": True, "arm": len(files) >= limit, "scripts": True}
+        unknown = len(files) >= limit
+        return {"build": True, "arm": unknown, "macos": unknown, "scripts": True}
     return {
         "build": any(READ.match(f) or not UNREAD.match(f) for f in files),
         "arm": any(ARM.match(f) for f in files),
+        "macos": any(MACOS.match(f) for f in files),
         "scripts": any(SCRIPTS.match(f) for f in files),
     }
 

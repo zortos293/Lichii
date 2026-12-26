@@ -28,6 +28,7 @@ jobs:
       build: ${{ steps.files.outputs.build }}
       arm: ${{ steps.files.outputs.arm }}
       scripts: ${{ steps.files.outputs.scripts }}
+      macos: ${{ steps.files.outputs.macos }}
     steps:
       - name: Check out the CI scripts
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -503,7 +504,7 @@ jobs:
   macos-arm64-hypervisor:
     name: Apple Silicon Hypervisor build and signing
     needs: changes
-    if: needs.changes.outputs.build == 'true' && (startsWith(github.head_ref, 'capy/nce-macos') || needs.changes.outputs.arm == 'true')
+    if: needs.changes.outputs.build == 'true' && (startsWith(github.head_ref, 'capy/nce-macos') || needs.changes.outputs.arm == 'true' || needs.changes.outputs.macos == 'true')
     runs-on: macos-15
     timeout-minutes: 90
     env:
@@ -555,7 +556,7 @@ jobs:
       - name: Build and verify both executable signatures
         run: |
           ccache --zero-stats
-          cmake --build build/release --parallel 3 --target arm_cpu_guest_tests lichii-cmd
+          cmake --build build/release --parallel 3 --target arm_cpu_guest_tests lichii-cmd tests
           ccache --show-stats
           for binary in build/release/bin/arm_cpu_guest_tests build/release/bin/eden-cli; do
             codesign --verify --strict "$binary"
@@ -565,6 +566,7 @@ jobs:
             fi
           done
           ctest --test-dir build/release --output-on-failure --no-tests=error -R '^arm_cpu_guest_dynarmic$'
+          ./build/release/bin/tests "[input_common]"
 
   windows-clang-cl:
     name: Windows clang-cl production build and tests
