@@ -22,8 +22,11 @@ Lichii reads the model from the file without loading the DLL as executable code.
 updates `lossless/Lossless.dll` in the user directory immediately, even in per-game settings.
 All games and the original LSFG share this file. When you confirm a replacement, Lichii saves
 the previous file beside it as `Lossless.dll.bak` or a numbered backup. To restore it, close
-Lichii and copy the backup back to `Lossless.dll`. If you save your profile with an older
-build, you may need to select LSFG 4.0 again when you return.
+Lichii and copy the backup back to `Lossless.dll`.
+
+Before using a build that predates LSFG 4.0, back up your settings. Older builds may save
+a different frame generator automatically on exit. When you upgrade again, restore your
+settings or select **LSFG 4.0** again.
 
 Fixed 3× and 4× are available if the GPU and display can keep up. Target Frame Rate mode
 adds at most one midpoint per game frame. If the game or display stalls, Lichii can skip
