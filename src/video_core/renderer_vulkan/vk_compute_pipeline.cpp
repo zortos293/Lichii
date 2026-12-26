@@ -26,6 +26,7 @@
 #include "video_core/renderer_vulkan/vk_frame_dump.h"
 #include "video_core/renderer_vulkan/vk_pipeline_binaries.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+#include "video_core/renderer_vulkan/vk_pipeline_pool.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
 #include "video_core/shader_handle_program.h"
@@ -39,6 +40,29 @@
 #include "shader_recompiler/exception.h"
 
 namespace Vulkan {
+
+namespace {
+PipelineSlabPool<ComputePipeline, 64>& ComputePipelinePool() {
+    static PipelineSlabPool<ComputePipeline, 64> pool;
+    return pool;
+}
+} // Anonymous namespace
+
+void* ComputePipeline::operator new(size_t size) {
+    return ComputePipelinePool().Allocate(size);
+}
+
+void* ComputePipeline::operator new(size_t size, std::align_val_t) {
+    return ComputePipelinePool().Allocate(size);
+}
+
+void ComputePipeline::operator delete(void* ptr, size_t size) noexcept {
+    ComputePipelinePool().Deallocate(ptr, size);
+}
+
+void ComputePipeline::operator delete(void* ptr, size_t size, std::align_val_t) noexcept {
+    ComputePipelinePool().Deallocate(ptr, size);
+}
 
 using Shader::ImageBufferDescriptor;
 using Shader::Backend::SPIRV::RESCALING_LAYOUT_WORDS_OFFSET;

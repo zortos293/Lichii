@@ -32,6 +32,7 @@
 #include "video_core/renderer_vulkan/vk_frame_dump.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_pipeline_binaries.h"
+#include "video_core/renderer_vulkan/vk_pipeline_pool.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_cache_v2.h"
@@ -659,6 +660,38 @@ std::pair<u64, u64> GraphicsPipeline::TakeTextureMemoCounts() noexcept {
             g_memo_misses.exchange(0, std::memory_order_relaxed)};
 }
 
+namespace {
+PipelineSlabPool<GraphicsPipeline, 64>& GraphicsPipelinePool() {
+    static PipelineSlabPool<GraphicsPipeline, 64> pool;
+    return pool;
+}
+} // Anonymous namespace
+
+void* GraphicsPipeline::operator new(size_t size) {
+    return GraphicsPipelinePool().Allocate(size);
+}
+
+void* GraphicsPipeline::operator new(size_t size, std::align_val_t) {
+    return GraphicsPipelinePool().Allocate(size);
+}
+
+void GraphicsPipeline::operator delete(void* ptr, size_t size) noexcept {
+    GraphicsPipelinePool().Deallocate(ptr, size);
+}
+
+void GraphicsPipeline::operator delete(void* ptr, size_t size, std::align_val_t) noexcept {
+    GraphicsPipelinePool().Deallocate(ptr, size);
+}
+
+GraphicsPipeline::~GraphicsPipeline() {
+    if (kept_spirv_arena) {
+        for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+            kept_spirv_arena->Release(kept_spirv_allocs[stage]);
+            kept_spirv[stage] = {};
+        }
+    }
+}
+
 // TODO(crueter): This is the worst-formatted code I have EVER seen
 GraphicsPipeline::GraphicsPipeline(
     Scheduler& scheduler_, BufferCache& buffer_cache_, TextureCache& texture_cache_,
@@ -669,6 +702,7 @@ GraphicsPipeline::GraphicsPipeline(
     const PipelineBuildQueue& build_queue,
     Common::ThreadWorker* fragment_workers,
     GraphicsPipelineLibraryCache* library_cache_,
+    SpirvByteArena* kept_spirv_arena_,
     PipelineStatistics* pipeline_statistics, RenderPassCache& render_pass_cache,
     const GraphicsPipelineCacheKey& key_, std::array<std::vector<u32>, NUM_STAGES> stages,
     const std::array<const Shader::Info*, NUM_STAGES>& infos,
@@ -678,6 +712,7 @@ GraphicsPipeline::GraphicsPipeline(
       pipeline_cache(pipeline_cache_), binaries{binaries_}, scheduler{scheduler_},
       guest_descriptor_queue{guest_descriptor_queue_},
       descriptor_buffer_ring{descriptor_buffer_ring_}, spirv{std::move(stages)},
+      kept_spirv_arena{kept_spirv_arena_},
       library_cache{library_cache_},
       worker_only_build{build_queue.jobs && static_cast<bool>(emit_stages)},
       mesh_emulation{std::move(mesh_emulation_)} {
@@ -1180,10 +1215,13 @@ GraphicsPipeline::GraphicsPipeline(
         for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
             spv_modules[stage].reset();
             if (!spirv[stage].empty()) {
-                kept_spirv[stage] = Common::Compression::CompressDataZSTD(
-                    reinterpret_cast<const u8*>(spirv[stage].data()),
-                    spirv[stage].size() * sizeof(u32), 1);
-                kept_spirv[stage].shrink_to_fit();
+                if (kept_spirv_arena) {
+                    const std::vector<u8> compressed = Common::Compression::CompressDataZSTD(
+                        reinterpret_cast<const u8*>(spirv[stage].data()),
+                        spirv[stage].size() * sizeof(u32), 1);
+                    kept_spirv_allocs[stage] = kept_spirv_arena->Store(compressed);
+                    kept_spirv[stage] = kept_spirv_allocs[stage].bytes;
+                }
                 spirv[stage] = std::vector<u32>{};
             }
         }
@@ -2285,13 +2323,17 @@ u64 KeptGraphicsStages::Bytes() const noexcept {
 
 KeptGraphicsStages GraphicsPipeline::TakeKeptStages() {
     KeptGraphicsStages kept{
-        .spirv = std::move(kept_spirv),
         .mesh_emulation = mesh_emulation,
         .mapped_pointers = mapped_pointers,
     };
     for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
-        if (!kept.spirv[stage].empty()) {
+        if (!kept_spirv[stage].empty()) {
+            kept.spirv[stage].assign(kept_spirv[stage].begin(), kept_spirv[stage].end());
             kept.infos[stage] = std::make_unique<Shader::Info>(stage_infos[stage]);
+            if (kept_spirv_arena) {
+                kept_spirv_arena->Release(kept_spirv_allocs[stage]);
+            }
+            kept_spirv[stage] = {};
         }
     }
     return kept;

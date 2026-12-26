@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <new>
 #include <span>
 #include <utility>
 
@@ -65,11 +66,29 @@ public:
 
     ~ComputePipeline();
 
+    static void* operator new(size_t size);
+    static void* operator new(size_t size, std::align_val_t alignment);
+    static void operator delete(void* ptr, size_t size) noexcept;
+    static void operator delete(void* ptr, size_t size, std::align_val_t alignment) noexcept;
+
     ComputePipeline& operator=(ComputePipeline&&) noexcept = delete;
     ComputePipeline(ComputePipeline&&) noexcept = delete;
 
     ComputePipeline& operator=(const ComputePipeline&) = delete;
     ComputePipeline(const ComputePipeline&) = delete;
+
+    /// Extracts thread-safe Vulkan handles and releases pool-bound allocators on the calling
+    /// thread so the pipeline object itself can be destroyed cleanly.
+    void PrepareForParallelDestroy(std::vector<vk::Pipeline>& out_pipelines,
+                                   std::vector<vk::DescriptorUpdateTemplate>& out_templates) {
+        if (pipeline) {
+            out_pipelines.push_back(std::move(pipeline));
+        }
+        if (descriptor_update_template) {
+            out_templates.push_back(std::move(descriptor_update_template));
+        }
+        descriptor_allocator = DescriptorAllocator{};
+    }
 
     using BindCommand = std::function<void(vk::CommandBuffer)>;
 

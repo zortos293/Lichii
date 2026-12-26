@@ -1166,7 +1166,7 @@ void FrameDump::NoteGraphicsShaders(const GraphicsPipeline& pipeline,
                 continue;
             }
             const std::string file = fmt::format("spirv/{:016x}-{}.spv", hash, stage);
-            Enqueue({.data = kept[stage], .file = file, .zstd = true});
+            Enqueue({.data = {kept[stage].begin(), kept[stage].end()}, .file = file, .zstd = true});
             spirv_entries += fmt::format(R"({}{{"stage":{},"file":"{}"}})",
                                          spirv_entries.empty() ? "" : ",", stage, file);
         }

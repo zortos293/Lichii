@@ -231,6 +231,7 @@ add_library(video_core STATIC
     renderer_vulkan/fast_graphics_pipeline.h
     renderer_vulkan/vk_pipeline_library.cpp
     renderer_vulkan/vk_pipeline_library.h
+    renderer_vulkan/vk_pipeline_pool.h
     renderer_vulkan/pipeline_build_failure.cpp
     renderer_vulkan/pipeline_build_failure.h
     renderer_vulkan/pipeline_build_trace.h

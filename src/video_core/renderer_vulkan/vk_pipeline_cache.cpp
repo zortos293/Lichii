@@ -1160,18 +1160,57 @@ size_t KeptPipelines() {
 /// Destroys the pipelines of `pipelines` (a map or a deque of pairs holding unique_ptrs), telling
 /// the frontend every few hundred that the teardown still moves: tens of thousands of them took
 /// longer than the frontend waited for the emulation thread.
-template <typename Container>
-void DestroyPipelinesWithProgress(Container& pipelines) {
-    constexpr size_t ProgressEvery = 256;
-    size_t destroyed = 0;
-    for (auto& entry : pipelines) {
-        entry.second.reset();
-        if (++destroyed % ProgressEvery == 0) {
+template <typename T>
+size_t DestroyVectorParallel(std::vector<T>& items) {
+    if (items.empty()) {
+        return 0;
+    }
+    constexpr size_t ChunkSize = 64;
+    const size_t worker_count =
+        std::min<size_t>(std::max<size_t>(1, std::thread::hardware_concurrency()),
+                         std::max<size_t>(1, items.size() / ChunkSize));
+    if (worker_count <= 1) {
+        constexpr size_t ProgressEvery = 256;
+        size_t destroyed = 0;
+        for (auto& item : items) {
+            item.reset();
+            if (++destroyed % ProgressEvery == 0) {
+                Common::NoteShutdownProgress();
+            }
+        }
+        items.clear();
+        Common::NoteShutdownProgress();
+        return 1;
+    }
+    std::atomic<size_t> next_index{0};
+    const auto worker = [&] {
+        for (;;) {
+            const size_t begin = next_index.fetch_add(ChunkSize, std::memory_order_relaxed);
+            if (begin >= items.size()) {
+                break;
+            }
+            const size_t end = std::min(begin + ChunkSize, items.size());
+            for (size_t i = begin; i < end; ++i) {
+                items[i].reset();
+            }
             Common::NoteShutdownProgress();
         }
+    };
+    std::vector<std::jthread> threads;
+    try {
+        threads.reserve(worker_count - 1);
+        for (size_t i = 1; i < worker_count; ++i) {
+            threads.emplace_back(worker);
+        }
+    } catch (...) {
+        // Fall back to draining remaining chunks on the calling thread without terminating.
     }
-    pipelines.clear();
+    const size_t started_workers = 1 + threads.size();
+    worker();
+    threads.clear();
+    items.clear();
     Common::NoteShutdownProgress();
+    return started_workers;
 }
 
 /// Why a draw or dispatch built its pipeline at run time
@@ -1210,8 +1249,101 @@ PipelineCache::~PipelineCache() {
     shader_cache_v2 = nullptr;
     cache_v2.reset();
     Common::NoteShutdownProgress();
-    DestroyPipelinesWithProgress(graphics_cache);
-    DestroyPipelinesWithProgress(evicted_pipelines);
+    const auto teardown_begin = std::chrono::steady_clock::now();
+    std::vector<vk::Pipeline> pipelines;
+    std::vector<vk::DescriptorUpdateTemplate> templates;
+    std::vector<std::unique_ptr<GraphicsPipeline>> gfx_shells;
+    std::vector<std::unique_ptr<ComputePipeline>> comp_shells;
+    const size_t total_gfx = graphics_cache.size() + evicted_pipelines.size();
+    const size_t total_comp = compute_cache.size() + retired_compute_pipelines.size();
+    pipelines.reserve(total_gfx * 3 + total_comp);
+    templates.reserve(total_gfx + total_comp);
+    gfx_shells.reserve(total_gfx);
+    comp_shells.reserve(total_comp);
+    constexpr size_t ProgressEvery = 256;
+    size_t prepared = 0;
+    const auto note_prep = [&] {
+        if (++prepared % ProgressEvery == 0) {
+            Common::NoteShutdownProgress();
+        }
+    };
+    for (auto& entry : graphics_cache) {
+        if (entry.second) {
+            entry.second->PrepareForParallelDestroy(pipelines, templates);
+            gfx_shells.push_back(std::move(entry.second));
+            note_prep();
+        }
+    }
+    for (auto& entry : evicted_pipelines) {
+        if (entry.second) {
+            entry.second->PrepareForParallelDestroy(pipelines, templates);
+            gfx_shells.push_back(std::move(entry.second));
+            note_prep();
+        }
+    }
+    for (auto& entry : compute_cache) {
+        if (entry.second.pipeline) {
+            entry.second.pipeline->PrepareForParallelDestroy(pipelines, templates);
+            comp_shells.push_back(std::move(entry.second.pipeline));
+            note_prep();
+        }
+    }
+    for (auto& entry : retired_compute_pipelines) {
+        if (entry.second) {
+            entry.second->PrepareForParallelDestroy(pipelines, templates);
+            comp_shells.push_back(std::move(entry.second));
+            note_prep();
+        }
+    }
+    graphics_cache.clear();
+    evicted_pipelines.clear();
+    compute_cache.clear();
+    retired_compute_pipelines.clear();
+    Common::NoteShutdownProgress();
+    const auto prep_end = std::chrono::steady_clock::now();
+    const size_t vk_count = pipelines.size();
+    const size_t vk_workers = DestroyVectorParallel(pipelines);
+    const auto vk_end = std::chrono::steady_clock::now();
+    const size_t tpl_count = templates.size();
+    const size_t tpl_workers = DestroyVectorParallel(templates);
+    const auto tpl_end = std::chrono::steady_clock::now();
+    const size_t gfx_shell_count = gfx_shells.size();
+    const size_t comp_shell_count = comp_shells.size();
+    {
+        size_t count = 0;
+        for (auto& shell : gfx_shells) {
+            shell.reset();
+            if (++count % ProgressEvery == 0) {
+                Common::NoteShutdownProgress();
+            }
+        }
+        gfx_shells.clear();
+        for (auto& shell : comp_shells) {
+            shell.reset();
+            if (++count % ProgressEvery == 0) {
+                Common::NoteShutdownProgress();
+            }
+        }
+        comp_shells.clear();
+        Common::NoteShutdownProgress();
+    }
+    const auto shells_end = std::chrono::steady_clock::now();
+    const size_t gpl_count = graphics_libraries.Clear([] { Common::NoteShutdownProgress(); });
+    const auto gpl_end = std::chrono::steady_clock::now();
+    kept_spirv_arena.Clear();
+    const auto teardown_end = std::chrono::steady_clock::now();
+    const auto to_ms = [](std::chrono::steady_clock::duration d) {
+        return std::chrono::duration<double, std::milli>(d).count();
+    };
+    LOG_INFO(Render_Vulkan,
+             "Pipeline cache teardown: {:.1f} ms total (prep: {:.1f} ms; {} VkPipelines on {} "
+             "threads: {:.1f} ms; {} DescriptorUpdateTemplates on {} threads: {:.1f} ms; "
+             "shells {} gfx / {} compute: {:.1f} ms; {} GPL libraries: {:.1f} ms; "
+             "SPIR-V arena: {:.1f} ms)",
+             to_ms(teardown_end - teardown_begin), to_ms(prep_end - teardown_begin), vk_count,
+             vk_workers, to_ms(vk_end - prep_end), tpl_count, tpl_workers, to_ms(tpl_end - vk_end),
+             gfx_shell_count, comp_shell_count, to_ms(shells_end - tpl_end), gpl_count,
+             to_ms(gpl_end - shells_end), to_ms(teardown_end - gpl_end));
     if (pipeline_binaries) {
         pipeline_binaries->LogCounts("at the end of the session");
         pipeline_binaries.reset();
@@ -3692,7 +3824,8 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::RebuildGraphicsPipeline(KeptGra
         scheduler, buffer_cache, texture_cache, vulkan_pipeline_cache, pipeline_binaries.get(),
         &shader_notify, device, descriptor_pool, guest_descriptor_queue, descriptor_buffer_ring,
         BuildQueue(true, bytes), fragment_library_workers.get(),
-        fragment_library_workers ? &graphics_libraries : nullptr, nullptr, render_pass_cache,
+        fragment_library_workers ? &graphics_libraries : nullptr, &kept_spirv_arena, nullptr,
+        render_pass_cache,
         graphics_key,
         std::array<std::vector<u32>, Maxwell::MaxShaderStage>{}, infos, std::move(emit),
         std::move(kept.mesh_emulation));
@@ -4472,7 +4605,8 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
         &shader_notify, device, descriptor_pool, guest_descriptor_queue, descriptor_buffer_ring,
         BuildQueue(build_in_parallel, defer_emission ? deferred_ir_bytes : 0),
         fragment_library_workers.get(),
-        fragment_library_workers ? &graphics_libraries : nullptr, statistics, render_pass_cache,
+        fragment_library_workers ? &graphics_libraries : nullptr, &kept_spirv_arena, statistics,
+        render_pass_cache,
         key, std::move(stage_spirv),
         infos, std::move(emit_stages),
         std::move(mesh_emulation));
