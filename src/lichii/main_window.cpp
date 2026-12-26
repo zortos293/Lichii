@@ -8810,10 +8810,17 @@ void MainWindow::UpdateFrameGenButton() {
     const QString type = shown_type == Settings::FrameGenType::NvidiaDlssG
                              ? QStringLiteral("DLSS-G")
                              : ConfigurationShared::TranslateMapText(translator, type_text).toUpper();
-    const u32 target_rate = Settings::values.frame_gen_target_rate.GetValue();
-    const QString mode = target_rate == 0
-                             ? tr("%1 ×%2").arg(type).arg(Settings::FrameGenMultiplier())
-                             : tr("%1 Auto").arg(type);
+    u32 target_rate = Settings::values.frame_gen_target_rate.GetValue();
+    u32 multiplier = Settings::FrameGenMultiplier();
+#ifdef EGLANTINE_STREAMLINE
+    if (emulation_running && frame_gen_state == VideoCore::FrameGenState::NvidiaFrameGen) {
+        // DLSS-G has its own hardware limit and doesn't use the target-rate pacer.
+        multiplier = Vulkan::Streamline::FrameGenGenerated() + 1;
+        target_rate = 0;
+    }
+#endif
+    const QString mode =
+        target_rate == 0 ? tr("%1 ×%2").arg(type).arg(multiplier) : tr("%1 Auto").arg(type);
     const QString target =
         target_rate == 0 ? QString()
         : shown_type == Settings::FrameGenType::Lsfg4
