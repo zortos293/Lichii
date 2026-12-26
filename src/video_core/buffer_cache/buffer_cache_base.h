@@ -741,9 +741,11 @@ public:
     void CommitAsyncFlushes();
     void CommitAsyncFlushesHigh();
 
+    using LandedBufferRanges = boost::container::small_vector<std::pair<DAddr, size_t>, 8>;
+
     /// Pop asynchronous downloads
-    void PopAsyncFlushes();
-    void PopAsyncBuffers();
+    void PopAsyncFlushes(LandedBufferRanges* landed_ranges = nullptr);
+    void PopAsyncBuffers(LandedBufferRanges* landed_ranges = nullptr);
 
     /// gpu_written_dest: the destination ranges that took GPU-written bytes, which guest memory
     /// doesn't hold until they are downloaded
@@ -1266,10 +1268,11 @@ private:
     /// host GPU past `tick`). `landed_by`: who does, for the read check's lines.
     void WriteReadDownloads(
         u64 tick,
-        VideoCore::AsyncReadback::Landing landed_by = VideoCore::AsyncReadback::Landing::Completed);
+        VideoCore::AsyncReadback::Landing landed_by = VideoCore::AsyncReadback::Landing::Completed,
+        LandedBufferRanges* landed_ranges = nullptr);
 
     /// WriteReadDownloads for those the host GPU has completed: nothing waits.
-    void WriteCompletedReadDownloads();
+    void WriteCompletedReadDownloads(LandedBufferRanges* landed_ranges = nullptr);
 
     /// WriteReadDownloads up to the newest read download over the range, if the host GPU ran it.
     /// Returns whether it did.

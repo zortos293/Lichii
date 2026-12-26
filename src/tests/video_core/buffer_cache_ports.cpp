@@ -3994,3 +3994,18 @@ TEST_CASE("A DMA clear leaves the device memory between its runs alone", "[buffe
     REQUIRE(std::ranges::all_of(std::span{kept->bytes}.subspan(kept_offset, page_size),
                                 [](u8 byte) { return byte == 0x42; }));
 }
+
+TEST_CASE("PopAsyncFlushes reports the device ranges it landed in guest memory", "[buffer_ports]") {
+    Fixture f;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    std::ranges::fill(Access::Get(*f.cache, id).bytes, u8{0x77});
+    Access::MarkWritten(*f.cache, id, 0x20400, 0x800);
+    f.cache->CommitAsyncFlushes();
+    f.runtime.Finish();
+
+    Cache::LandedBufferRanges landed;
+    f.cache->PopAsyncFlushes(&landed);
+    REQUIRE(landed.size() == 1);
+    CHECK(landed.front() == std::pair<DAddr, size_t>{0x20400, 0x800});
+    CHECK(f.bytes[0x10400] == 0x77);
+}

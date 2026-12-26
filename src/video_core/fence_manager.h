@@ -16,8 +16,10 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <queue>
+#include <boost/container/small_vector.hpp>
 
 #include "common/common_types.h"
 #include "common/logging.h"
@@ -581,12 +583,14 @@ private:
                     texture_cache.PopAsyncFlushes();
                 }
             }
+            LandedBufferRanges landed_buffers;
             if (buffer_pops != 0) {
                 std::scoped_lock lock{buffer_cache.mutex};
                 for (size_t i = 0; i < buffer_pops; ++i) {
-                    buffer_cache.PopAsyncFlushes();
+                    PopBufferFlush(landed_buffers);
                 }
             }
+            NotifyTextureCacheBufferOverwrites(landed_buffers);
             VideoCore::AsyncReadback::t_finished_reads_only = false;
             // Queries and operations keep their per-fence order.
             for (Released& released : batch) {
@@ -635,6 +639,37 @@ private:
     static constexpr u8 BufferFlushes = 2;
     static constexpr size_t MaxSpareOperationLists = 32;
 
+    using LandedBufferRanges = boost::container::small_vector<std::pair<DAddr, size_t>, 8>;
+
+    void PopBufferFlush(LandedBufferRanges& landed_buffers) {
+        if constexpr (requires { buffer_cache.PopAsyncFlushes(&landed_buffers); }) {
+            buffer_cache.PopAsyncFlushes(&landed_buffers);
+        } else {
+            buffer_cache.PopAsyncFlushes();
+        }
+    }
+
+    void NotifyTextureCacheBufferOverwrites(const LandedBufferRanges& landed_buffers) {
+        if constexpr (requires {
+                          texture_cache.page_filter.Any(DAddr{}, size_t{});
+                          texture_cache.NoteBufferOverwrite(DAddr{}, size_t{});
+                      }) {
+            const bool any_hit =
+                std::ranges::any_of(landed_buffers, [this](const auto& range) {
+                    return texture_cache.page_filter.Any(range.first, range.second);
+                });
+            if (!any_hit) {
+                return;
+            }
+            std::scoped_lock lock{texture_cache.mutex};
+            for (const auto& [addr, size] : landed_buffers) {
+                if (texture_cache.page_filter.Any(addr, size)) {
+                    texture_cache.NoteBufferOverwrite(addr, size);
+                }
+            }
+        }
+    }
+
     /// committed: what CommitAsyncFlushes returned for this fence.
     void PopAsyncFlushes(u8 committed) {
         if (committed & TextureFlushes) {
@@ -642,8 +677,12 @@ private:
             texture_cache.PopAsyncFlushes();
         }
         if (committed & BufferFlushes) {
-            std::scoped_lock lock{buffer_cache.mutex};
-            buffer_cache.PopAsyncFlushes();
+            LandedBufferRanges landed_buffers;
+            {
+                std::scoped_lock lock{buffer_cache.mutex};
+                PopBufferFlush(landed_buffers);
+            }
+            NotifyTextureCacheBufferOverwrites(landed_buffers);
         }
         query_cache.PopAsyncFlushes();
     }

@@ -301,6 +301,9 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     /// What a CPU write of [cpu_addr, +size) does to an image over it.
     void MarkImageWritten(ImageId image_id, Image& image, DAddr cpu_addr, size_t size);
 
+    /// Records that a GPU buffer write or DMA copy overwrote [cpu_addr, +size) over `image`.
+    void NoteImageBufferOverwrite(ImageBase& image, DAddr cpu_addr, size_t size);
+
     /// SparseTiles images: binds and uploads the parts written since the last upload.
     void RefreshSparseTiles(Image& image);
 
@@ -594,6 +597,10 @@ public:
     /// the destination ranges that took buffer cache GPU writes, which guest memory lacks.
     void WriteDmaCopy(GPUVAddr src_addr, GPUVAddr dest_addr, size_t size,
                       std::span<const std::pair<DAddr, size_t>> gpu_written_dest);
+
+    /// Records that GPU buffer bytes landed in guest memory over [cpu_addr, +size), so stale
+    /// overlapping GpuModified images do not overwrite them or force spurious readback flushes.
+    void NoteBufferOverwrite(DAddr cpu_addr, size_t size);
 
     /// Copies any existing GPU-modified cached images covered by a compute shader's storage-buffer
     /// write range into the GPU buffer before the dispatch, preserving untouched pixels on partial

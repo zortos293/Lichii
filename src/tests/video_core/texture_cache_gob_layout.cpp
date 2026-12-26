@@ -5637,3 +5637,108 @@ TEST_CASE("Render targets stay at one scale when a target's alias gets no memory
         CHECK(f.runtime.refused_scaled_copies == 1);
     }
 }
+
+TEST_CASE("Buffer overwrites preserve newer bytes under a partially overlapped GPU-modified image",
+          "[video_core][texture_cache][buffer_overwrite]") {
+    Fixture f;
+    f.runtime.immediate_downloads = true;
+    f.runtime.separate_downloads = true;
+    f.runtime.allow_finish = true;
+    auto& cache = *f.cache;
+
+    VideoCommon::ImageInfo info{};
+    info.type = VideoCommon::ImageType::e3D;
+    info.format = VideoCore::Surface::PixelFormat::R8_UNORM;
+    info.size = {750, 5, 5};
+    info.resources = {1, 1};
+    info.block = {0, 0, 2};
+    info.num_samples = 1;
+    info.native_tiling = false;
+
+    constexpr GPUVAddr image_gpu = 0x100A00;
+    constexpr DAddr image_cpu = 0x10A00;
+    constexpr GPUVAddr slot_gpu = 0x100E00;
+    constexpr DAddr slot_cpu = 0x10E00;
+    constexpr size_t slot_size = 0x8000;
+    const auto id = Access::Insert(cache, info, image_gpu, image_cpu);
+    REQUIRE(Access::Image(cache, id).guest_size_bytes == 0xC000);
+
+    Access::WriteGpu(cache, id,
+                     std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0xFF));
+    Access::Arm(cache, 0x10000);
+    REQUIRE_FALSE(Access::WouldArm(cache, 0x10000));
+
+    const bool via_dma_copy = GENERATE(true, false);
+    CAPTURE(via_dma_copy);
+    if (via_dma_copy) {
+        const std::array<std::pair<DAddr, size_t>, 1> gpu_written{{{slot_cpu, slot_size}}};
+        cache.WriteDmaCopy(0x100000, slot_gpu, slot_size, gpu_written);
+    } else {
+        cache.NoteBufferOverwrite(slot_cpu, slot_size);
+    }
+
+    // Newer buffer bytes landed in guest memory over the interior of the 3D image.
+    std::memset(f.bytes + (slot_cpu - 0x10000), 0x5A, slot_size);
+
+    CHECK(VideoCommon::True(Access::Image(cache, id).flags &
+                            VideoCommon::ImageFlagBits::GpuModified));
+    CHECK(VideoCommon::False(Access::Image(cache, id).flags &
+                             VideoCommon::ImageFlagBits::CpuModified));
+
+    // A CPU read inside the overwritten range must not force-flush the stale 3D image.
+    CHECK_FALSE(cache.GetFlushArea(slot_cpu, sizeof(u32)).has_value());
+    CHECK_FALSE(Access::Info(cache, id).forced_flushed);
+    CHECK(Access::WouldArm(cache, 0x10000));
+
+    // Reading the non-overwritten prefix still flushes the 3D image without touching the slot.
+    const auto prefix_area = cache.GetFlushArea(image_cpu, sizeof(u32));
+    REQUIRE(prefix_area.has_value());
+    CHECK_FALSE(prefix_area->preemtive);
+    cache.DownloadMemory(prefix_area->start_address,
+                         prefix_area->end_address - prefix_area->start_address);
+    CHECK(f.bytes[image_cpu - 0x10000] == 0xFF);
+    const std::span<const u8> slot_bytes(f.bytes + (slot_cpu - 0x10000), slot_size);
+    CHECK(std::ranges::all_of(slot_bytes, [](u8 value) { return value == 0x5A; }));
+
+    // A later GPU write to the 3D image clears the buffer overwrite record and rearms traps.
+    Access::WriteGpu(cache, id,
+                     std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x33));
+    const auto refreshed_area = cache.GetFlushArea(slot_cpu, sizeof(u32));
+    REQUIRE(refreshed_area.has_value());
+    CHECK_FALSE(refreshed_area->preemtive);
+    cache.DownloadMemory(refreshed_area->start_address,
+                         refreshed_area->end_address - refreshed_area->start_address);
+    CHECK(f.bytes[slot_cpu - 0x10000] == 0x33);
+}
+
+TEST_CASE("Full buffer overwrite clears GpuModified and protects queued async image flushes",
+          "[video_core][texture_cache][buffer_overwrite]") {
+    Fixture f;
+    auto& cache = *f.cache;
+
+    constexpr GPUVAddr image_gpu = 0x100000;
+    constexpr DAddr image_cpu = 0x10000;
+    const auto id = Access::Insert(cache, MakeInfo(), image_gpu, image_cpu);
+    const size_t image_size = static_cast<size_t>(Access::Image(cache, id).guest_size_bytes);
+    REQUIRE(image_size == 0x4000);
+
+    Access::WriteGpu(cache, id,
+                     std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0xEE));
+    Access::QueueDownload(cache, id);
+    cache.CommitAsyncFlushes();
+
+    // Newer buffer bytes land over the whole image before the queued async image download pops.
+    std::memset(f.bytes, 0x42, image_size);
+    cache.NoteBufferOverwrite(image_cpu, image_size);
+
+    CHECK(VideoCommon::False(Access::Image(cache, id).flags &
+                             VideoCommon::ImageFlagBits::GpuModified));
+    CHECK(VideoCommon::False(Access::Image(cache, id).flags &
+                             VideoCommon::ImageFlagBits::CpuModified));
+    CHECK_FALSE(cache.GetFlushArea(image_cpu, sizeof(u32)).has_value());
+
+    f.runtime.completed_tick = 1;
+    cache.PopAsyncFlushes();
+    const std::span<const u8> landed(f.bytes, image_size);
+    CHECK(std::ranges::all_of(landed, [](u8 value) { return value == 0x42; }));
+}

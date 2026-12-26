@@ -928,6 +928,16 @@ bool TextureCache<P>::OverlapHasNewerData(ImageId image_id, const ImageBase& ima
             last_cover_lost |= range.lost;
         }
     }
+    if (!image.gpu_buffer_overwritten_ranges.empty()) {
+        keep.insert(keep.end(), image.gpu_buffer_overwritten_ranges.begin(),
+                    image.gpu_buffer_overwritten_ranges.end());
+        if (keep_ticks != nullptr) {
+            for (const auto& [range_begin, range_end] : image.gpu_buffer_overwritten_ranges) {
+                WritebackRanges::NoteTick(*keep_ticks, range_begin, range_end,
+                                          modification_tick + 1);
+            }
+        }
+    }
     if (keep.empty()) {
         return false;
     }
@@ -965,22 +975,9 @@ void TextureCache<P>::SwizzleKeeping(Tegra::MemoryManager& memory, GPUVAddr gpu_
         SwizzleImage(memory, gpu_addr, info, copies, data, swizzle_data_buffer);
         return;
     }
-    size_t total = 0;
-    for (const auto& [begin, end] : keep) {
-        total += end - begin;
-    }
-    std::vector<u8> saved(total);
-    size_t offset = 0;
-    for (const auto& [begin, end] : keep) {
-        device_memory.ReadBlockUnsafe(begin, saved.data() + offset, end - begin);
-        offset += end - begin;
-    }
-    SwizzleImage(memory, gpu_addr, info, copies, data, swizzle_data_buffer);
-    offset = 0;
-    for (const auto& [begin, end] : keep) {
-        device_memory.WriteBlockUnsafe(begin, saved.data() + offset, end - begin);
-        offset += end - begin;
-    }
+    KeepRanges merged(keep.begin(), keep.end());
+    WritebackRanges::MergeRanges(merged);
+    SwizzleImage(memory, gpu_addr, info, copies, data, swizzle_data_buffer, merged);
 }
 
 template <class P>
@@ -1553,6 +1550,10 @@ template <class P>
 void TextureCache<P>::KeepNewerLanded(const ImageBase& image, u64 tick, KeepRanges& keep,
                                       std::span<const WritebackRanges::TickedRange> queued) {
     keep.clear();
+    if (!image.gpu_buffer_overwritten_ranges.empty()) {
+        keep.insert(keep.end(), image.gpu_buffer_overwritten_ranges.begin(),
+                    image.gpu_buffer_overwritten_ranges.end());
+    }
     if (overlap_writeback_ranges.empty()) {
         return;
     }
@@ -3590,7 +3591,37 @@ void TextureCache<P>::WriteDmaCopy(GPUVAddr src_addr, GPUVAddr dest_addr, size_t
                                         (image.cpu_addr < *dest || image.cpu_addr_end > dest_end);
         if (!takes_unheld && !keeps_gpu_contents) {
             MarkImageWritten(image_id, image, *dest, size);
+        } else if (True(image.flags & ImageFlagBits::GpuModified)) {
+            NoteImageBufferOverwrite(image, *dest, size);
         }
+    });
+}
+
+template <class P>
+void TextureCache<P>::NoteImageBufferOverwrite(ImageBase& image, DAddr cpu_addr, size_t size) {
+    if (size == 0 || False(image.flags & ImageFlagBits::GpuModified) ||
+        True(image.flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous)) ||
+        !HasGuestRange(image)) {
+        return;
+    }
+    const DAddr end = size <= (~DAddr{0} - cpu_addr) ? cpu_addr + size : ~DAddr{0};
+    if (image.NoteGpuBufferOverwrite(cpu_addr, end)) {
+        image.flags &= ~ImageFlagBits::GpuModified;
+        ForgetReadTraps(image.cpu_addr, image.guest_size_bytes);
+    }
+}
+
+template <class P>
+void TextureCache<P>::NoteBufferOverwrite(DAddr cpu_addr, size_t size) {
+    if (size == 0) {
+        return;
+    }
+    if (!async_overlap_downloads.empty()) {
+        KeepGuestWrite(cpu_addr, size);
+    }
+    ClearStale(cpu_addr, size);
+    ForEachImageInRegion(cpu_addr, size, [this, cpu_addr, size](ImageId, Image& image) {
+        NoteImageBufferOverwrite(image, cpu_addr, size);
     });
 }
 
@@ -3961,12 +3992,18 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
         area->preemtive = false;
     };
     ForEachImageInRegion(page_begin, page_end - page_begin, [&](ImageId, ImageBase& image) {
-        if (False(image.flags & ImageFlagBits::GpuModified)) {
+        if (!IsDownloadable(image)) {
             return;
         }
         const bool is_sparse = True(image.flags & ImageFlagBits::Sparse);
         const bool overlaps_read =
             is_sparse || (image.cpu_addr < read_end && cpu_addr < image.cpu_addr_end);
+        if (overlaps_read && !is_sparse && False(image.flags & ImageFlagBits::NonContiguous) &&
+            image.IsRangeGpuBufferOverwritten((std::max)(cpu_addr, static_cast<DAddr>(image.cpu_addr)),
+                                              (std::min)(read_end,
+                                                         static_cast<DAddr>(image.cpu_addr_end)))) {
+            return;
+        }
         // Sub-page sibling images on the same 4 KiB page lose their read trap when
         // DisarmReadTraps clears the page, so prepare and flush them alongside the read target.
         if (!overlaps_read && image.guest_size_bytes > Core::DEVICE_PAGESIZE) {
@@ -4792,7 +4829,9 @@ void TextureCache<P>::PopAsyncFlushes() {
             }
             ImageBase& image = download_info.GetImage(slot_images);
             const auto copies = FullDownloadCopies(image.info);
-            if (WriteBackImage(image, copies, download_span)) {
+            KeepRanges keep;
+            KeepNewerLanded(image, download_info.tick, keep);
+            if (WriteBackImage(image, copies, download_span, keep)) {
                 NoteFlushed(image);
                 if (!download_info.retired_image &&
                     False(image.flags & ImageFlagBits::CpuModified)) {
@@ -8536,7 +8575,9 @@ void TextureCache<P>::MarkModification(ImageBase& image) noexcept {
     DropRefusedLayers(image);
     image.cpu_replaced_layers.clear();
     image.cpu_replaced_ranges.clear();
-    if (!was_modified || image.info.forced_flushed) {
+    const bool had_buffer_overwrites = !image.gpu_buffer_overwritten_ranges.empty();
+    image.gpu_buffer_overwritten_ranges.clear();
+    if (!was_modified || image.info.forced_flushed || had_buffer_overwrites) {
         ArmImageReadTraps(image);
     }
     image.storage_written_levels = 0;

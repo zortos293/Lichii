@@ -22,6 +22,7 @@
 #include "tests/core/system_test_context.h"
 #include "video_core/fence_manager.h"
 #include "video_core/gpu.h"
+#include "video_core/page_filter.h"
 #include "video_core/renderer_null/null_rasterizer.h"
 
 // A named namespace, not an anonymous one: with the classes local to this file, GCC calls the
@@ -119,6 +120,80 @@ protected:
         submission.wrong_owner |= std::this_thread::get_id() != submission.owner;
         submission.submitted = queued;
         ++submissions;
+        submission.cv.notify_all();
+    }
+
+private:
+    Submission& submission;
+};
+
+struct NotifyingTextureCache : Cache {
+    VideoCommon::PageFilter page_filter;
+    std::mutex* buffer_mutex{};
+    bool buffer_lock_held{};
+    std::vector<std::pair<DAddr, size_t>> overwrites;
+
+    void NoteBufferOverwrite(DAddr addr, size_t size) {
+        if (buffer_mutex != nullptr) {
+            if (buffer_mutex->try_lock()) {
+                buffer_mutex->unlock();
+            } else {
+                buffer_lock_held = true;
+            }
+        }
+        overwrites.emplace_back(addr, size);
+    }
+};
+
+struct ReportingBufferCache : Cache {
+    std::vector<std::pair<DAddr, size_t>> next_landed;
+
+    template <typename Ranges>
+    void PopAsyncFlushes(Ranges* landed) {
+        if (landed != nullptr) {
+            for (const auto& range : next_landed) {
+                landed->push_back(range);
+            }
+        }
+        next_landed.clear();
+    }
+};
+
+struct NotifyTraits {
+    using FenceType = std::shared_ptr<Fence>;
+    using TextureCacheType = NotifyingTextureCache;
+    using BufferCacheType = ReportingBufferCache;
+    using QueryCacheType = Cache;
+    static constexpr bool HAS_ASYNC_CHECK = true;
+};
+
+class NotifyFenceManager final : public VideoCommon::FenceManager<NotifyTraits> {
+public:
+    NotifyFenceManager(VideoCore::RasterizerInterface& rasterizer_, Tegra::GPU& gpu_,
+                       NotifyingTextureCache& texture, ReportingBufferCache& buffer, Cache& query,
+                       Submission& submission_)
+        : VideoCommon::FenceManager<NotifyTraits>{rasterizer_, gpu_, texture, buffer, query},
+          submission{submission_} {}
+    ~NotifyFenceManager() override { StopFenceThread(); }
+    u64 queued{};
+
+protected:
+    std::shared_ptr<Fence> CreateFence(bool stubbed) override {
+        return std::make_shared<Fence>(stubbed, queued + 1);
+    }
+    void QueueFence(std::shared_ptr<Fence>& fence) override { queued = fence->tick; }
+    bool IsFenceSignaled(std::shared_ptr<Fence>& fence) const override {
+        std::scoped_lock lock{submission.mutex};
+        return submission.submitted >= fence->tick;
+    }
+    void WaitFence(std::shared_ptr<Fence>& fence) override {
+        std::unique_lock lock{submission.mutex};
+        submission.cv.wait_for(lock, std::chrono::seconds{2},
+                               [&] { return submission.submitted >= fence->tick; });
+    }
+    void SubmitDeferredWork() override {
+        std::scoped_lock lock{submission.mutex};
+        submission.submitted = queued;
         submission.cv.notify_all();
     }
 
@@ -407,4 +482,33 @@ TEST_CASE("Successful GPU sync requests complete in queue order",
     CHECK(gpu.WaitForSyncOperation(first));
     CHECK(gpu.WaitForSyncOperation(second));
     CHECK_FALSE(gpu.HasSyncRequestFailed());
+}
+
+TEST_CASE("Fence buffer flushes notify overlapping texture pages before fence callbacks",
+          "[video_core][split_fence_wait][buffer_overwrite]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    Tegra::GPU gpu{system, false, false};
+    Null::RasterizerNull rasterizer{gpu};
+    NotifyingTextureCache texture;
+    ReportingBufferCache buffer;
+    Cache query;
+    Submission submission;
+    texture.buffer_mutex = &buffer.mutex;
+    texture.page_filter.Mark(0x10000, 0x1000);
+    buffer.next_landed = {{0x10400, 0x800}, {0x20000, 0x1000}};
+
+    const auto previous = Settings::values.gpu_fence_behavior.GetValue();
+    SCOPE_EXIT { Settings::values.gpu_fence_behavior.SetValue(previous); };
+    Settings::values.gpu_fence_behavior.SetValue(Settings::GpuFenceBehavior::Accurate);
+
+    size_t overwrites_at_callback = 0;
+    {
+        NotifyFenceManager manager{rasterizer, gpu, texture, buffer, query, submission};
+        manager.SignalFence([&] { overwrites_at_callback = texture.overwrites.size(); });
+        manager.WaitPendingFences(true);
+    }
+    CHECK(overwrites_at_callback == 1);
+    CHECK_FALSE(texture.buffer_lock_held);
+    CHECK(texture.overwrites == std::vector<std::pair<DAddr, size_t>>{{0x10400, 0x800}});
 }
