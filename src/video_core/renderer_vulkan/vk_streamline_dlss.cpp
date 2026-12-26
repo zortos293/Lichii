@@ -558,7 +558,8 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in, std::optional<OcarinaMode
     const bool options_changed = extent_changed || in.hdr != hdr_input ||
                                  quality_mode != settings.quality ||
                                  model_preset != settings.preset || ocarina_mode != selected;
-    const bool reset = in.reset || options_changed;
+    // Reset DLSS history even when Ocarina reuses the output image across render sizes.
+    const bool reset = in.reset || render_changed || options_changed;
     if (options_changed && !extent_changed) {
         scheduler.Finish();
     }
