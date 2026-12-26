@@ -176,6 +176,8 @@ jobs:
         run: |
           if [ ${{ matrix.machine }} -le 2 ]; then
             sed -i 's/^        StoreByte(address, value);/        *address = value;/' src/tests/core/guest_memory_commit.cpp
+            sed -i 's/^__declspec(noinline) void StoreByte/[[maybe_unused]] &/' src/tests/core/guest_memory_commit.cpp
+            grep -n 'StoreByte' src/tests/core/guest_memory_commit.cpp
             echo VARIANT=before >> "$GITHUB_ENV"
           else
             echo VARIANT=after >> "$GITHUB_ENV"
@@ -193,7 +195,7 @@ jobs:
             "-DCMAKE_C_FLAGS=-DWIN32 -D_WINDOWS -DNOMINMAX" \
             "-DCMAKE_CXX_FLAGS=-DWIN32 -D_WINDOWS -EHsc -DNOMINMAX" \
             -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON \
-            -DENABLE_WERROR=OFF \
+            -DENABLE_WERROR=ON \
             -DBUILD_TESTING=ON \
             -DLICHII_TESTS=ON \
             -DDYNARMIC_TESTS=ON \
