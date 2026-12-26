@@ -917,15 +917,24 @@ VkImageView OcarinaUpscaler::CompositedView() const {
     return *impl->composite_view;
 }
 
-bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView target, VkExtent2D extent,
-                            VkExtent2D output_extent, VkExtent2D target_extent,
-                            const Matrix& current, const Matrix& previous,
-                            const OcarinaActorMesh& mesh, VkImage depth_image, u64 frame,
-                            std::array<f32, 2> jitter, [[maybe_unused]] VkExtent2D depth_extent) {
+OcarinaUpscaler::RecordResult OcarinaUpscaler::Record(
+    VkImageView color, VkImageView depth, VkImageView target, VkExtent2D extent,
+    VkExtent2D output_extent, VkExtent2D target_extent, const Matrix& current,
+    const Matrix& previous, const OcarinaActorMesh& mesh, VkImage depth_image, u64 frame,
+    std::array<f32, 2> jitter, [[maybe_unused]] VkExtent2D depth_extent) {
     auto& state = *impl;
     if (state.last_frame == frame || state.Failed()) {
-        return false;
+        return RecordResult::Declined;
     }
+#ifdef EGLANTINE_STREAMLINE
+    std::optional<StreamlineDlssUpscaler::OcarinaMode> dlss_mode;
+    if (state.dlss) {
+        dlss_mode = state.dlss->SelectOcarinaMode(extent, output_extent);
+        if (!dlss_mode) {
+            return RecordResult::UnsupportedSize;
+        }
+    }
+#endif
     const auto recorded = state.last_frame
                               ? VideoCommon::OcarinaClipToPreviousClip(current,
                                                                        state.last_view_projection)
@@ -938,14 +947,14 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
         reset ? VideoCommon::OcarinaClipToPreviousClip(current, previous) : recorded;
     const f32 projection_y = std::hypot(current[4], current[5], current[6]);
     if (!transform || !std::isfinite(projection_y) || projection_y < 0.01f) {
-        return false;
+        return RecordResult::Declined;
     }
     state.scheduler.GetMasterSemaphore().Refresh();
     const auto slot = std::ranges::find_if(state.slots, [&](const auto& entry) {
         return !entry || state.scheduler.IsFree(entry->tick);
     });
     if (slot == state.slots.end()) {
-        return false;
+        return RecordResult::Declined;
     }
     if (!*slot || (*slot)->extent.width != extent.width || (*slot)->extent.height != extent.height) {
         *slot = std::make_unique<OcarinaFrameSlot>(state.device, state.allocator, extent);
@@ -1003,24 +1012,28 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
     }
 
 #ifdef EGLANTINE_STREAMLINE
-    if (state.dlss && !state.dlss->Upscale({
-            .color = {*resources.color_view, *resources.color, LIVE_COLOR_FORMAT, COLOR_RANGE,
-                      VK_IMAGE_ASPECT_COLOR_BIT},
-            .depth = {depth, depth_image, VK_FORMAT_D32_SFLOAT, DEPTH_RANGE, VK_IMAGE_ASPECT_DEPTH_BIT},
-            .motion_vectors = {*resources.motion_view, *resources.motion, MOTION_FORMAT,
-                               COLOR_RANGE, VK_IMAGE_ASPECT_COLOR_BIT},
-            .render_size = extent,
-            .upscale_size = output_extent,
-            .jitter = jitter,
-            .motion_vector_scale = {1.0f, 1.0f},
-            .reset = reset,
-            .depth_inverted = false,
-            .hdr = false,
-            .depth_size = depth_extent,
-            .camera = StreamlineDlssUpscaler::Inputs::Camera{current, *transform},
-        })) {
+    if (state.dlss &&
+        !state.dlss->Upscale(
+            {
+                .color = {*resources.color_view, *resources.color, LIVE_COLOR_FORMAT, COLOR_RANGE,
+                          VK_IMAGE_ASPECT_COLOR_BIT},
+                .depth = {depth, depth_image, VK_FORMAT_D32_SFLOAT, DEPTH_RANGE,
+                          VK_IMAGE_ASPECT_DEPTH_BIT},
+                .motion_vectors = {*resources.motion_view, *resources.motion, MOTION_FORMAT,
+                                   COLOR_RANGE, VK_IMAGE_ASPECT_COLOR_BIT},
+                .render_size = extent,
+                .upscale_size = output_extent,
+                .jitter = jitter,
+                .motion_vector_scale = {1.0f, 1.0f},
+                .reset = reset,
+                .depth_inverted = false,
+                .hdr = false,
+                .depth_size = depth_extent,
+                .camera = StreamlineDlssUpscaler::Inputs::Camera{current, *transform},
+            },
+            dlss_mode)) {
         state.scheduler.InvalidateState();
-        return false;
+        return RecordResult::Declined;
     }
 #endif
     bool used_fsr4 = false;
@@ -1110,7 +1123,7 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
     state.scheduler.InvalidateState();
     state.last_frame = frame;
     state.last_view_projection = current;
-    return true;
+    return RecordResult::Recorded;
 }
 VideoCommon::OcarinaUpscaleBackend ResolveOcarinaUpscaler(const Device& device) {
     const char* value = std::getenv("EDEN_NX2_DLSS_REPLACEMENT");
