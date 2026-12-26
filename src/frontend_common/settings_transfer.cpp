@@ -3,17 +3,40 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
+#include <chrono>
+#include <cstdio>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <set>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#elif defined(__APPLE__)
+#include <stdio.h>
+#endif
+#include <unistd.h>
+#endif
 
 #ifndef SI_NO_CONVERSION
 #define SI_NO_CONVERSION 1
@@ -42,7 +65,15 @@ namespace fs = std::filesystem;
 constexpr char GlobalFile[] = "qt-config.ini";
 constexpr char SwitchesFile[] = "nx2_switches.txt";
 constexpr char ManifestFile[] = "manifest.ini";
-constexpr char BackupDir[] = "settings_import_backup";
+// Pre-marker versions treat anything in settings_import_backup as an import, including
+// its account-wide switches. Leave their folder intact and keep all new copies separate.
+constexpr char BackupDir[] = "settings_undo_backup";
+// Written last into a copy and removed first when the copy is retired: a folder that holds it
+// holds every file of the copy and was not put back yet. Its text is what the copy was made for.
+constexpr char CopyMarker[] = "copy_complete";
+constexpr char ImportCopy[] = "import";
+constexpr char ResetCopy[] = "reset";
+constexpr char PendingReset[] = "reset_in_progress";
 constexpr std::array FileDirs{"custom", "input"};
 
 #ifdef _WIN32
@@ -122,7 +153,7 @@ void MakePrivate([[maybe_unused]] const fs::path& path, [[maybe_unused]] bool di
 }
 
 // Replaces the file only after the whole of it is written.
-bool WriteFile(const fs::path& path, const std::string& contents) {
+bool WriteFile(const fs::path& path, const std::string& contents, bool replace = true) {
     std::error_code ec;
     fs::create_directories(path.parent_path(), ec);
     fs::path temporary = path;
@@ -136,14 +167,56 @@ bool WriteFile(const fs::path& path, const std::string& contents) {
         }
     }
     MakePrivate(temporary, false);
-    {
-        std::ofstream file{temporary, std::ios::binary | std::ios::trunc};
-        file.write(contents.data(), static_cast<std::streamsize>(contents.size()));
-        file.close();
-        if (!file) {
-            fs::remove(temporary, ec);
-            return false;
+    // Flush each file before publishing it, including the completion marker written last.
+#ifdef _WIN32
+    std::FILE* file = nullptr;
+    _wfopen_s(&file, temporary.c_str(), L"wb");
+#else
+    std::FILE* file = std::fopen(temporary.c_str(), "wb");
+#endif
+    bool written = false;
+    if (file) {
+        written = std::fwrite(contents.data(), 1, contents.size(), file) == contents.size() &&
+                  std::fflush(file) == 0;
+#ifdef _WIN32
+        written = written && _commit(_fileno(file)) == 0;
+#else
+        written = written && ::fsync(::fileno(file)) == 0;
+#endif
+        written = std::fclose(file) == 0 && written;
+    }
+    if (!written) {
+        fs::remove(temporary, ec);
+        return false;
+    }
+    if (!replace) {
+        // A reset removed this name. Even an editor outside the transfer lock
+        // may have recreated it since then. Never overwrite the new entry.
+#ifdef _WIN32
+        if (MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) {
+            return true;
         }
+#else
+        // Prefer a no-replace rename on volumes without hard links, including
+        // portable installations on FAT. A conflicting name is never removed.
+#if defined(__linux__) && defined(SYS_renameat2)
+        constexpr unsigned no_replace = 1; // RENAME_NOREPLACE
+        if (::syscall(SYS_renameat2, AT_FDCWD, temporary.c_str(), AT_FDCWD, path.c_str(),
+                      no_replace) == 0) {
+            return true;
+        }
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+        if (::renamex_np(temporary.c_str(), path.c_str(), RENAME_EXCL) == 0) {
+            return true;
+        }
+#endif
+        if (::link(temporary.c_str(), path.c_str()) == 0) {
+            fs::remove(temporary, ec);
+            return true;
+        }
+#endif
+        fs::remove(temporary, ec);
+        return false;
     }
     fs::rename(temporary, path, ec);
     if (ec) {
@@ -198,10 +271,15 @@ std::optional<bool> Exists(const fs::path& path) {
 
 // The settings files at a location; nullopt when one of them, or a folder of them, can't be read
 // or can't be told absent.
-std::optional<Files> ReadFiles(const Location& location) {
+std::optional<Files> ReadFiles(const Location& location, bool local_reset = false,
+                               const std::string* saved = nullptr) {
     Files files;
     std::error_code ec;
     for (const char* name : {GlobalFile, SwitchesFile}) {
+        if (saved && std::string_view{name} == GlobalFile) {
+            files.emplace(name, *saved);
+            continue;
+        }
         const auto path = location.PathOf(name);
         if (path.empty()) {
             continue;
@@ -229,11 +307,25 @@ std::optional<Files> ReadFiles(const Location& location) {
         if (!*exists) {
             continue;
         }
+        if (local_reset && !fs::is_directory(fs::status(folder, ec))) {
+            return std::nullopt;
+        }
         fs::directory_iterator it{folder, ec};
         for (const fs::directory_iterator end; !ec && it != end; it.increment(ec)) {
             const auto relative =
                 std::string(dir) + "/" + Common::FS::PathToUTF8String(it->path().filename());
-            if (!IsSettingsFile(relative)) {
+            // A game without a title ID can use a hidden ROM basename. Local snapshots
+            // enumerate directory entries directly. Keep the stricter archive filter.
+            if (!IsSettingsFile(relative) &&
+                !(local_reset && relative.starts_with("custom/") && relative.ends_with(".ini"))) {
+                continue;
+            }
+            const auto status = it->symlink_status(ec);
+            if (ec || (local_reset && fs::is_symlink(status))) {
+                LOG_ERROR(Config, "Cannot snapshot linked or unreadable {}", relative);
+                return std::nullopt;
+            }
+            if (local_reset && !fs::is_regular_file(status)) {
                 continue;
             }
             auto contents = ReadFile(it->path());
@@ -742,73 +834,648 @@ ImportPlan Plan(const Bundle& bundle) {
     return plan;
 }
 
-bool Apply(const ImportPlan& plan) {
-    const auto live = Live();
-    const auto backup = Backup();
-    Location staging{backup.root, {}};
-    staging.root += ".tmp";
-    staging.switches = staging.root / SwitchesFile;
+namespace {
+
+std::function<bool(std::string_view)> step_check;
+
+// False when a test makes this step fail.
+bool Allowed(std::string_view step) {
+    return !step_check || step_check(step);
+}
+
+// A sibling of the published copy, including the previous recovery point.
+fs::path BackupRoot(const char* suffix) {
+    auto root = Backup().root;
+    root += suffix;
+    return root;
+}
+
+// Whether the path is known not to exist.
+bool Absent(const fs::path& path) {
+    const auto exists = Exists(path);
+    return exists && !*exists;
+}
+
+// What the copy in a folder was made for; nullopt when the folder is not a complete copy.
+std::optional<std::string> CopyKind(const fs::path& root) {
+    auto kind = ReadFile(root / CopyMarker);
+    if (kind && *kind != ImportCopy && *kind != ResetCopy) {
+        kind.reset();
+    }
+    return kind;
+}
+
+// A complete copy that was not put back yet.
+struct KeptCopy {
+    fs::path root;
+    // False for the copy of a reset, which leaves nx2_switches.txt as it is.
+    bool switches;
+};
+
+// The copy RestoreBackup takes: the published one, or the one a newer copy moved aside, while
+// nothing is in the published place. Anything there that is not a complete copy (one that was
+// put back, say) is newer than the copy moved aside, so that one stays out of use.
+std::optional<KeptCopy> ActiveCopy() {
+    auto root = Backup().root;
+    auto kind = CopyKind(root);
+    if (!Absent(root / PendingReset) || (!kind && Absent(root))) {
+        root = BackupRoot(".prev");
+        kind = CopyKind(root);
+    }
+    if (!kind) {
+        return std::nullopt;
+    }
+    return KeptCopy{std::move(root), *kind == ImportCopy};
+}
+
+// Takes the marker out of a copy, which retires it for good. False while the marker can't be
+// told gone.
+bool Unmark(std::string_view step, const fs::path& root) {
     std::error_code ec;
-    fs::remove_all(staging.root, ec);
-    // Every current settings file goes into the copy, or nothing is imported.
-    const auto current = ReadFiles(live);
-    bool copied = current && fs::create_directories(staging.root, ec);
-    if (copied) {
-        MakePrivate(staging.root, true);
-        copied = WriteFiles(staging, *current);
+    if (Allowed(step)) {
+        fs::remove(root / CopyMarker, ec);
+        if (!ec) {
+            return true;
+        }
     }
-    if (copied) {
-        fs::remove_all(backup.root, ec);
-        fs::rename(staging.root, backup.root, ec);
-        copied = !ec;
-    }
-    if (!copied) {
-        LOG_ERROR(Config, "Could not keep a copy of the current settings; nothing was imported");
-        fs::remove_all(staging.root, ec);
+    return Absent(root / CopyMarker);
+}
+
+// Retires the copy that was moved aside and removes its folder. The marker goes first, so what
+// a failed removal leaves is never taken for a copy. False while that copy is still in use.
+bool RetirePrevious() {
+    const auto previous = BackupRoot(".prev");
+    if (!Unmark("unmark-previous", previous)) {
+        LOG_ERROR(Config, "Could not retire the settings copy in {}",
+                  Common::FS::PathToUTF8String(previous));
         return false;
     }
-    if (!WriteFiles(live, plan.files)) {
-        RestoreBackup();
+    std::error_code ec;
+    if (Allowed("remove-previous")) {
+        fs::remove_all(previous, ec);
+    }
+    if (!Absent(previous)) {
+        // A retired copy may still contain a locked file. Leave it outside the two
+        // active names. Never replace another leftover or move a marked copy.
+        if (!Absent(previous / CopyMarker)) {
+            return false;
+        }
+        for (int i = 0; i < 100; ++i) {
+            auto retired = previous;
+            retired += ".retired." + std::to_string(i);
+            if (Absent(retired)) {
+                fs::rename(previous, retired, ec);
+                return !ec;
+            }
+        }
         return false;
+    }
+    return true;
+}
+
+bool MoveFolder(std::string_view step, const fs::path& from, const fs::path& to) {
+    std::error_code ec;
+    if (!Allowed(step)) {
+        return false;
+    }
+    fs::rename(from, to, ec);
+    if (ec) {
+        LOG_ERROR(Config, "Could not move {}: {}", Common::FS::PathToUTF8String(from),
+                  ec.message());
+    }
+    return !ec;
+}
+
+// Puts a complete copy in the published place. What is there is moved aside first, never
+// removed: an earlier copy stays the one RestoreBackup takes until the new one is in its place.
+bool Publish(const fs::path& staging, bool keep_previous) {
+    const auto published = Backup().root;
+    const auto previous = BackupRoot(".prev");
+    const auto earlier = Exists(published);
+    if (!earlier) {
+        return false;
+    }
+    // With something in the published place, what was moved aside before is older than that and
+    // already replaced by it. With nothing there, it may be the copy in use and stays.
+    if (*earlier && (!RetirePrevious() || !Absent(previous) ||
+                     !MoveFolder("move-aside", published, previous))) {
+        return false;
+    }
+    if (!MoveFolder("publish", staging, published)) {
+        if (*earlier) {
+            // Should this fail too, the earlier copy is taken from where it is.
+            MoveFolder("move-back", previous, published);
+        }
+        return false;
+    }
+    if (!keep_previous) {
+        RetirePrevious();
+    }
+    return true;
+}
+
+bool KeepCopyOf(const char* kind, const Files& current, bool keep_previous = false) {
+    static std::atomic<unsigned> serial{};
+    for (int attempt = 0; attempt < 128; ++attempt) {
+        auto root = BackupRoot(".tmp.");
+        root += std::to_string(serial.fetch_add(1, std::memory_order_relaxed));
+        std::error_code ec;
+        if (!fs::create_directory(root, ec)) {
+            if (ec && ec != std::errc::file_exists) {
+                break;
+            }
+            continue;
+        }
+        MakePrivate(root, true);
+        const Location staging{root, root / SwitchesFile};
+        if (Allowed("write-files") && WriteFiles(staging, current) && Allowed("mark") &&
+            (!keep_previous || WriteFile(root / PendingReset, ResetCopy)) &&
+            WriteFile(root / CopyMarker, kind) && Publish(root, keep_previous)) {
+            return true;
+        }
+        fs::remove_all(root, ec);
+        break;
+    }
+    LOG_ERROR(Config, "Could not keep a copy of the current settings");
+    return false;
+}
+
+// Reverse only changes made by this operation. In particular, a failed import must
+// never take the half-imported live files as its recovery point.
+bool Reverse(const Location& live, const Files& before, const Files& changed) {
+    bool complete = true;
+    for (const auto& [name, unused] : changed) {
+        const auto path = live.PathOf(name);
+        std::error_code ec;
+        const auto old = before.find(name);
+        if (old == before.end()) {
+            fs::remove(path, ec);
+            if (!ec) {
+                continue;
+            }
+        } else if (ReadFile(path) == old->second || WriteFile(path, old->second)) {
+            continue;
+        }
+        LOG_ERROR(Config, "Could not reverse the change to {}", name);
+        complete = false;
+    }
+    return complete;
+}
+
+constexpr char Journal[] = "undo_in_progress";
+
+bool ClearJournal(const fs::path& root) {
+    std::error_code ec;
+    fs::remove(root / CopyMarker, ec);
+    if (ec) {
+        return false;
+    }
+    fs::remove_all(root, ec);
+    return true;
+}
+
+// A reset is provisional until both the overrides and the global INI are gone.
+// Leave any file recreated by an outside writer alone. Keep the before-images
+// separately when its contents differ.
+bool CancelReset(bool preserve) {
+    for (int i = 0; i < 100; ++i) {
+        auto cancelled = BackupRoot(".cancelled.");
+        cancelled += std::to_string(i);
+        if (!Absent(cancelled)) {
+            continue;
+        }
+        if (!MoveFolder("cancel-reset", Backup().root, cancelled)) {
+            return false;
+        }
+        if (!Absent(BackupRoot(".prev"))) {
+            // ActiveCopy also finds the previous point if this rename fails.
+            MoveFolder("move-back", BackupRoot(".prev"), Backup().root);
+        }
+        if (preserve) {
+            LOG_WARNING(Config, "Kept later edits. The cancelled reset copy is in {}",
+                        Common::FS::PathToUTF8String(cancelled));
+        } else {
+            std::error_code ec;
+            fs::remove_all(cancelled, ec);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool RecoverReset() {
+    const auto root = Backup().root;
+    if (Absent(root / PendingReset)) {
+        return true;
+    }
+    const auto before = ReadFiles({root, {}}, true);
+    if (!before || CopyKind(root) != ResetCopy || ReadFile(root / PendingReset) != ResetCopy ||
+        !before->contains(GlobalFile)) {
+        return false;
+    }
+    bool preserve = false;
+    for (const auto& [name, contents] : *before) {
+        if (name != GlobalFile && !name.starts_with("custom/")) {
+            continue;
+        }
+        const auto path = Live().PathOf(name);
+        std::error_code ec;
+        // Test the entry itself. Even a dangling link is a newer edit, and a
+        // writer can also recreate the name during the no-replace write.
+        auto status = fs::symlink_status(path, ec);
+        if (status.type() == fs::file_type::not_found &&
+            (!ec || ec == std::errc::no_such_file_or_directory)) {
+            if (WriteFile(path, contents, false)) {
+                continue;
+            }
+            status = fs::symlink_status(path, ec);
+        }
+        if (ec || !fs::exists(status)) {
+            return false;
+        }
+        if (!fs::is_regular_file(status) || ReadFile(path) != contents) {
+            LOG_WARNING(Config, "Leaving the newer or unreadable {} in place", name);
+            preserve = true;
+        }
+    }
+    return CancelReset(preserve);
+}
+
+// An interrupted reset Undo retains its before-image inside that exact recovery point.
+// Only reverse files that still look like our own changes. Leave later edits alone.
+bool RecoverLocked() {
+    if (!RecoverReset()) {
+        return false;
+    }
+    const auto copy = ActiveCopy();
+    if (!copy || copy->switches) {
+        return true;
+    }
+    const auto journal = copy->root / Journal;
+    if (Absent(journal / CopyMarker)) {
+        return true;
+    }
+    const Location live{ConfigDir(), {}};
+    const auto before = ReadFiles({journal, {}}, true);
+    const auto target = ReadFiles({copy->root, {}}, true);
+    const auto current = ReadFiles(live, true);
+    if (CopyKind(journal) != ResetCopy || !before || !target || !current) {
+        return false;
+    }
+    Files changed;
+    for (const auto& [name, text] : *target) {
+        const auto it = current->find(name);
+        if (it != current->end() && it->second == text) {
+            changed.emplace(name, std::string{});
+        }
+    }
+    for (const auto& [name, text] : *before) {
+        if (!target->contains(name) && !current->contains(name)) {
+            changed.emplace(name, std::string{});
+        }
+    }
+    if (!Reverse(live, *before, changed)) {
+        return false;
+    }
+    for (const auto& [name, text] : *before) {
+        const auto now = current->find(name);
+        if (!changed.contains(name) && (now == current->end() || now->second != text)) {
+            // A later edit won. Keep the before-images outside the active copy so
+            // another Undo cannot overwrite them or mistake them for a live journal.
+            for (int i = 0; i < 100; ++i) {
+                auto saved = BackupRoot(".interrupted.");
+                saved += std::to_string(i);
+                if (Absent(saved)) {
+                    LOG_WARNING(Config, "Keeping later changes to {}. Saving the interrupted "
+                                        "Undo files in {}", name, Common::FS::PathToUTF8String(saved));
+                    return MoveFolder("preserve-journal", journal, saved);
+                }
+            }
+            return false;
+        }
+    }
+    return ClearJournal(journal);
+}
+
+thread_local bool owns_transfer = false;
+
+// Called under a shared lock. A new save, even one byte-identical to an Undo
+// target, must never become part of the interrupted operation.
+bool RecoveryPending() {
+    const auto root = Backup().root;
+    if (!Absent(root / PendingReset)) {
+        return true;
+    }
+    const auto active = Absent(root) ? BackupRoot(".prev") : root;
+    return !Absent(active / CopyMarker) && !Absent(active / Journal / CopyMarker);
+}
+
+} // namespace
+
+bool TransferLock::OwnsTransfer() {
+    return owns_transfer;
+}
+
+TransferLock::TransferLock(Purpose purpose) : exclusive{purpose != Purpose::Save} {
+    if (owns_transfer) {
+        return;
+    }
+    const auto path = ConfigDir() / "settings_undo.lock";
+    std::error_code ec;
+    fs::create_directories(path.parent_path(), ec);
+    if (ec) {
+        return;
+    }
+    // Ordinary saves may overlap each other, but never a transfer.
+    const auto wait = purpose == Purpose::Startup ? 2000 : purpose == Purpose::Save ? 1000 : 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{wait};
+    for (int attempt = 0; attempt == 0 || std::chrono::steady_clock::now() < deadline; ++attempt) {
+        if (attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+#ifdef _WIN32
+        handle = reinterpret_cast<std::intptr_t>(CreateFileW(
+            path.c_str(), GENERIC_READ, exclusive ? 0 : FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        if (*this) {
+            if (exclusive) {
+                owns_transfer = true;
+            } else if (RecoveryPending()) {
+                CloseHandle(reinterpret_cast<HANDLE>(handle));
+                handle = -1;
+            }
+            return;
+        }
+        if (GetLastError() != ERROR_SHARING_VIOLATION) {
+            return;
+        }
+#else
+        const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd < 0) {
+            return;
+        }
+        if (::flock(fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0) {
+            handle = fd;
+            if (exclusive) {
+                owns_transfer = true;
+            } else if (RecoveryPending()) {
+                ::close(fd);
+                handle = -1;
+            }
+            return;
+        }
+        const int failure = errno;
+        ::close(fd);
+        if (failure != EWOULDBLOCK && failure != EAGAIN) {
+            return;
+        }
+#endif
+    }
+}
+
+TransferLock::~TransferLock() {
+    if (*this) {
+        if (exclusive) {
+            owns_transfer = false;
+        }
+#ifdef _WIN32
+        CloseHandle(reinterpret_cast<HANDLE>(handle));
+#else
+        ::close(static_cast<int>(handle));
+#endif
+    }
+}
+
+RecoveryResult RecoverInterruptedUndo() {
+    const TransferLock lock;
+    return RecoverInterruptedUndo(lock);
+}
+
+RecoveryResult RecoverInterruptedUndo(const TransferLock& lock) {
+    if (!lock.Exclusive()) {
+        return RecoveryResult::Busy;
+    }
+    if (!RecoverLocked()) {
+        LOG_ERROR(Config, "Could not recover the interrupted settings Undo");
+        return RecoveryResult::Failed;
+    }
+    return RecoveryResult::Ready;
+}
+
+void SetStepCheck(std::function<bool(std::string_view)> check) {
+    step_check = std::move(check);
+}
+
+bool KeepCopy() {
+    const TransferLock lock;
+    if (!lock || !RecoverLocked()) {
+        return false;
+    }
+    const auto files = ReadFiles({ConfigDir(), {}}, true);
+    return files && KeepCopyOf(ResetCopy, *files);
+}
+
+bool KeepResetCopy(const std::string& saved) {
+    const TransferLock lock;
+    if (!lock || !RecoverLocked()) {
+        return false;
+    }
+    const auto files = ReadFiles({ConfigDir(), {}}, true, &saved);
+    return files && KeepCopyOf(ResetCopy, *files);
+}
+
+ResetResult PrepareReset(const TransferLock& lock, const std::string* saved,
+                         const std::function<bool()>& confirm_without_copy) {
+    const Location live{ConfigDir(), {}};
+    if (!lock.Exclusive() || !RecoverLocked()) {
+        return ResetResult::Failed;
+    }
+    const auto files = ReadFiles(live, true, saved);
+    if (!files) {
+        return ResetResult::Failed;
+    }
+    const bool copied = saved && KeepCopyOf(ResetCopy, *files, true);
+    if (!copied && !confirm_without_copy()) {
+        return ResetResult::Cancelled;
+    }
+    Files removed;
+    const auto abort_reset = [&] {
+        bool restored = true;
+        for (const auto& [name, contents] : removed) {
+            const auto path = live.PathOf(name);
+            std::error_code ec;
+            if (!WriteFile(path, contents, false) &&
+                (!fs::is_regular_file(fs::symlink_status(path, ec)) || ReadFile(path) != contents)) {
+                LOG_ERROR(Config, "Could not restore the removed game settings at {}", name);
+                restored = false;
+            }
+        }
+        if (!restored) {
+            return ResetResult::RollbackFailed;
+        }
+        if (copied && !CancelReset(false)) {
+            return ResetResult::RollbackFailed;
+        }
+        return ResetResult::Failed;
+    };
+    // Never remove an override that appeared or changed after the snapshot.
+    if (!Allowed("check-games") || ReadFiles(live, true, saved) != files) {
+        return abort_reset();
+    }
+    for (const auto& [name, contents] : *files) {
+        if (!name.starts_with("custom/")) {
+            continue;
+        }
+        const auto path = live.PathOf(name);
+        std::error_code ec;
+        if (!Allowed("remove-game") || !fs::is_regular_file(fs::symlink_status(path, ec)) ||
+            ReadFile(path) != contents || !fs::remove(path, ec)) {
+            return abort_reset();
+        }
+        removed.emplace(name, contents);
+    }
+    const auto global = live.PathOf(GlobalFile);
+    std::error_code ec;
+    if (!Absent(global)) {
+        const auto it = files->find(GlobalFile);
+        if (it == files->end() || !Allowed("remove-global") ||
+            !fs::is_regular_file(fs::symlink_status(global, ec)) ||
+            ReadFile(global) != it->second || !fs::remove(global, ec)) {
+            return abort_reset();
+        }
+        removed.emplace(*it);
+    }
+    if (copied) {
+        if (!Allowed("commit-reset") || !fs::remove(Backup().root / PendingReset, ec)) {
+            return abort_reset();
+        }
+        RetirePrevious();
+    }
+    return ResetResult::Ready;
+}
+
+bool Apply(const ImportPlan& plan, bool* rollback_failed) {
+    const TransferLock lock;
+    return Apply(lock, plan, rollback_failed);
+}
+
+bool Apply(const TransferLock& lock, const ImportPlan& plan, bool* rollback_failed) {
+    if (rollback_failed) {
+        *rollback_failed = false;
+    }
+    if (!lock.Exclusive() || !RecoverLocked()) {
+        return false;
+    }
+    const auto live = Live();
+    const auto before = ReadFiles(live);
+    if (!before || !KeepCopyOf(ImportCopy, *before)) {
+        return false;
+    }
+    Files written;
+    for (const auto& [name, contents] : plan.files) {
+        const auto path = live.PathOf(name);
+        if (path.empty() || !Allowed("import-file") || !WriteFile(path, contents)) {
+            LOG_ERROR(Config, "Could not import {}", name);
+            if (!Reverse(live, *before, written) && rollback_failed) {
+                *rollback_failed = true;
+            }
+            return false;
+        }
+        written.emplace(name, std::string{});
     }
     LOG_INFO(Config, "Imported {} settings files; the previous ones are in {}", plan.files.size(),
-             Common::FS::PathToUTF8String(backup.root));
+             Common::FS::PathToUTF8String(Backup().root));
     return true;
 }
 
 bool HasBackup() {
-    std::error_code ec;
-    return fs::is_directory(Backup().root, ec);
+    return ActiveCopy().has_value();
 }
 
 bool RestoreBackup() {
-    if (!HasBackup()) {
-        return false;
+    return RestoreWithDetails() == RestoreResult::Restored;
+}
+
+RestoreResult RestoreWithDetails() {
+    const TransferLock lock;
+    return RestoreWithDetails(lock);
+}
+
+RestoreResult RestoreWithDetails(const TransferLock& lock) {
+    if (!lock.Exclusive() || !RecoverLocked()) {
+        return RestoreResult::Failed;
     }
-    const auto live = Live();
-    const auto files = ReadFiles(Backup());
-    const auto current = ReadFiles(live);
+    const auto copy = ActiveCopy();
+    if (!copy) {
+        return RestoreResult::Failed;
+    }
+    // A reset leaves nx2_switches.txt, which other installs read too, as it is: undoing one
+    // neither writes nor removes it.
+    const Location backup{copy->root, copy->switches ? copy->root / SwitchesFile : fs::path{}};
+    const Location live{ConfigDir(), copy->switches ? SwitchesPath() : fs::path{}};
+    const auto files = ReadFiles(backup, !copy->switches);
+    const auto current = ReadFiles(live, !copy->switches);
     if (!files || !current) {
-        return false;
+        return RestoreResult::Failed;
     }
-    // The copy's files go back first, then the files the import added leave, so a failed write
-    // leaves every setting in place.
-    if (!WriteFiles(live, *files)) {
-        return false;
+    if (!Allowed("put-back")) {
+        return RestoreResult::Failed;
     }
-    Files added;
-    for (const auto& [name, contents] : *current) {
-        if (!files->contains(name)) {
-            added.emplace(name, std::string{});
+    const auto journal = copy->root / Journal;
+    if (!copy->switches) {
+        std::error_code ec;
+        if (!Absent(journal)) {
+            fs::remove_all(journal, ec);
+        }
+        if (ec || !fs::create_directory(journal, ec)) {
+            return RestoreResult::Failed;
+        }
+        MakePrivate(journal, true);
+        if (!WriteFiles({journal, {}}, *current) || !WriteFile(journal / CopyMarker, ResetCopy)) {
+            return RestoreResult::Failed;
         }
     }
-    if (!RemoveSettingsFiles(live, added)) {
-        return false;
+    Files changed;
+    const auto rollback = [&](RestoreResult failure) {
+        if (!Reverse(live, *current, changed) || (!copy->switches && !ClearJournal(journal))) {
+            return RestoreResult::RollbackFailed;
+        }
+        return failure;
+    };
+    for (const auto& [name, text] : *files) {
+        if (!Allowed("restore-file") || !WriteFile(live.PathOf(name), text)) {
+            LOG_ERROR(Config, "Could not restore {}", name);
+            return rollback(RestoreResult::Failed);
+        }
+        changed.emplace(name, std::string{});
     }
-    std::error_code ec;
-    fs::remove_all(Backup().root, ec);
-    LOG_INFO(Config, "Restored the {} settings files from before the import", files->size());
-    return true;
+    for (const auto& [name, text] : *current) {
+        if (!files->contains(name)) {
+            if (!Allowed("remove-added") || !RemoveSettingsFiles(live, {{name, text}})) {
+                return rollback(RestoreResult::CleanupFailed);
+            }
+            changed.emplace(name, std::string{});
+        }
+    }
+    // Retire the copy while its journal is still live. Before this point an
+    // interruption is reversible. After it, neither the journal nor the copy
+    // is active, even if deleting the directory is interrupted.
+    if (!Unmark("unmark-copy", copy->root)) {
+        if (!copy->switches) {
+            return rollback(RestoreResult::Failed);
+        }
+        LOG_ERROR(Config, "The settings are back, but their copy in {} could not be retired",
+                  Common::FS::PathToUTF8String(copy->root));
+        return RestoreResult::RetirementFailed;
+    }
+    // What is left of a published copy keeps an older one that was moved aside out of use, so
+    // it stays until that one is retired too.
+    if (RetirePrevious() && Allowed("remove-copy")) {
+        std::error_code ec;
+        fs::remove_all(Backup().root, ec);
+    }
+    LOG_INFO(Config, "Restored the {} settings files of the copy", files->size());
+    return RestoreResult::Restored;
 }
 
 } // namespace FrontendCommon::SettingsTransfer

@@ -3,9 +3,12 @@
 
 #pragma once
 
+#include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 /// Moves Lichii's settings to another install through one file: the global settings (controls and
@@ -100,17 +103,73 @@ struct ImportPlan {
 /// this install's tokens, passwords and API keys.
 [[nodiscard]] ImportPlan Plan(const Bundle& bundle);
 
-/// Keeps a copy of the current settings (see RestoreBackup), then writes the plan's files. Games
-/// and input profiles the file does not carry keep their settings. Returns false, with the
-/// settings as they were, when a current file can't be copied or a write fails.
-bool Apply(const ImportPlan& plan);
+/// Keeps a copy of the current settings, as they are before a reset, for RestoreBackup. It takes
+/// the place of an earlier copy only once it is complete; until then, and when this returns
+/// false because a current file can't be copied, the earlier copy is the one RestoreBackup takes.
+[[nodiscard]] bool KeepCopy();
 
-/// Whether a copy from before the last import exists.
+/// Use the global INI that this instance saved, even if another writer replaced it on disk.
+[[nodiscard]] bool KeepResetCopy(const std::string& saved);
+
+/// Exclusive across processes using this config directory. The OS releases it on exit.
+class TransferLock {
+public:
+    enum class Purpose { Transfer, Startup, Save };
+    explicit TransferLock(Purpose purpose = Purpose::Transfer);
+    ~TransferLock();
+    TransferLock(const TransferLock&) = delete;
+    TransferLock& operator=(const TransferLock&) = delete;
+    [[nodiscard]] static bool OwnsTransfer();
+    [[nodiscard]] bool Exclusive() const {
+        return handle != -1 && exclusive;
+    }
+    explicit operator bool() const {
+        return handle != -1;
+    }
+
+private:
+    std::intptr_t handle = -1;
+    bool exclusive = false;
+};
+
+enum class ResetResult { Ready, Cancelled, Failed, RollbackFailed };
+/// Hold the lock from before saving the global configuration until reset finishes.
+[[nodiscard]] ResetResult PrepareReset(const TransferLock& lock, const std::string* saved,
+                                       const std::function<bool()>& confirm_without_copy);
+
+/// Finish reversing an interrupted Undo before loading the configuration.
+enum class RecoveryResult { Ready, Busy, Failed };
+[[nodiscard]] RecoveryResult RecoverInterruptedUndo();
+[[nodiscard]] RecoveryResult RecoverInterruptedUndo(const TransferLock& lock);
+
+/// Keeps a copy of the current settings (see RestoreBackup), then writes the plan's files. Games
+/// and input profiles the file does not carry keep their settings. On failure, report whether
+/// any successful writes could not be reversed.
+bool Apply(const ImportPlan& plan, bool* rollback_failed = nullptr);
+bool Apply(const TransferLock& lock, const ImportPlan& plan, bool* rollback_failed = nullptr);
+
+/// Whether RestoreBackup has a copy to put back: a complete one that was not put back yet.
 [[nodiscard]] bool HasBackup();
 
-/// Puts back the settings from before the last import, exactly as they were (games the import
-/// added lose their settings again), and removes the copy. Nothing changes when the copy or the
-/// current files can't be read.
+/// Puts back the settings from before the last import or reset, exactly as they were (games the
+/// import added lose their settings again), and retires the copy, so it is never put back twice.
+/// The copy of a reset leaves nx2_switches.txt, which a reset does not change, as it is. Nothing
+/// changes when the copy or the current files can't be read. Returns false, with the copy still
+/// there to try again, when a file can't be put back or the copy can't be retired.
 bool RestoreBackup();
+
+enum class RestoreResult {
+    Failed,
+    RollbackFailed,
+    CleanupFailed,
+    RetirementFailed,
+    Restored,
+};
+[[nodiscard]] RestoreResult RestoreWithDetails();
+[[nodiscard]] RestoreResult RestoreWithDetails(const TransferLock& lock);
+
+/// For the unit tests: called with the name of each step that writes, moves, retires or removes a
+/// copy, before that step; the step fails when the check returns false. Empty by default.
+void SetStepCheck(std::function<bool(std::string_view)> check);
 
 } // namespace FrontendCommon::SettingsTransfer

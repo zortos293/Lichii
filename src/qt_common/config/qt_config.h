@@ -17,6 +17,12 @@ public:
 
     void ReloadAllValues() override;
     void SaveAllValues() override;
+    /// SaveAllValues, and whether the file now holds every value.
+    [[nodiscard]] bool TrySaveAllValues(std::string* saved = nullptr);
+    /// The files have already been replaced under the transfer lock.
+    void DiscardOnDestruction() {
+        save_on_destroy = false;
+    }
     void SaveLastSeenRelease(u32 build);
     /// The answer to the full question.
     void SaveAutomaticReports(bool on);
@@ -27,7 +33,7 @@ public:
     void SetAutoGraphicsPreset(bool enabled);
 
     void ReadQtControlPlayerValues(std::size_t player_index);
-    void SaveQtControlPlayerValues(std::size_t player_index);
+    bool SaveQtControlPlayerValues(std::size_t player_index);
 
 protected:
     void ReadQtValues();
@@ -42,7 +48,8 @@ protected:
     void ReadUILayoutValues() override;
     void ReadMultiplayerValues() override;
 
-    void SaveQtValues();
+    /// Whether the file was written.
+    bool SaveQtValues();
     void SaveQtPlayerValues(std::size_t player_index);
     void SaveQtControlValues();
     void SaveHidbusValues() override;
@@ -62,4 +69,7 @@ public:
     static const std::array<std::array<int, 4>, Settings::NativeAnalog::NumAnalogs> default_analogs;
     static const std::array<int, 2> default_stick_mod;
     static const std::array<int, 2> default_ringcon_analogs;
+
+private:
+    bool save_on_destroy = true;
 };

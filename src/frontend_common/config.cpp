@@ -17,6 +17,7 @@
 #include "common/settings_enums.h"
 #include "config.h"
 #include "frontend_common/profile_import.h"
+#include "frontend_common/settings_transfer.h"
 
 #ifdef _WIN32
 #include <io.h>
@@ -138,6 +139,15 @@ void Config::SaveGameValue(const std::string& config_name, const Settings::Basic
 }
 
 bool Config::WriteToIni() const {
+    // Do not publish a new override between a reset's snapshot and removal.
+    std::optional<FrontendCommon::SettingsTransfer::TransferLock> transfer;
+    const bool own_global = type == ConfigType::GlobalConfig &&
+                            FrontendCommon::SettingsTransfer::TransferLock::OwnsTransfer();
+    if (!own_global &&
+        !transfer.emplace(FrontendCommon::SettingsTransfer::TransferLock::Purpose::Save)) {
+        LOG_ERROR(Config, "Could not obtain the settings transfer lock for a save");
+        return false;
+    }
     std::string config_type;
     switch (type) {
     case ConfigType::GlobalConfig:
@@ -278,17 +288,22 @@ void Config::SetUpIni() {
     FILE* fp = nullptr;
 #ifdef _WIN32
     _wfopen_s(&fp, Common::UTF8ToUTF16W(config_loc).data(), L"rb, ccs=UTF-8");
-    if (fp == nullptr) {
+    if (fp == nullptr && type != ConfigType::InputProfile) {
         fp = _wfopen(Common::UTF8ToUTF16W(config_loc).data(), L"wb, ccs=UTF-8");
     }
 #else
     fp = fopen(config_loc.c_str(), "rb");
-    if (fp == nullptr) {
+    if (fp == nullptr && type != ConfigType::InputProfile) {
         fp = fopen(config_loc.c_str(), "wb");
     }
 #endif
 
     if (fp == nullptr) {
+        // A new input profile stays in memory until WriteToIni publishes the first
+        // complete save. A failed save must not reserve its name with an empty file.
+        if (type == ConfigType::InputProfile && errno == ENOENT) {
+            return;
+        }
         LOG_ERROR(Frontend, "Config file could not be loaded!");
         return;
     }
