@@ -9,13 +9,21 @@ Graphical enhancements and visual quality improvments. This doesn't cover textur
 In [builds with LSFG 4.0 enabled](../Build.md#optional-lsfg-40-backend), you can choose it
 separately from the original **Lossless Scaling (LSFG)**. Existing profiles keep their selection.
 
-1. In Steam, open the local files for your copy of Lossless Scaling. Use a `Lossless.dll`
-   that contains the 4.0 model. The file name alone does not identify the model.
-2. Close Lichii and copy that file into the `lossless` folder of the Lichii user directory.
-   Keep a copy of your previous file if you plan to switch back. Lichii reads model data
-   from the file without loading it as executable code.
-3. In Graphics, choose Vulkan and SDR output. Enable Frame Generation, select
-   **Lossless Scaling (LSFG 4.0)** and start with a fixed **2×** multiplier.
+1. Install or update your copy of Lossless Scaling in Steam. Stop emulation, select
+   **Vulkan** in Graphics and turn **HDR output** off.
+2. In **Graphics → Frame rate**, enable **Frame generation** and choose
+   **Lossless Scaling (LSFG 4.0)**. Lichii checks your Steam libraries automatically.
+3. Click **Import from Steam**. If Lichii cannot find it, open Lossless Scaling in your
+   Steam library, choose **Manage → Browse local files**, then use **Browse…** in Lichii
+   to select `Lossless.dll`. If the model is already ready, skip this step.
+4. Set **Target frame rate** to **0** and start with **Multiplier** at **2×**.
+
+Lichii reads the model from the file without loading the DLL as executable code. Importing
+updates `lossless/Lossless.dll` in the user directory immediately, even in per-game settings.
+All games and the original LSFG share this file. When you confirm a replacement, Lichii saves
+the previous file beside it as `Lossless.dll.bak` or a numbered backup. To restore it, close
+Lichii and copy the backup back to `Lossless.dll`. If you save your profile with an older
+build, you may need to select LSFG 4.0 again when you return.
 
 Fixed 3× and 4× are available if the GPU and display can keep up. Target Frame Rate mode
 adds at most one midpoint per game frame. If the game or display stalls, Lichii can skip

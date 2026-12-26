@@ -6,7 +6,6 @@
 #include <stdexcept>
 #include <vector>
 
-#include "common/fs/file.h"
 #include "common/logging.h"
 #include "video_core/frame_gen/lossless_dll.h"
 #include "video_core/renderer_vulkan/present/lsfg4_frame_gen.h"
@@ -22,15 +21,14 @@ namespace Vulkan {
 namespace {
 
 std::vector<u8> ReadModel() {
-    Common::FS::IOFile file{VideoCore::FrameGen::GetLosslessDllPath(),
-                            Common::FS::FileAccessMode::Read, Common::FS::FileType::BinaryFile};
-    const u64 length = file.IsOpen() ? file.GetSize() : 0;
-    if (length == 0 || length > ff4::maxFileBytes) {
-        throw std::runtime_error{"Missing or invalid-sized Lossless.dll"};
-    }
-    std::vector<u8> bytes(static_cast<size_t>(length));
-    if (file.Read(bytes) != bytes.size() || !ff4::accepts(bytes)) {
+    using namespace VideoCore::FrameGen;
+    std::vector<u8> bytes;
+    const auto status = ReadLsfg4Model(GetLosslessDllPath(), bytes);
+    if (status == LosslessStatus::MissingShaders) {
         throw std::runtime_error{"Lossless.dll does not contain a supported LSFG 4.0 model"};
+    }
+    if (status != LosslessStatus::Ok) {
+        throw std::runtime_error{"Missing or unreadable Lossless.dll"};
     }
     return bytes;
 }

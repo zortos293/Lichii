@@ -488,8 +488,8 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
             frame_gen_type_combobox->findData(static_cast<u32>(Settings::FrameGenType::Lsfg4));
         frame_gen_type_combobox->setItemData(
             index,
-            tr("Requires SDR and a Lossless.dll containing LSFG 4.0 in the user directory's "
-               "lossless folder. Choose a fixed 2×, 3× or 4× multiplier. Target frame rate "
+            tr("Requires Vulkan and SDR. Import Lossless.dll from Steam or browse to the file. "
+               "Choose a fixed 2×, 3× or 4× multiplier. Target frame rate "
                "uses up to 2×. If unavailable, Lichii uses Optical Flow."),
             Qt::ToolTipRole);
     }

@@ -107,6 +107,9 @@
 #include "configuration/flyhigh_panel.h"
 #endif
 #include "configuration/configure_input.h"
+#ifdef HAS_LSFG4
+#include "configuration/lsfg4_panel.h"
+#endif
 #include "configuration/configure_network.h"
 #include "configuration/configure_per_game.h"
 #include "configuration/configure_profile_manager.h"
@@ -1799,6 +1802,20 @@ void MainWindow::InitializeWidgets() {
         }
 #endif
     }
+
+#ifdef HAS_LSFG4
+    auto* model = frame_gen->addAction(tr("LSFG 4.0 model…"), this, [this] {
+        if (!emulation_running && !PcTrial::SettingsLocked()) {
+            Lsfg4Panel::OpenDialog(this);
+        }
+    });
+    connect(frame_gen, &QMenu::aboutToShow, model, [this, model] {
+        model->setVisible(Settings::values.frame_gen.GetValue() &&
+                          Settings::values.frame_gen_type.GetValue() ==
+                              Settings::FrameGenType::Lsfg4);
+        model->setEnabled(!emulation_running && !PcTrial::SettingsLocked());
+    });
+#endif
 
     QMenu* effects = nullptr;
 #ifdef HAS_RESHADE
@@ -8878,7 +8895,7 @@ void MainWindow::UpdateFrameGenButton() {
     const QString fallback =
         dlssg_fallback   ? tr(" NVIDIA DLSS Frame Generation can't run for this game or setup, so "
                                 "Lichii Optical Flow Frame Generation runs instead; the log says why.")
-        : lsfg4_fallback ? tr(" LSFG 4.0 is unavailable. Check the model in lossless/Lossless.dll, "
+        : lsfg4_fallback ? tr(" LSFG 4.0 is unavailable. Check the LSFG 4.0 model in Graphics, "
                               "SDR output and the log. Lichii Optical Flow is running instead.")
         : flyhigh_fallback
             ? tr(" FlyHigh can't run yet (its model is not downloaded, or the log says why), so "

@@ -2979,6 +2979,18 @@ void SettingsPage::SetBadge(int category, const QString& tab, int count) {
     }
 }
 
+void SettingsPage::SetAdvancedWidgetVisible(int category, QWidget* widget, bool visible) {
+    widget->setProperty("sourceVisible", visible);
+    if (building) {
+        return;
+    }
+    if (search->text().trimmed().isEmpty()) {
+        RefreshCategory(category);
+    } else {
+        UpdateSearch();
+    }
+}
+
 void SettingsPage::AddAdvancedNote(int category, const QString& key, const QString& text,
                                    const QAbstractButton* toggle) {
     auto* note = Note(text);
@@ -2986,12 +2998,7 @@ void SettingsPage::AddAdvancedNote(int category, const QString& key, const QStri
     note->setProperty("sourceVisible", toggle == nullptr || toggle->isChecked());
     if (AddAdvancedWidget(category, key, note, text) && toggle != nullptr) {
         connect(toggle, &QAbstractButton::toggled, note, [this, category, note](bool checked) {
-            note->setProperty("sourceVisible", checked);
-            if (search->text().trimmed().isEmpty()) {
-                RefreshCategory(category);
-            } else {
-                UpdateSearch();
-            }
+            SetAdvancedWidgetVisible(category, note, checked);
         });
     }
 }

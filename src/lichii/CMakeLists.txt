@@ -629,20 +629,13 @@ if (FLYHIGH_DIR)
 endif()
 
 if (ENABLE_LSFG4)
-    # Preserve the relative license links in the runtime's NOTICE.md.
-    get_target_property(LSFG4_SOURCE_DIR lsfg4 SOURCE_DIR)
-    foreach(notice IN ITEMS LICENSE NOTICE.md third_party/dxbc/LICENSE.md third_party/picosha2/LICENSE)
-        get_filename_component(subdir "${notice}" DIRECTORY)
-        set(dest "licenses/lsfg4-vk/${subdir}")
-        add_custom_command(TARGET lichii POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:lichii>/${dest}"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${LSFG4_SOURCE_DIR}/${notice}" "$<TARGET_FILE_DIR:lichii>/${dest}"
-            VERBATIM)
-        if (UNIX)
-            install(FILES "${LSFG4_SOURCE_DIR}/${notice}" DESTINATION "share/${dest}")
-        endif()
-    endforeach()
+    target_sources(lichii PRIVATE
+        configuration/lsfg4_panel.cpp
+        configuration/lsfg4_panel.h
+        configuration/lsfg4_steam.cpp
+        configuration/lsfg4_steam.h
+    )
+    lichii_add_lsfg4_notices(lichii)
 endif()
 
 if (ENABLE_WEB_SERVICE)
