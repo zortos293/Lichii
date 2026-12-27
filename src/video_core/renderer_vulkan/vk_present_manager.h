@@ -17,6 +17,7 @@
 #include <boost/container/deque.hpp>
 
 #include "common/common_types.h"
+#include "common/display_hdr.h"
 #include "common/polyfill_thread.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -38,6 +39,7 @@ struct Frame {
     void ResetForRender() {
         present_done.Reset();
         color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+        guest_hdr = {};
         present_spacing = {};
         game_frame_presents = 1;
 #ifdef EGLANTINE_STREAMLINE
@@ -52,6 +54,7 @@ struct Frame {
     VkFormat format{VK_FORMAT_UNDEFINED};
     VkFormat image_format{VK_FORMAT_UNDEFINED};
     VkColorSpaceKHR color_space{VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
+    Common::GuestHdrPresentation guest_hdr{};
     vk::Image image;
     vk::ImageView image_view;
     vk::ImageView storage_view;

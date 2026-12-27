@@ -3,9 +3,11 @@
 
 #include <array>
 #include <chrono>
+#include <memory>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "common/display_hdr.h"
 #include "video_core/renderer_vulkan/vk_present_recovery.h"
 #ifdef LICHII_ENABLE_VTX_HLE
 #include "video_core/renderer_vulkan/vk_swapchain.h"
@@ -134,6 +136,7 @@ bool Recoverable(const PresentError& error) {
 /// a discard waits on it and signals the frame's fence; a second one would wait on a binary
 /// semaphore nothing signals again, and signal a fence that is already pending.
 struct FrameModel {
+    Common::GuestHdrPresentation guest_hdr{};
     int render_ready_waits = 0;
     int fence_signals = 0;
     int recreations = 0;
@@ -165,9 +168,11 @@ Vulkan::PresentEnd PresentFrame(FrameModel& frame, int failures_before_submit, V
             }
             frame.Submit();
             submitted = true;
-            if (throws_at_present && Vulkan::ClassifyPresent(present) != Vulkan::PresentResult::Shown) {
+            const bool accepted = Vulkan::ClassifyPresent(present) == Vulkan::PresentResult::Shown;
+            if (throws_at_present && !accepted) {
                 throw PresentError{present};
             }
+            frame.guest_hdr.Complete(accepted);
         },
         Recoverable, [](const PresentError&) {});
     if (end == Vulkan::PresentEnd::Discarded) {
@@ -177,6 +182,41 @@ Vulkan::PresentEnd PresentFrame(FrameModel& frame, int failures_before_submit, V
 }
 
 } // Anonymous namespace
+
+TEST_CASE("Only swapchain acceptance transfers HDR ownership",
+          "[video_core][present_recovery][display_hdr]") {
+    Common::DisplayHdrMonitor monitor;
+    Common::GuestHdrSession first{monitor};
+    first.ApplyAnswer(false);
+    first.Presented(false);
+    auto replacement = std::make_shared<Common::GuestHdrSession>(monitor);
+    replacement->ApplyAnswer(true);
+    FrameModel frame;
+    frame.guest_hdr = {replacement, true};
+    REQUIRE(monitor.ToldGuestHdr() == false);
+
+    bool expected_hdr = false;
+    SECTION("normal return after refusal") {
+        REQUIRE(PresentFrame(frame, 0, VK_ERROR_OUT_OF_DATE_KHR, false) ==
+                Vulkan::PresentEnd::Done);
+    }
+    SECTION("retired after submit") {
+        REQUIRE(PresentFrame(frame, 0, VK_ERROR_SURFACE_LOST_KHR, true) ==
+                Vulkan::PresentEnd::Retired);
+    }
+    SECTION("discarded before submit") {
+        REQUIRE(PresentFrame(frame, 3, VK_SUCCESS, false) == Vulkan::PresentEnd::Discarded);
+    }
+    SECTION("accepted immediately") {
+        REQUIRE(PresentFrame(frame, 0, VK_SUCCESS, false) == Vulkan::PresentEnd::Done);
+        expected_hdr = true;
+    }
+    SECTION("accepted after retry") {
+        REQUIRE(PresentFrame(frame, 1, VK_SUBOPTIMAL_KHR, false) == Vulkan::PresentEnd::Done);
+        expected_hdr = true;
+    }
+    CHECK(monitor.ToldGuestHdr() == expected_hdr);
+}
 
 TEST_CASE("Present results map to the recovery each needs", "[video_core][present_recovery]") {
     using Vulkan::PresentResult;

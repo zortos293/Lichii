@@ -1,13 +1,155 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <memory>
+
 #include <catch2/catch_test_macros.hpp>
 
 #include "common/display_hdr.h"
+#include "video_core/dma_pusher.h"
+#include "video_core/framebuffer_config.h"
 
 using Common::DisplayHdrInfo;
 using Common::ResolveHdrOutput;
 using Settings::HdrMode;
+
+TEST_CASE("Only the presenting session's HDR queries change the recorder", "[display_hdr]") {
+    Common::DisplayHdrMonitor monitor;
+    const int first = 1;
+    const int second = 2;
+    monitor.SetToldGuestHdr(false, &first);
+    monitor.SetToldGuestHdr(true, &second);
+    CHECK(monitor.ToldGuestHdr() == false);
+    monitor.SetToldGuestHdr(false, &first, true);
+    monitor.SetPresentingHdr(true);
+    monitor.SetToldGuestHdr(true, &second);
+    CHECK(monitor.ToldGuestHdr() == false);
+    monitor.SetToldGuestHdr(true, &first);
+    CHECK(monitor.ToldGuestHdr() == true);
+    monitor.SetToldGuestHdr(false, &second, true);
+    monitor.SetToldGuestHdr(std::nullopt, &first);
+    CHECK(monitor.ToldGuestHdr() == false);
+    monitor.SetToldGuestHdr(std::nullopt, &second);
+    CHECK_FALSE(monitor.ToldGuestHdr().has_value());
+    monitor.SetToldGuestHdr(true, &second);
+    monitor.SetToldGuestHdr(std::nullopt);
+    monitor.SetToldGuestHdr(false, &first);
+    CHECK(monitor.ToldGuestHdr() == false);
+}
+
+TEST_CASE("An SDR replacement can use its first 4K scene before handoff", "[display_hdr]") {
+    Common::DisplayHdrMonitor monitor;
+    Common::GuestHdrSession first{monitor};
+    first.ApplyAnswer(true);
+    first.Presented(true);
+    auto next = std::make_shared<Common::GuestHdrSession>(monitor);
+    next->ApplyAnswer(false);
+    Tegra::FramebufferConfig layer{};
+    layer.hdr_session = next;
+    layer.layer_hdr = false;
+    REQUIRE(monitor.ToldGuestHdr() == true);
+    CHECK(layer.UseSdrComposite(*monitor.ToldGuestHdr(), true));
+    CHECK(monitor.ToldGuestHdr() == true);
+    layer.layer_hdr = true;
+    CHECK_FALSE(layer.UseSdrComposite(false, true));
+    CHECK(layer.UseSdrComposite(false, false));
+    layer.color_space = Tegra::ColorSpace::RGB709_Linear;
+    layer.layer_hdr = false;
+    CHECK_FALSE(layer.UseSdrComposite(false, true));
+    CHECK_FALSE(layer.UseSdrComposite(false, false));
+    next.reset();
+    CHECK(layer.hdr_session.expired());
+    CHECK(monitor.ToldGuestHdr() == true);
+}
+
+TEST_CASE("A delayed HDR handoff uses the latest answer of a live session", "[display_hdr]") {
+    Common::DisplayHdrMonitor monitor;
+    Common::GuestHdrSession first{monitor};
+    first.ApplyAnswer(false);
+    first.Presented(false);
+    auto second = std::make_shared<Common::GuestHdrSession>(monitor);
+    second->ApplyAnswer(true);
+    Common::GuestHdrPresentation pending{second, true};
+    REQUIRE(monitor.ToldGuestHdr() == false);
+
+    SECTION("a later answer wins over the queued layer") {
+        second->ApplyAnswer(false);
+        pending.Complete(true);
+        CHECK(monitor.ToldGuestHdr() == false);
+        second->ApplyAnswer(true);
+        CHECK(monitor.ToldGuestHdr() == true);
+        first.Close();
+        CHECK(monitor.ToldGuestHdr() == true);
+        second.reset();
+        CHECK_FALSE(monitor.ToldGuestHdr().has_value());
+    }
+    SECTION("the queued frame cannot keep a session alive") {
+        second.reset();
+        REQUIRE(pending.session.expired());
+        pending.Complete(true);
+        CHECK(monitor.ToldGuestHdr() == false);
+    }
+    SECTION("close wins even if the presenter already locked the weak reference") {
+        const auto held = pending.session.lock();
+        REQUIRE(held);
+        second->Close();
+        second.reset();
+        pending.Complete(true);
+        CHECK(monitor.ToldGuestHdr() == false);
+    }
+    SECTION("a refused handoff cannot leak into a later untagged present") {
+        pending.Complete(false);
+        pending.Complete(true);
+        CHECK(monitor.ToldGuestHdr() == false);
+    }
+}
+
+TEST_CASE("Presentation uses the layer mode before the session's first query", "[display_hdr]") {
+    Common::DisplayHdrMonitor monitor;
+    auto session = std::make_shared<Common::GuestHdrSession>(monitor);
+    Common::GuestHdrPresentation pending{session, true};
+    REQUIRE_FALSE(monitor.ToldGuestHdr().has_value());
+    pending.Complete(true);
+    CHECK(monitor.ToldGuestHdr() == true);
+}
+
+TEST_CASE("A suspended command list retains its HDR answer across another channel",
+          "[display_hdr]") {
+    Common::DisplayHdrMonitor monitor;
+    Common::GuestHdrSession session{monitor};
+    session.ApplyAnswer(false);
+    Tegra::CommandList suspended;
+    suspended.guest_hdr = monitor.ToldGuestHdr();
+    REQUIRE(monitor.SelectListHdr(suspended.guest_hdr));
+    monitor.RecordListHdr(suspended.guest_hdr);
+    session.ApplyAnswer(true);
+    REQUIRE(monitor.RecordedHdr() == false);
+    Tegra::CommandList other;
+    other.guest_hdr = monitor.ToldGuestHdr();
+    REQUIRE(monitor.SelectListHdr(other.guest_hdr));
+    monitor.RecordListHdr(other.guest_hdr);
+    REQUIRE(monitor.RecordedHdr() == true);
+    REQUIRE(monitor.SelectListHdr(suspended.guest_hdr));
+    monitor.RecordListHdr(suspended.guest_hdr);
+    CHECK(monitor.RecordedHdr() == false);
+    CHECK_FALSE(monitor.SelectListHdr(suspended.guest_hdr));
+    CHECK(monitor.ToldGuestHdr() == true);
+    monitor.SetToldGuestHdr(std::nullopt);
+    CHECK_FALSE(monitor.RecordedHdr().has_value());
+}
+
+TEST_CASE("Guest HDR status changes only on a new answer or guest", "[display_hdr]") {
+    Common::DisplayHdrMonitor monitor;
+    REQUIRE_FALSE(monitor.ToldGuestHdr().has_value());
+    monitor.SetToldGuestHdr(false);
+    monitor.SetPresentingHdr(true);
+    REQUIRE(monitor.ToldGuestHdr() == false);
+    monitor.SetToldGuestHdr(true);
+    monitor.SetPresentingHdr(false);
+    REQUIRE(monitor.ToldGuestHdr() == true);
+    monitor.SetToldGuestHdr(std::nullopt);
+    REQUIRE_FALSE(monitor.ToldGuestHdr().has_value());
+}
 
 TEST_CASE("HDR Auto follows the monitor's HDR state", "[display_hdr]") {
     const DisplayHdrInfo hdr{

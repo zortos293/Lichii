@@ -925,6 +925,7 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame, bool& submitted) {
         .id = host_vsync && swapchain.WaitsForDisplay() ? ++last_present_id : 0,
     };
     record.accepted = swapchain.Present(render_semaphore, record.id);
+    frame->guest_hdr.Complete(record.accepted);
 #ifdef EGLANTINE_STREAMLINE
     if (frame->frame_gen) {
         Streamline::FrameGenAfterPresent(frame->frame_gen_frame.index);

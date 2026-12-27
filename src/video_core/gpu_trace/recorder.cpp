@@ -113,6 +113,7 @@ PresentLayer ToLayer(const Tegra::FramebufferConfig& config) {
     layer.layer_stack_mask = config.layer_stack_mask;
     layer.color_space = static_cast<u32>(config.color_space);
     layer.linear_unit_luminance = config.linear_unit_luminance;
+    layer.layer_hdr = EncodeHdr(config.layer_hdr);
     return layer;
 }
 
@@ -217,13 +218,15 @@ void WriteSubmit(const Tegra::CommandList& list, s32 channel, Recorder& r) {
     }
     const std::span<const u32> words{reinterpret_cast<const u32*>(list.submitted_words.data()),
                                      list.submitted_words.size()};
+    static_assert(Tegra::MaxGateWords < (1u << 30));
+    const auto gate_count = static_cast<u32>(list.gate_values.size());
     const SubmitRecord header{channel,
                               static_cast<u32>(entries.size()),
                               static_cast<u32>(prefetch.size()),
                               static_cast<u32>(list.submitted_offsets.size()),
                               words.size(),
                               static_cast<u32>(list.deferred_entries.size()),
-                              static_cast<u32>(list.gate_values.size())};
+                              SubmitRecord::Pack(gate_count, list.guest_hdr)};
     std::vector<GateValueRecord> gates;
     gates.reserve(list.gate_values.size());
     for (const auto& gate : list.gate_values) {

@@ -444,6 +444,11 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
     }
 #endif
 
+    // VI2 submits a single opaque layer. Carry its answer only on the real display frame.
+    if (framebuffers.size() == 1) {
+        const auto& layer = framebuffers.front();
+        frame->guest_hdr = {layer.hdr_session, layer.layer_hdr.value_or(false)};
+    }
     const auto presenting = trace ? std::chrono::steady_clock::now()
                                   : std::chrono::steady_clock::time_point{};
     {
