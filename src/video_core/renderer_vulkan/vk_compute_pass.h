@@ -251,15 +251,21 @@ public:
 
     /// Encodes every layer of one level (`source` is its RGBA8 storage view) into `buffer`,
     /// `out_offset` bytes past `buffer_offset`; blocks are row-major, layer after layer.
+    /// A source of another size (source_width/height, 0 = width/height) is resampled bilinearly,
+    /// in linear light when it holds sRGB colour (srgb).
     void Encode(VkImageView source, u32 width, u32 height, u32 layers, bool bc3, VkBuffer buffer,
-                VkDeviceSize buffer_offset, VkDeviceSize buffer_size, VkDeviceSize out_offset);
+                VkDeviceSize buffer_offset, VkDeviceSize buffer_size, VkDeviceSize out_offset,
+                u32 source_width = 0, u32 source_height = 0, bool srgb = false);
 
     /// Batched version of Encode across all mip levels of one layer batch, binding the compute
-    /// pipeline once and recording a single command-buffer closure.
+    /// pipeline once and recording a single command-buffer closure. base_width and base_height
+    /// are the output's level 0; a non-zero source size is the sampled image's level 0, as in
+    /// Encode.
     void EncodeLevels(std::span<const vk::ImageView> level_views, u32 base_width, u32 base_height,
                       u32 levels, u32 layers, bool bc3, VkBuffer buffer, VkDeviceSize buffer_offset,
                       VkDeviceSize buffer_size, std::span<const u64> level_offsets,
-                      std::span<const u64> layer_bytes, u32 base_layer);
+                      std::span<const u64> layer_bytes, u32 base_layer, u32 source_width = 0,
+                      u32 source_height = 0, bool srgb = false);
 
 private:
     Scheduler& scheduler;
@@ -304,6 +310,8 @@ BcBlockPlan MakeBcBlockPlan(const VideoCommon::ImageInfo& info, u32 host_levels,
 /// still read it: the decode waits for that too. Becomes true once this records a command that uses
 /// it, also if this throws later. `flush`: submit and wait for the GPU afterwards, which the last
 /// group does (`map` carries this tick: a group reading it after a submit could find it freed).
+/// A nonzero `host_width`/`host_height` encodes each level resampled to that size from the decode at
+/// the guest size, in linear light with `srgb`; the block plan is the host size's then.
 void TranscodeAstcLayers(ASTCDecoderPass& decoder, BcEncoderPass& encoder,
                          const VideoCommon::ImageInfo& info, size_t guest_size_bytes,
                          const StagingBufferRef& map,
@@ -311,7 +319,8 @@ void TranscodeAstcLayers(ASTCDecoderPass& decoder, BcEncoderPass& encoder,
                          std::span<const vk::ImageView> level_views, u32 first_layer,
                          u32 layer_count, bool bc3, VkBuffer output, VkDeviceSize output_offset,
                          VkDeviceSize output_size, std::span<const u64> level_offsets,
-                         std::span<const u64> layer_bytes, bool& decode_in_use, bool flush);
+                         std::span<const u64> layer_bytes, bool& decode_in_use, bool flush,
+                         u32 host_width = 0, u32 host_height = 0, bool srgb = false);
 
 class BlockLinearUnswizzle2DPass final : public ComputePass {
 public:

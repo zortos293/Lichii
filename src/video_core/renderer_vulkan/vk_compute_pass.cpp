@@ -246,7 +246,10 @@ struct BcEncoderPushConstants {
     u32 width;
     u32 height;
     u32 bc3;
-    u32 out_offset; // in 8-byte units
+    u32 out_offset;    // in 8-byte units
+    u32 source_width;  // != width: resample the source level (RescalesUnevenBc)
+    u32 source_height;
+    u32 srgb; // the source holds sRGB colour (bc_encoder.comp)
 };
 
 struct AstcBcPushConstants {
@@ -1093,7 +1096,8 @@ BcEncoderPass::~BcEncoderPass() = default;
 
 void BcEncoderPass::Encode(VkImageView source, u32 width, u32 height, u32 layers, bool bc3,
                            VkBuffer buffer, VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
-                           VkDeviceSize out_offset) {
+                           VkDeviceSize out_offset, u32 source_width, u32 source_height,
+                           bool srgb) {
     scheduler.RequestOutsideRenderPassOperationContext();
     compute_pass_descriptor_queue.Acquire(scheduler, 2);
     compute_pass_descriptor_queue.AddImage(source);
@@ -1106,6 +1110,9 @@ void BcEncoderPass::Encode(VkImageView source, u32 width, u32 height, u32 layers
         .height = height,
         .bc3 = bc3 ? 1U : 0U,
         .out_offset = static_cast<u32>(out_offset / 8),
+        .source_width = source_width != 0 ? source_width : width,
+        .source_height = source_height != 0 ? source_height : height,
+        .srgb = srgb ? 1U : 0U,
     };
     const VkPipeline vk_pipeline = *pipeline;
     scheduler.Record([this, vk_pipeline, uniforms, layers, descriptor_data](vk::CommandBuffer cmdbuf) {
@@ -1123,16 +1130,22 @@ void BcEncoderPass::EncodeLevels(std::span<const vk::ImageView> level_views, u32
                                  u32 base_height, u32 levels, u32 layers, bool bc3,
                                  VkBuffer buffer, VkDeviceSize buffer_offset,
                                  VkDeviceSize buffer_size, std::span<const u64> level_offsets,
-                                 std::span<const u64> layer_bytes, u32 base_layer) {
+                                 std::span<const u64> layer_bytes, u32 base_layer,
+                                 u32 source_width, u32 source_height, bool srgb) {
     if (levels == 0) {
         return;
     }
+    // A level's source size: the output's unless the source is another size (Encode)
+    const auto source_size = [](u32 base, u32 level) {
+        return base != 0 ? (std::max)(base >> level, 1U) : 0U;
+    };
     constexpr u32 MaxBatchedLevels = 16;
     if (levels > MaxBatchedLevels) {
         for (u32 level = 0; level < levels; ++level) {
             Encode(*level_views[level], (std::max)(base_width >> level, 1U),
                    (std::max)(base_height >> level, 1U), layers, bc3, buffer, buffer_offset,
-                   buffer_size, level_offsets[level] + layer_bytes[level] * base_layer);
+                   buffer_size, level_offsets[level] + layer_bytes[level] * base_layer,
+                   source_size(source_width, level), source_size(source_height, level), srgb);
         }
         return;
     }
@@ -1152,6 +1165,9 @@ void BcEncoderPass::EncodeLevels(std::span<const vk::ImageView> level_views, u32
             .height = h,
             .bc3 = bc3 ? 1U : 0U,
             .out_offset = static_cast<u32>(out_offset / 8),
+            .source_width = source_width != 0 ? source_size(source_width, level) : w,
+            .source_height = source_height != 0 ? source_size(source_height, level) : h,
+            .srgb = srgb ? 1U : 0U,
         };
     }
     const DescriptorUpdateEntry* const base_data{compute_pass_descriptor_queue.UpdateData()};
@@ -1283,7 +1299,8 @@ void TranscodeAstcLayers(ASTCDecoderPass& decoder, BcEncoderPass& encoder,
                          std::span<const vk::ImageView> level_views, u32 first_layer,
                          u32 layer_count, bool bc3, VkBuffer output, VkDeviceSize output_offset,
                          VkDeviceSize output_size, std::span<const u64> level_offsets,
-                         std::span<const u64> layer_bytes, bool& decode_in_use, bool flush) {
+                         std::span<const u64> layer_bytes, bool& decode_in_use, bool flush,
+                         u32 host_width, u32 host_height, bool srgb) {
     const u32 levels = static_cast<u32>(level_offsets.size());
     ASSERT(level_views.size() >= levels);
     const u32 layers = static_cast<u32>(info.resources.layers);
@@ -1316,8 +1333,11 @@ void TranscodeAstcLayers(ASTCDecoderPass& decoder, BcEncoderPass& encoder,
                          group_map, swizzles);
     // The group's blocks start at the output buffer's start: the caller copies them out before
     // the next group writes there.
-    encoder.EncodeLevels(level_views, info.size.width, info.size.height, levels, layer_count, bc3,
-                         output, output_offset, output_size, level_offsets, layer_bytes, 0);
+    // Encoded at the host size, sampling the guest-size decode (RescaledBcInfo).
+    encoder.EncodeLevels(level_views, host_width != 0 ? host_width : info.size.width,
+                         host_height != 0 ? host_height : info.size.height, levels, layer_count,
+                         bc3, output, output_offset, output_size, level_offsets, layer_bytes, 0,
+                         info.size.width, info.size.height, srgb);
 }
 
 constexpr u32 BL3D_BINDING_INPUT_BUFFER  = 0;

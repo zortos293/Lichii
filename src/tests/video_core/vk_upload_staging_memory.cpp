@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -117,6 +118,17 @@ struct UploadMemoryTestAccess {
     }
     static u64 ImageBytes(Vulkan::TextureCache& cache, ImageId id) {
         return cache.ImageMemoryBytes(cache.slot_images[id]);
+    }
+    /// The view a draw samples through an entry of the texture pool at `pool`.
+    static void BindPool(Vulkan::TextureCache& cache, GPUVAddr pool, u32 limit) {
+        cache.channel_state->graphics_image_table.Refresh(pool, limit);
+    }
+    static ImageViewId Sample(Vulkan::TextureCache& cache, u32 index) {
+        return cache.VisitImageView(index, false);
+    }
+    static ImageId FindOrInsert(Vulkan::TextureCache& cache, const ImageInfo& info,
+                                GPUVAddr gpu_addr) {
+        return cache.FindOrInsertImage(info, gpu_addr, RelaxedOptions{});
     }
     static auto& Regs(Vulkan::TextureCache& cache) {
         return cache.maxwell3d->regs;
@@ -477,7 +489,7 @@ struct GuestTextures {
         system.Initialize();
         process = std::make_unique<Kernel::KProcess>(system.Kernel());
         auto& table = process->GetPageTable().GetImpl();
-        table.Resize(24, 12);
+        table.Resize((std::max<size_t>)(24, std::bit_width(CpuAddr + size)), 12);
         u8* const backing = physical.GetPointerFromRaw<u8>(0x10000);
         std::memcpy(backing, bytes.data(), bytes.size());
         for (u64 page = 0; page < size / 0x1000; ++page) {
@@ -1633,4 +1645,163 @@ TEST_CASE("Render targets keep the guest's size when a scaled copy gets no memor
         CHECK(std::memcmp(map.mapped_span.data(), expected.data(), expected.size()) == 0);
         h->runtime->FreeDeferredStagingBuffer(map);
     }
+}
+
+// AMD drivers sample uneven block mips wrong, so title 1's 1365x1365 arrays are kept as BC3 at
+// 1536x1536, where a texel fetch reads the wrong texel: such an array is made again at its size.
+TEST_CASE("An array kept at another size is at the guest's in the first frame after a texel fetch",
+          "[video_core][vulkan][upload_staging_memory][texel_size]") {
+    using Access = VideoCommon::UploadMemoryTestAccess;
+    using namespace Tegra::Texture;
+    // The fewest layers that take 256 MiB as RGBA8. Ten of them are decoded at a time.
+    constexpr u32 Size = 1365;
+    constexpr u32 Levels = 11;
+    constexpr u32 Layers = 28;
+    const auto array = std::make_unique<AstcArray>(
+        VideoCore::Surface::PixelFormat::ASTC_2D_4X4_UNORM, Size, Levels, Layers);
+    REQUIRE_FALSE(array->h.device->IsOptimalAstcSupported());
+
+    TICEntry tic{};
+    tic.address_low = static_cast<u32>(GuestTextures::GpuAddr);
+    tic.format.Assign(TextureFormat::ASTC_2D_4X4);
+    tic.r_type.Assign(ComponentType::UNORM);
+    tic.g_type.Assign(ComponentType::UNORM);
+    tic.b_type.Assign(ComponentType::UNORM);
+    tic.a_type.Assign(ComponentType::UNORM);
+    tic.x_source.Assign(SwizzleSource::R);
+    tic.y_source.Assign(SwizzleSource::G);
+    tic.z_source.Assign(SwizzleSource::B);
+    tic.w_source.Assign(SwizzleSource::A);
+    tic.texture_type.Assign(TextureType::Texture2DArray);
+    tic.header_version.Assign(TICHeaderVersion::BlockLinear);
+    tic.block_height.Assign(4);
+    tic.normalized_coords.Assign(1);
+    tic.width_minus_one.Assign(Size - 1);
+    tic.height_minus_1.Assign(Size - 1);
+    tic.depth_minus_1.Assign(Layers - 1);
+    tic.max_mip_level.Assign(Levels - 1);
+    tic.res_max_mip_level.Assign(Levels - 1);
+    const VideoCommon::ImageInfo info{tic};
+    REQUIRE(info.size == array->info.size);
+    REQUIRE(info.resources == array->info.resources);
+    REQUIRE(info.layer_stride == array->info.layer_stride);
+
+    // Asked before the cache uploads anything: the commands of an upload use its image, which a
+    // test that ends there would destroy first.
+    if (!Vulkan::Image(*array->h.runtime, info, 0x40000000, 0).IsRescaledBc()) {
+        SKIP("Only discrete AMD cards of 6 GiB or more keep it at another size");
+    }
+
+    // The texture pool comes after the array.
+    const size_t pool = Common::AlignUp(array->guest.size(), 0x10000);
+    std::vector<u8> bytes = array->guest;
+    bytes.resize(pool + sizeof(tic));
+    std::memcpy(bytes.data() + pool, &tic, sizeof(tic));
+    const auto guest = std::make_unique<GuestTextures>(array->h, bytes);
+    auto& cache = *guest->cache;
+    Access::BindPool(cache, GuestTextures::GpuAddr + pool, 0);
+
+    // The cache uploads it as it makes it.
+    static std::vector<u32> transcoded;
+    transcoded.clear();
+    array->h.runtime->before_transcode_group = [](u32 base) { transcoded.push_back(base); };
+    const VideoCommon::ImageId id = Access::FindOrInsert(cache, info, GuestTextures::GpuAddr);
+    array->h.runtime->before_transcode_group = nullptr;
+    REQUIRE(id);
+    REQUIRE(Access::Get(cache, id).IsRescaledBc());
+    // The last batch has eight layers.
+    CHECK(transcoded == std::vector<u32>{0, 10, 20});
+    const VideoCommon::ImageViewId view = Access::Sample(cache, 0);
+    REQUIRE(cache.GetImageView(view).image_id == id);
+    CHECK(False(Access::Get(cache, id).flags & VideoCommon::ImageFlagBits::CpuModified));
+
+    // The blocks are those of layers transcoded one at a time.
+    VideoCommon::ImageInfo host = info;
+    host.size = {1536, 1536, 1};
+    host.resources.levels = 8;
+    const Vulkan::BcBlockPlan plan = Vulkan::MakeBcBlockPlan(host, 8, 16, 0, Layers);
+    const std::vector<u8> batched = array->Download(Access::Get(cache, id), plan);
+    {
+        Vulkan::Image alone(*array->h.runtime, info, 0x40000000, 0);
+        REQUIRE(alone.IsRescaledBc());
+        array->Watch(alone);
+        array->Upload(alone, 4 << 20);
+        // Compared first: they are too large to print.
+        const bool same = array->Download(alone, plan) == batched;
+        CHECK(same);
+        CHECK(watch.copied_layers == std::vector<u32>(Layers, 1));
+        CHECK(watch.wrong == 0);
+        array->h.scheduler->Finish();
+        watch = {};
+    }
+
+    // The frame of the fetch goes on with what its draws have bound.
+    cache.NoteTexelSizeUse(cache.GetImageView(view));
+    CHECK(Access::Sample(cache, 0) == view);
+    CHECK(Access::Contains(cache, id));
+    cache.TickFrame();
+    CHECK_FALSE(Access::Contains(cache, id));
+
+    // The same descriptor, in the next frame's first draw.
+    const u64 uploads = Access::Uploads(cache);
+    const VideoCommon::ImageViewId next_view = Access::Sample(cache, 0);
+    REQUIRE(next_view != VideoCommon::NULL_IMAGE_VIEW_ID);
+    const VideoCommon::ImageId next = cache.GetImageView(next_view).image_id;
+    REQUIRE(next);
+    auto& image = Access::Get(cache, next);
+    CHECK_FALSE(image.IsRescaledBc());
+    CHECK(image.info.size == info.size);
+    CHECK(image.info.resources == info.resources);
+    CHECK(Access::Uploads(cache) == uploads + 1);
+    CHECK(False(image.flags & VideoCommon::ImageFlagBits::CpuModified));
+
+    // Every texel is its guest block's color.
+    std::vector<u8> astc(VideoCommon::CalculateUnswizzledSizeBytes(info));
+    const auto guest_copies = VideoCommon::UnswizzleImage(
+        *guest->memory, GuestTextures::GpuAddr, info, array->guest, astc);
+    REQUIRE(guest_copies.size() == Levels);
+    for (const s32 layer : {0, 9, 10, 27}) {
+        for (u32 level = 0; level < Levels; ++level) {
+            CAPTURE(layer, level);
+            const u32 side = Size >> level;
+            const size_t size = size_t{side} * side * 4;
+            const VideoCommon::BufferImageCopy copy{
+                .buffer_offset = 0,
+                .buffer_size = size,
+                .buffer_row_length = side,
+                .buffer_image_height = side,
+                .image_subresource = {.base_level = static_cast<s32>(level),
+                                      .base_layer = layer,
+                                      .num_layers = 1},
+                .image_offset = {0, 0, 0},
+                .image_extent = {side, side, 1},
+            };
+            auto map = array->h.runtime->DownloadStagingBuffer(size, true);
+            image.DownloadMemory(map.buffer, map.offset, std::span{&copy, 1});
+            array->h.scheduler->Finish();
+            const auto& blocks = guest_copies[level];
+            const size_t row = (blocks.buffer_row_length + 3) / 4;
+            const size_t rows = (blocks.buffer_image_height + 3) / 4;
+            size_t wrong = 0;
+            for (u32 y = 0; y < side; ++y) {
+                for (u32 x = 0; x < side; ++x) {
+                    const size_t block = (layer * rows + y / 4) * row + x / 4;
+                    const u8* const color = &astc[blocks.buffer_offset + block * 16 + 8];
+                    const u8* const texel = &map.mapped_span[(size_t{y} * side + x) * 4];
+                    for (u32 i = 0; i < 4; ++i) {
+                        // The high byte of each 16-bit channel, give or take the rounding.
+                        wrong += std::abs(int{texel[i]} - int{color[i * 2 + 1]}) > 1;
+                    }
+                }
+            }
+            CHECK(wrong == 0);
+            array->h.runtime->FreeDeferredStagingBuffer(map);
+        }
+    }
+
+    // It stays: a later fetch asks for nothing more.
+    cache.NoteTexelSizeUse(cache.GetImageView(next_view));
+    cache.TickFrame();
+    CHECK(Access::Sample(cache, 0) == next_view);
+    CHECK(Access::Contains(cache, next));
 }
