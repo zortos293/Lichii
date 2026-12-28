@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -91,8 +93,10 @@ struct Transcoder {
     };
     Recorded RecordIn(const VideoCommon::ImageInfo& info, std::span<const u8> guest, VkImage decode,
                       std::span<const Vulkan::vk::ImageView> views, u32 batch, bool bc3, u8 fill,
-                      bool decode_used) {
-        const u32 levels = static_cast<u32>(info.resources.levels);
+                      bool decode_used, const VideoCommon::ImageInfo* host = nullptr) {
+        // `host`: the shape the blocks are encoded at, when it is not the guest's.
+        const VideoCommon::ImageInfo& shape = host != nullptr ? *host : info;
+        const u32 levels = static_cast<u32>(shape.resources.levels);
         const u32 layers = static_cast<u32>(info.resources.layers);
         const u64 block_bytes = bc3 ? 16 : 8;
         Vulkan::StagingBufferRef map =
@@ -105,7 +109,7 @@ struct Transcoder {
             const u32 count = (std::min)(batch, layers - base);
             Group group{.base = base,
                         .count = count,
-                        .plan = Vulkan::MakeBcBlockPlan(info, levels, block_bytes, base, count),
+                        .plan = Vulkan::MakeBcBlockPlan(shape, levels, block_bytes, base, count),
                         .output = {}};
             group.output =
                 staging.Request(group.plan.total, Vulkan::MemoryUsage::Download, true);
@@ -114,7 +118,8 @@ struct Transcoder {
                                         decode, views, group.base, group.count, bc3,
                                         group.output.buffer, group.output.offset, group.plan.total,
                                         group.plan.level_offsets, group.plan.layer_bytes,
-                                        decode_used, base + group.count >= layers);
+                                        decode_used, base + group.count >= layers,
+                                        shape.size.width, shape.size.height);
             groups.push_back(std::move(group));
         }
         scheduler.Record([](Vulkan::vk::CommandBuffer cmdbuf) {
@@ -128,7 +133,7 @@ struct Transcoder {
                                    VK_PIPELINE_STAGE_HOST_BIT, 0, barrier);
         });
         staging.FreeDeferred(map);
-        return {.whole = Vulkan::MakeBcBlockPlan(info, levels, block_bytes, 0, layers),
+        return {.whole = Vulkan::MakeBcBlockPlan(shape, levels, block_bytes, 0, layers),
                 .groups = std::move(groups),
                 .fill = fill};
     }
@@ -151,12 +156,12 @@ struct Transcoder {
         return result;
     }
 
-    std::vector<u8> Run(const VideoCommon::ImageInfo& info, std::span<const u8> guest, u32 batch,
-                        bool bc3, u8 fill) {
-        const u32 levels = static_cast<u32>(info.resources.levels);
-        const u32 width = info.size.width;
-        const u32 height = info.size.height;
-        const Vulkan::vk::Image decode = allocator.CreateImage(VkImageCreateInfo{
+    struct Decode {
+        Vulkan::vk::Image image;
+        std::vector<Vulkan::vk::ImageView> views;
+    };
+    Decode MakeDecode(u32 width, u32 height, u32 levels, u32 layers) {
+        Vulkan::vk::Image decode = allocator.CreateImage(VkImageCreateInfo{
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             .pNext = nullptr,
             .flags = 0,
@@ -164,7 +169,7 @@ struct Transcoder {
             .format = VK_FORMAT_R8G8B8A8_UNORM,
             .extent = {width, height, 1},
             .mipLevels = levels,
-            .arrayLayers = batch,
+            .arrayLayers = layers,
             .samples = VK_SAMPLE_COUNT_1_BIT,
             .tiling = VK_IMAGE_TILING_OPTIMAL,
             .usage = VK_IMAGE_USAGE_STORAGE_BIT,
@@ -192,7 +197,15 @@ struct Transcoder {
                 },
             }));
         }
-        Recorded recorded = RecordIn(info, guest, *decode, views, batch, bc3, fill, false);
+        return {.image = std::move(decode), .views = std::move(views)};
+    }
+
+    std::vector<u8> Run(const VideoCommon::ImageInfo& info, std::span<const u8> guest, u32 batch,
+                        bool bc3, u8 fill, const VideoCommon::ImageInfo* host = nullptr) {
+        const Decode decode = MakeDecode(info.size.width, info.size.height,
+                                         static_cast<u32>(info.resources.levels), batch);
+        Recorded recorded = RecordIn(info, guest, *decode.image, decode.views, batch, bc3, fill,
+                                     false, host);
         scheduler.Finish();
         return Read(recorded);
     }
@@ -397,6 +410,90 @@ TEST_CASE("ASTC to BCn: a decode group's block layout is a slice of the whole ar
                 }
             }
             CHECK(covered == layers);
+        }
+    }
+}
+
+// AMD drivers sample uneven block mips wrong, so a 1365x1365 array is encoded at 1536x1536 from a
+// decode at the guest's size. Neither the batches nor a last one with fewer layers may change it.
+TEST_CASE("ASTC to BCn: a 1365 array encoded at 1536 is the same with a short last batch",
+          "[astc_bcn_batches]") {
+    TestDevice test;
+    Transcoder transcoder(*test.device);
+
+    const auto make_info = [](u32 size, s32 levels, s32 layers) {
+        VideoCommon::ImageInfo info;
+        info.format = VideoCore::Surface::PixelFormat::ASTC_2D_4X4_UNORM;
+        info.type = VideoCommon::ImageType::e2D;
+        info.size = {size, size, 1};
+        info.block = {0, 4, 0};
+        info.resources.levels = levels;
+        info.resources.layers = layers;
+        info.layer_stride = VideoCommon::CalculateLayerStride(info);
+        info.maybe_unaligned_layer_stride = VideoCommon::CalculateLayerSize(info);
+        return info;
+    };
+    constexpr u32 Layers = 3;
+    const VideoCommon::ImageInfo info = make_info(1365, 11, Layers);
+    const VideoCommon::ImageInfo host = make_info(1536, 8, Layers);
+    const std::vector<u8> guest = GuestAstc(VideoCommon::CalculateGuestSizeInBytes(info));
+
+    // One colour a layer: resampling keeps it, unless texels past the guest's size get in.
+    constexpr std::array<u8, Layers> reds{40, 120, 220};
+    std::vector<u8> solid(guest.size());
+    for (size_t i = 0; i < solid.size(); ++i) {
+        constexpr std::array<u8, 8> void_extent{0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+        const size_t byte = i % 16;
+        const size_t layer = (std::min)(i / info.layer_stride, size_t{Layers - 1});
+        solid[i] = byte < 8 ? void_extent[byte] : byte < 10 ? reds[layer] : 0xFF;
+    }
+    // As the texture cache's: larger than the guest's size, and holding another texture.
+    const Transcoder::Decode scratch = transcoder.MakeDecode(1536, 1536, 11, 2);
+    const VideoCommon::ImageInfo larger = make_info(1536, 11, 2);
+    const std::vector<u8> larger_guest = GuestAstc(VideoCommon::CalculateGuestSizeInBytes(larger));
+    bool scratch_used = false;
+
+    for (const bool bc3 : {false, true}) {
+        INFO("bc3 " << bc3);
+        const std::vector<u8> whole = transcoder.Run(info, guest, Layers, bc3, 0xCD, &host);
+        // Different fills: a byte the encoder skipped differs between the two runs.
+        CHECK(transcoder.Run(info, guest, Layers, bc3, 0x5A, &host) == whole);
+        CHECK(transcoder.Run(info, guest, 2, bc3, 0x5A, &host) == whole);
+        CHECK(transcoder.Run(info, guest, 1, bc3, 0x5A, &host) == whole);
+
+        auto recorded_larger = transcoder.RecordIn(larger, larger_guest, *scratch.image,
+                                                   scratch.views, 2, bc3, 0x5A, scratch_used);
+        scratch_used = true;
+        auto recorded = transcoder.RecordIn(info, guest, *scratch.image, scratch.views, 2, bc3,
+                                            0x5A, true, &host);
+        auto recorded_solid = transcoder.RecordIn(info, solid, *scratch.image, scratch.views, 2,
+                                                  bc3, 0x5A, true, &host);
+        transcoder.scheduler.Finish();
+        static_cast<void>(transcoder.Read(recorded_larger));
+        CHECK(transcoder.Read(recorded) == whole);
+
+        const size_t block_bytes = bc3 ? 16 : 8;
+        const Vulkan::BcBlockPlan plan = recorded_solid.whole;
+        const std::vector<u8> blocks = transcoder.Read(recorded_solid);
+        REQUIRE(plan.level_offsets.size() == 8);
+        for (size_t level = 0; level < plan.level_offsets.size(); ++level) {
+            const u32 side = Common::DivCeil(1536U >> level, 4U);
+            REQUIRE(plan.layer_bytes[level] == side * side * block_bytes);
+            for (u32 layer = 0; layer < Layers; ++layer) {
+                CAPTURE(level, layer);
+                const u8* const first =
+                    blocks.data() + plan.level_offsets[level] + layer * plan.layer_bytes[level];
+                // The first colour endpoint, RGB565.
+                u16 endpoint;
+                std::memcpy(&endpoint, first + block_bytes - 8, sizeof(endpoint));
+                const int red = (endpoint >> 11) * 255 / 31;
+                CHECK(std::abs(red - int{reds[layer]}) <= 8);
+                bool same = true;
+                for (u64 at = 0; at < plan.layer_bytes[level]; at += block_bytes) {
+                    same &= std::memcmp(first, first + at, block_bytes) == 0;
+                }
+                CHECK(same);
+            }
         }
     }
 }
