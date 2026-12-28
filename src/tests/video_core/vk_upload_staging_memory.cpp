@@ -1686,6 +1686,12 @@ TEST_CASE("An array kept at another size is at the guest's in the first frame af
     REQUIRE(info.resources == array->info.resources);
     REQUIRE(info.layer_stride == array->info.layer_stride);
 
+    // Asked before the cache uploads anything: the commands of an upload use its image, which a
+    // test that ends there would destroy first.
+    if (!Vulkan::Image(*array->h.runtime, info, 0x40000000, 0).IsRescaledBc()) {
+        SKIP("Only discrete AMD cards of 6 GiB or more keep it at another size");
+    }
+
     // The texture pool comes after the array.
     const size_t pool = Common::AlignUp(array->guest.size(), 0x10000);
     std::vector<u8> bytes = array->guest;
@@ -1702,9 +1708,7 @@ TEST_CASE("An array kept at another size is at the guest's in the first frame af
     const VideoCommon::ImageId id = Access::FindOrInsert(cache, info, GuestTextures::GpuAddr);
     array->h.runtime->before_transcode_group = nullptr;
     REQUIRE(id);
-    if (!Access::Get(cache, id).IsRescaledBc()) {
-        SKIP("Only discrete AMD cards of 6 GiB or more keep it at another size");
-    }
+    REQUIRE(Access::Get(cache, id).IsRescaledBc());
     // The last batch has eight layers.
     CHECK(transcoded == std::vector<u32>{0, 10, 20});
     const VideoCommon::ImageViewId view = Access::Sample(cache, 0);
