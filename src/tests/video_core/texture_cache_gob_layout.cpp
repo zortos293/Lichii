@@ -316,10 +316,14 @@ struct TestImage : VideoCommon::ImageBase {
     s32 SparseTailLevel() const {
         return info.resources.levels;
     }
+    u32 scale_up_calls{0};
+    u32 scale_down_calls{0};
     bool ScaleUp(bool = false) {
+        ++scale_up_calls;
         return false;
     }
     bool ScaleDown(bool = false) {
+        ++scale_down_calls;
         return false;
     }
     bool CanPackDepthStencil() const noexcept {
@@ -636,6 +640,20 @@ struct TextureCacheTestAccess {
         cache.render_targets.depth_buffer_id = depth;
         cache.maxwell3d->dirty.flags[Dirty::RenderTargets] = false;
         cache.UpdateRenderTargets(true, 1);
+    }
+    template <class C>
+    static bool RescaleBound(C& cache, const std::array<ImageViewId, NUM_RT>& colors,
+                             ImageViewId depth) {
+        cache.render_targets.color_buffer_ids = colors;
+        cache.render_targets.depth_buffer_id = depth;
+        auto& flags = cache.maxwell3d->dirty.flags;
+        flags[Dirty::RenderTargets] = false;
+        flags[Dirty::RenderTargetControl] = false;
+        flags[Dirty::ZetaBuffer] = false;
+        for (size_t i = 0; i < NUM_RT; ++i) {
+            flags[Dirty::ColorBuffer0 + i] = false;
+        }
+        return cache.RescaleRenderTargets();
     }
     template <class C>
     static void QueueDownload(C& cache, ImageId id) {
@@ -3885,5 +3903,93 @@ TEST_CASE("TextureCache DmaImageId rejects non-packable Vulkan depth-stencil dow
             REQUIRE(Access::IsDmaDownloaded(*f.cache, id));
             CHECK(Access::CallDmaImageId(*f.cache, op, copy, buf, false) == id);
         }
+    }
+}
+
+TEST_CASE("Square depth-only pass stays unscaled only when upscaling",
+          "[video_core][texture_cache][square_depth_rescale]") {
+    Fixture f;
+    const auto saved_setup = Settings::values.resolution_setup.GetValue();
+    const auto saved_info = Settings::values.resolution_info;
+    SCOPE_EXIT {
+        Settings::values.resolution_setup.SetValue(saved_setup);
+        Settings::values.resolution_info = saved_info;
+    };
+
+    const auto set_scale = [](Settings::ResolutionSetup setup) {
+        Settings::values.resolution_setup.SetValue(setup);
+        Settings::values.UpdateRescalingInfo(0);
+    };
+
+    const auto make_depth_info = [](u32 width, u32 height) {
+        VideoCommon::ImageInfo info{};
+        info.type = VideoCommon::ImageType::e2D;
+        info.format = VideoCore::Surface::PixelFormat::D32_FLOAT;
+        info.size = {width, height, 1};
+        info.resources = {1, 1};
+        info.block = {0, 0, 0};
+        info.num_samples = 1;
+        info.rescaleable = true;
+        info.downscaleable = true;
+        return info;
+    };
+
+    const auto make_color_info = [](u32 width, u32 height) {
+        VideoCommon::ImageInfo info = MakeInfo();
+        info.size = {width, height, 1};
+        info.rescaleable = true;
+        info.downscaleable = true;
+        return info;
+    };
+
+    const std::array<VideoCommon::ImageViewId, VideoCommon::NUM_RT> no_colors{};
+
+    // Square shadow map (depth-only): at 0.5x downscaling it must still scale (save depth memory).
+    {
+        set_scale(Settings::ResolutionSetup::Res1_2X);
+        REQUIRE(Settings::values.resolution_info.downscale);
+        REQUIRE(Settings::values.resolution_info.up_factor == 0.5f);
+
+        const auto depth_id = Access::Insert(*f.cache, make_depth_info(2048, 2048), 0x100000, 0x100000);
+        const auto depth_view = Access::View(*f.cache, depth_id);
+        CHECK(Access::RescaleBound(*f.cache, no_colors, depth_view));
+        CHECK(Access::Image(*f.cache, depth_id).scale_up_calls == 1);
+        CHECK(Access::Image(*f.cache, depth_id).scale_down_calls == 0);
+    }
+
+    // Square shadow map (depth-only): at 2x upscaling it must stay unscaled (avoids sun-map seam).
+    {
+        set_scale(Settings::ResolutionSetup::Res2X);
+        REQUIRE_FALSE(Settings::values.resolution_info.downscale);
+        REQUIRE(Settings::values.resolution_info.up_factor == 2.0f);
+
+        const auto depth_id = Access::Insert(*f.cache, make_depth_info(2048, 2048), 0x2000000, 0x2000000);
+        const auto depth_view = Access::View(*f.cache, depth_id);
+        CHECK_FALSE(Access::RescaleBound(*f.cache, no_colors, depth_view));
+        CHECK(Access::Image(*f.cache, depth_id).scale_up_calls == 0);
+        CHECK(Access::Image(*f.cache, depth_id).scale_down_calls == 1);
+    }
+
+    // Non-square depth-only pass (full-screen depth prepass): at 2x it still scales.
+    {
+        set_scale(Settings::ResolutionSetup::Res2X);
+        const auto depth_id = Access::Insert(*f.cache, make_depth_info(1280, 720), 0x4000000, 0x4000000);
+        const auto depth_view = Access::View(*f.cache, depth_id);
+        CHECK(Access::RescaleBound(*f.cache, no_colors, depth_view));
+        CHECK(Access::Image(*f.cache, depth_id).scale_up_calls == 1);
+        CHECK(Access::Image(*f.cache, depth_id).scale_down_calls == 0);
+    }
+
+    // Square depth target paired with a color target: at 2x it still scales.
+    {
+        set_scale(Settings::ResolutionSetup::Res2X);
+        const auto depth_id = Access::Insert(*f.cache, make_depth_info(1024, 1024), 0x6000000, 0x6000000);
+        const auto color_id = Access::Insert(*f.cache, make_color_info(1024, 1024), 0x7000000, 0x7000000);
+        std::array<VideoCommon::ImageViewId, VideoCommon::NUM_RT> colors{};
+        colors[0] = Access::View(*f.cache, color_id);
+        const auto depth_view = Access::View(*f.cache, depth_id);
+        CHECK(Access::RescaleBound(*f.cache, colors, depth_view));
+        CHECK(Access::Image(*f.cache, depth_id).scale_up_calls == 1);
+        CHECK(Access::Image(*f.cache, depth_id).scale_down_calls == 0);
     }
 }
