@@ -43,6 +43,7 @@
 #include "core/core.h"
 #include "core/internal_network/network_interface.h"
 #include "frontend_common/profile_import.h"
+#include "frontend_common/settings_transfer.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "input_common/drivers/keyboard.h"
@@ -1190,6 +1191,57 @@ private slots:
         QVERIFY(search->text().isEmpty());
         QVERIFY(invalidation->isVisible() && shader->isVisible());
         QVERIFY(!presentation->isVisible());
+    }
+
+    void SettingsTransferSavesAndProfileReload() {
+        using Common::FS::EdenPath;
+        using FrontendCommon::SettingsTransfer::TransferLock;
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const std::filesystem::path root{temp.path().toStdU16String()};
+        const auto eden = Common::FS::GetEdenPath(EdenPath::EdenDir);
+        const auto config_dir = Common::FS::GetEdenPath(EdenPath::ConfigDir);
+        QVERIFY(std::filesystem::create_directories(root / "eden"));
+        QVERIFY(std::filesystem::create_directories(root / "config" / "input"));
+        SCOPE_EXIT {
+            std::filesystem::create_directories(eden);
+            std::filesystem::create_directories(config_dir);
+            Common::FS::SetEdenPath(EdenPath::EdenDir, eden);
+            Common::FS::SetEdenPath(EdenPath::ConfigDir, config_dir);
+        };
+        Common::FS::SetEdenPath(EdenPath::EdenDir, root / "eden");
+        Common::FS::SetEdenPath(EdenPath::ConfigDir, root / "config");
+        Common::FS::ProfileMigration::MarkFresh(FrontendCommon::ProfileImportStateDirectory());
+        for (const auto purpose : {TransferLock::Purpose::Startup, TransferLock::Purpose::Transfer}) {
+            const TransferLock owner{purpose};
+            QVERIFY(owner.Exclusive());
+            QtConfig config;
+            QVERIFY(config.TrySaveAllValues());
+            QVERIFY(std::filesystem::is_regular_file(root / "config" / "qt-config.ini"));
+        }
+
+        auto& player = Settings::values.players.GetValue()[0];
+        const auto previous = player;
+        SCOPE_EXIT {
+            player = previous;
+        };
+        const auto path = root / "config" / "input" / "pad.ini";
+        QFile file{QString::fromStdU16String(path.u16string())};
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QVERIFY(file.write("[Extra]\nkeep=1\n") > 0);
+        file.close();
+        InputProfiles profiles;
+        QVERIFY(file.remove());
+        QVERIFY(std::filesystem::create_directory(path));
+        player.buttons[0] = "unchanged";
+        QVERIFY(!profiles.LoadProfile("pad", 0));
+        QCOMPARE(player.buttons[0], std::string{"unchanged"});
+
+        // The original cached profile, including unrelated keys, must still be usable.
+        QVERIFY(std::filesystem::remove(path));
+        QVERIFY(profiles.SaveProfile("pad", 0));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QVERIFY(file.readAll().contains("keep=1"));
     }
 
     void BlockGameNetworkPersistence() {

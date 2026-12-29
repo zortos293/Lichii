@@ -409,7 +409,7 @@ bool SettingsTransferDialog::AskImport(QWidget* parent, const ST::Manifest& sour
         widgets.push_back(new RowList(dialog, DroppedRows(plan), 3));
     }
     QString footer = tr("Lichii keeps a copy of your current settings: Tools \u203a Undo Settings "
-                        "Import puts them back.");
+                        "Import or Reset puts them back.");
     if (!plan.moved.empty()) {
         footer.prepend(tr("Folders inside the other install's Lichii folders use this install's "
                           "instead. "));
@@ -431,35 +431,73 @@ void SettingsTransferDialog::ShowImported(QWidget* parent, const ST::ImportPlan&
         widgets.push_back(new RowList(dialog, DroppedRows(plan), 3));
     }
     widgets.push_back(Text(tr("A few settings, such as the language, apply the next time Lichii "
-                              "starts. To go back, use Tools \u203a Undo Settings Import."),
+                              "starts. To go back, use Tools \u203a Undo Settings Import or "
+                              "Reset."),
                            12, Spotlight::Color::TextSecondary()));
     Show(dialog, u"check-circle", Spotlight::Color::Success(),
          tr("Lichii now uses the imported settings."), widgets,
          new QDialogButtonBox(QDialogButtonBox::Ok));
 }
 
-void SettingsTransferDialog::ShowImportFailed(QWidget* parent) {
-    QMessageBox::warning(parent, tr("Import settings"),
-                         tr("The settings could not be imported: a current settings file can't be "
-                            "copied, or the new ones can't be written. Your settings are as they "
-                            "were; the log has the details."));
+void SettingsTransferDialog::ShowImportFailed(QWidget* parent, bool rollback_failed) {
+    QMessageBox::warning(
+        parent, tr("Import settings"),
+        rollback_failed ? tr("Import failed and some changes could not be reversed. "
+                             "The backup is still available. See the log for details.")
+                        : tr("Import failed. Check for another instance or files that cannot "
+                             "be read or written. See the log for details."));
+}
+
+bool SettingsTransferDialog::AskResetWithoutCopy(QWidget* parent) {
+    QString text =
+        tr("Lichii could not keep a copy of your current settings; the log has the details. "
+           "Reset them all the same? You can't undo that.");
+    if (ST::HasBackup()) {
+        // An earlier copy is kept, and Undo keeps offering it.
+        text += QStringLiteral("\n\n") +
+                tr("The copy from an earlier import or reset stays: Tools \u203a Undo Settings "
+                   "Import or Reset would put those older settings back, not the ones you have "
+                   "now.");
+    }
+    return QMessageBox::warning(parent, tr("Reset all settings?"), text,
+                                QMessageBox::Yes | QMessageBox::Cancel,
+                                QMessageBox::Cancel) == QMessageBox::Yes;
 }
 
 bool SettingsTransferDialog::AskUndo(QWidget* parent) {
     return QMessageBox::question(
-               parent, tr("Undo settings import"),
-               tr("Put back the settings you had before the last import? Changes made since "
-                  "the import are lost."),
+               parent, tr("Undo settings import or reset"),
+               tr("Put back the settings from the last copy Lichii kept before an import or "
+                  "reset? Changes made since then are lost. Per-game settings and input "
+                  "profiles created since then are deleted."),
                QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Yes) == QMessageBox::Yes;
 }
 
-void SettingsTransferDialog::ShowUndone(QWidget* parent, bool restored) {
-    if (restored) {
-        QMessageBox::information(parent, tr("Undo settings import"),
-                                 tr("Your settings from before the import are back."));
-    } else {
-        QMessageBox::warning(parent, tr("Undo settings import"),
-                             tr("The previous settings could not be put back; the log has the "
-                                "details."));
+void SettingsTransferDialog::ShowUndone(QWidget* parent, ST::RestoreResult result) {
+    const auto title = tr("Undo settings import or reset");
+    switch (result) {
+    case ST::RestoreResult::Restored:
+        QMessageBox::information(parent, title, tr("Your previous settings are back."));
+        break;
+    case ST::RestoreResult::RetirementFailed:
+        QMessageBox::warning(parent, title,
+                             tr("Your settings were restored, but the backup is still active. "
+                                "Using Undo again will replace later changes with the same copy."));
+        break;
+    case ST::RestoreResult::CleanupFailed:
+        QMessageBox::warning(parent, title,
+                             tr("Undo could not remove all the new settings files. Your changes "
+                                "from before Undo are back. The backup is still available."));
+        break;
+    case ST::RestoreResult::RollbackFailed:
+        QMessageBox::warning(parent, title,
+                             tr("Undo stopped and could not reverse every change. Some settings "
+                                "may have changed. The backup is still available."));
+        break;
+    case ST::RestoreResult::Failed:
+        QMessageBox::warning(parent, title,
+                             tr("The previous settings could not be restored. "
+                                "See the log for details."));
+        break;
     }
 }

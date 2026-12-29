@@ -59,7 +59,7 @@ QtConfig::QtConfig(const std::string& config_name, const ConfigType config_type)
 }
 
 QtConfig::~QtConfig() {
-    if (global) {
+    if (global && save_on_destroy) {
         QtConfig::SaveAllValues();
     }
 }
@@ -71,8 +71,22 @@ void QtConfig::ReloadAllValues() {
 }
 
 void QtConfig::SaveAllValues() {
+    if (!TrySaveAllValues()) {
+        LOG_ERROR(Config, "Could not persist the configuration to {}", GetConfigFilePath());
+    }
+}
+
+bool QtConfig::TrySaveAllValues(std::string* saved) {
     SaveValues();
-    SaveQtValues();
+    // Both saves write every value set so far, so the second one's file is the complete one.
+    if (!SaveQtValues()) {
+        return false;
+    }
+    if (saved) {
+        saved->clear();
+        return config->Save(*saved, false) >= 0;
+    }
+    return true;
 }
 
 bool QtConfig::IsAutoGraphicsPreset() {
@@ -443,7 +457,7 @@ void QtConfig::ReadMultiplayerValues() {
     EndGroup();
 }
 
-void QtConfig::SaveQtValues() {
+bool QtConfig::SaveQtValues() {
     if (global) {
         LOG_DEBUG(Config, "Saving global Qt configuration values");
         SaveUIValues();
@@ -452,7 +466,7 @@ void QtConfig::SaveQtValues() {
     }
     SaveQtControlValues();
 
-    WriteToIni();
+    return WriteToIni();
 }
 
 void QtConfig::SaveQtPlayerValues(const std::size_t player_index) {
@@ -691,7 +705,7 @@ void QtConfig::ReadQtControlPlayerValues(std::size_t player_index) {
     EndGroup();
 }
 
-void QtConfig::SaveQtControlPlayerValues(std::size_t player_index) {
+bool QtConfig::SaveQtControlPlayerValues(std::size_t player_index) {
     BeginGroup(Settings::TranslateCategory(Settings::Category::Controls));
 
     LOG_DEBUG(Config, "Saving players control configuration values");
@@ -700,5 +714,5 @@ void QtConfig::SaveQtControlPlayerValues(std::size_t player_index) {
 
     EndGroup();
 
-    WriteToIni();
+    return WriteToIni();
 }

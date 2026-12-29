@@ -2,14 +2,17 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <map>
 #include <random>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <system_error>
 #include <type_traits>
 #include <vector>
@@ -24,6 +27,7 @@
 #include "common/settings.h"
 #include "frontend_common/config.h"
 #include "frontend_common/recommended_settings.h"
+#include "frontend_common/settings_transfer.h"
 #include "tests/common/restore_eden_path.h"
 #include "tests/common/test_log.h"
 
@@ -44,7 +48,14 @@ public:
 
     using Config::Reload;
     using Config::SaveValues;
+    using Config::WriteToIni;
     using Config::ReadScreenshotValues;
+
+    void ReadProfilePlayer(std::size_t index) {
+        BeginGroup(Settings::TranslateCategory(Settings::Category::Controls));
+        ReadPlayerValues(index);
+        EndGroup();
+    }
 
 private:
     void ReloadAllValues() override {}
@@ -102,6 +113,94 @@ public:
     const std::filesystem::path original;
     const std::filesystem::path path;
 };
+
+TEST_CASE("Only the transfer owner can save the global config during startup or reset",
+          "[config][settings_transfer]") {
+    const ConfigDirectory directory;
+    FileConfig global_config{std::string{"qt-config"}};
+    FileConfig game_config{std::string{"game"}, Config::ConfigType::PerGameConfig};
+    {
+        const FrontendCommon::SettingsTransfer::TransferLock owner;
+        REQUIRE(owner.Exclusive());
+        CHECK(global_config.WriteToIni());
+        CHECK_FALSE(game_config.WriteToIni());
+        const bool other_saved = std::async(std::launch::async, [&] {
+            return global_config.WriteToIni();
+        }).get();
+        CHECK_FALSE(other_saved);
+    }
+    CHECK(global_config.WriteToIni());
+    CHECK(game_config.WriteToIni());
+}
+
+TEST_CASE("A transfer excludes creation of missing settings by non-owners",
+          "[config][settings_transfer]") {
+    using FrontendCommon::SettingsTransfer::TransferLock;
+    const ConfigDirectory directory;
+    const auto game = directory.path / "custom" / "game.ini";
+    const auto global = directory.path / "qt-config.ini";
+    {
+        const TransferLock owner;
+        REQUIRE(owner.Exclusive());
+        FileConfig blocked{std::string{"game"}, Config::ConfigType::PerGameConfig};
+        CHECK_FALSE(std::filesystem::exists(game));
+        std::async(std::launch::async, [] {
+            FileConfig other{std::string{"qt-config"}};
+        }).get();
+        CHECK_FALSE(std::filesystem::exists(global));
+        FileConfig permitted{std::string{"qt-config"}};
+        CHECK(std::filesystem::is_regular_file(global));
+    }
+    FileConfig retry{std::string{"game"}, Config::ConfigType::PerGameConfig};
+    CHECK(std::filesystem::is_regular_file(game));
+}
+
+TEST_CASE("A pending Undo journal blocks subsequent global saves", "[config][settings_transfer]") {
+    const ConfigDirectory directory;
+    FileConfig global_config{std::string{"qt-config"}};
+    REQUIRE(global_config.WriteToIni());
+    directory.Write("settings_undo_backup/copy_complete", "reset");
+    directory.Write("settings_undo_backup/undo_in_progress/copy_complete", "reset");
+    CHECK_FALSE(global_config.WriteToIni());
+    std::filesystem::remove(directory.path / "settings_undo_backup/undo_in_progress/copy_complete");
+    CHECK(global_config.WriteToIni());
+}
+
+TEST_CASE("Startup and ordinary saves can wait through a short competing write",
+          "[config][settings_transfer]") {
+    using FrontendCommon::SettingsTransfer::TransferLock;
+    using Purpose = TransferLock::Purpose;
+    const ConfigDirectory directory;
+    for (const auto first : {Purpose::Save, Purpose::Startup}) {
+        std::promise<bool> acquired;
+        auto ready = acquired.get_future();
+        auto competing = std::async(std::launch::async, [&] {
+            const TransferLock held{first};
+            acquired.set_value(static_cast<bool>(held));
+            std::this_thread::sleep_for(std::chrono::milliseconds{100});
+        });
+        REQUIRE(ready.get());
+        const TransferLock next{first == Purpose::Save ? Purpose::Startup : Purpose::Save};
+        CHECK(static_cast<bool>(next));
+        competing.get();
+    }
+}
+
+TEST_CASE("A custom global path works before the default config directory exists",
+          "[config][settings_transfer]") {
+    const ConfigDirectory directory;
+    const auto custom = directory.path / "custom.ini";
+    const auto standard = directory.path / "default";
+    REQUIRE(std::filesystem::create_directory(standard));
+    Common::FS::SetEdenPath(Common::FS::EdenPath::ConfigDir, standard);
+    REQUIRE(std::filesystem::remove(standard));
+    {
+        FileConfig config{std::make_optional(Common::FS::PathToUTF8String(custom))};
+        CHECK(config.WriteToIni());
+    }
+    CHECK(std::filesystem::exists(standard / "settings_undo.lock"));
+    CHECK(std::filesystem::remove(custom));
+}
 
 void CheckFreshProfile() {
     const auto& values = Settings::values;
@@ -348,6 +447,49 @@ TEST_CASE("Missing per-game and input profiles are not seeded", "[config]") {
     CheckFreshProfile();
 }
 
+TEST_CASE("A failed initial save leaves the input profile name available",
+          "[config][settings_transfer]") {
+    const ConfigDirectory directory;
+    const auto file = directory.path / "input" / "controller.ini";
+    {
+        FileConfig profile{std::string{"controller"}, Config::ConfigType::InputProfile};
+        const FrontendCommon::SettingsTransfer::TransferLock owner;
+        REQUIRE(owner.Exclusive());
+        CHECK_FALSE(profile.WriteToIni());
+    }
+    CHECK_FALSE(std::filesystem::exists(file));
+    FileConfig retry{std::string{"controller"}, Config::ConfigType::InputProfile};
+    REQUIRE(retry.WriteToIni());
+    CHECK(std::filesystem::is_regular_file(file));
+}
+
+TEST_CASE("Opening an input profile applies its controller type only to the requested player",
+          "[config][settings_transfer]") {
+    const ConfigDirectory directory;
+    using Settings::ControllerType;
+    auto& players = Settings::values.players;
+    const bool was_global = players.UsingGlobal();
+    const bool configuring_global = Settings::IsConfiguringGlobal();
+    const auto previous = players.GetValue(true);
+    SCOPE_EXIT {
+        players.GetValue(true) = previous;
+        players.SetGlobal(was_global);
+        Settings::SetConfiguringGlobal(configuring_global);
+    };
+    Settings::SetConfiguringGlobal(true);
+    players.SetGlobal(true);
+    auto& current = players.GetValue();
+    current[0].controller_type = ControllerType::ProController;
+    current[1].controller_type = ControllerType::ProController;
+    directory.Write("input/left.ini", fmt::format("[Controls]\ntype\\default=false\ntype={}\n",
+                                                  static_cast<int>(ControllerType::LeftJoycon)));
+    FileConfig profile{std::string{"left"}, Config::ConfigType::InputProfile, true};
+    REQUIRE(current[1].controller_type == ControllerType::ProController);
+    profile.ReadProfilePlayer(0);
+    CHECK(current[0].controller_type == ControllerType::LeftJoycon);
+    CHECK(current[1].controller_type == ControllerType::ProController);
+}
+
 TEST_CASE("Input profiles with non-ASCII names keep their name on disk", "[config]") {
     ConfigDirectory directory;
     const std::string name = "Handger\xC3\xA4t";
@@ -356,6 +498,7 @@ TEST_CASE("Input profiles with non-ASCII names keep their name on disk", "[confi
         FileConfig input{name, Config::ConfigType::InputProfile};
         CHECK(input.GetConfigFilePath() ==
               Common::FS::PathToUTF8String(directory.path / "input" / file_name));
+        REQUIRE(input.WriteToIni());
     }
     CHECK(std::filesystem::exists(directory.path / "input" / file_name));
 
@@ -464,10 +607,15 @@ TEST_CASE("A config save keeps a read-only config", "[config]") {
 
 TEST_CASE("A dangling config symlink is not a new user", "[config]") {
     ConfigDirectory directory;
-    std::filesystem::create_symlink(directory.path / "target.ini",
-                                    directory.path / "qt-config.ini");
+    const auto link = directory.path / "qt-config.ini";
+    const auto target = directory.path / "target.ini";
+    std::filesystem::create_symlink(target, link);
     FileConfig config{std::string{"qt-config"}};
     CheckLegacyProfile();
+    REQUIRE(config.WriteToIni());
+    REQUIRE(std::filesystem::is_symlink(link));
+    CHECK(std::filesystem::read_symlink(link) == target);
+    CHECK(std::filesystem::is_regular_file(target));
 }
 
 TEST_CASE("An unreadable config is not seeded or overwritten", "[config]") {
@@ -475,7 +623,9 @@ TEST_CASE("An unreadable config is not seeded or overwritten", "[config]") {
     const auto filename = directory.path / "qt-config.ini";
     const std::string contents = "[Renderer]\nasync_presentation=false\n";
     directory.Write("qt-config.ini", contents);
-    std::filesystem::permissions(filename, std::filesystem::perms::none);
+    // A write-only file is especially important: opening it for creation
+    // after the initial read fails would discard its contents.
+    std::filesystem::permissions(filename, std::filesystem::perms::owner_write);
     if (std::ifstream{filename}.is_open()) {
         std::filesystem::permissions(filename, std::filesystem::perms::owner_read |
                                                    std::filesystem::perms::owner_write);
@@ -483,6 +633,8 @@ TEST_CASE("An unreadable config is not seeded or overwritten", "[config]") {
     }
     FileConfig config{std::string{"qt-config"}};
     CheckLegacyProfile();
+    CHECK_FALSE(config.LoadedFromFile());
+    CHECK_FALSE(config.WriteToIni());
     std::filesystem::permissions(filename, std::filesystem::perms::owner_read |
                                                std::filesystem::perms::owner_write);
     std::ifstream file{filename};
