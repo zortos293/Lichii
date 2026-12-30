@@ -4461,3 +4461,369 @@ TEST_CASE("Every posted draw marks the buffers it keeps from an earlier one as u
         expect_marks([&] { Access::DispatchStorage(*f.cache); });
     }
 }
+
+namespace {
+
+/// A guest page range with two device ranges, as when a Switch 2 game maps a tile of its memory
+/// elsewhere too, and a buffer in each.
+struct AliasedFixture : Fixture {
+    static constexpr DAddr Live = 0x20000; ///< The fixture's own range; the CPU address too
+    static constexpr DAddr Tile = 0x400000;
+    static constexpr u32 Size = 0x10000;
+
+    VideoCommon::BufferId live{};
+    VideoCommon::BufferId tile{};
+    u8* const guest = bytes + (Live - 0x10000);
+    bool tile_mapped = true;
+
+    explicit AliasedFixture(bool with_buffers = true) {
+        device.Map(Tile, Live, Size, asid, true);
+        if (with_buffers) {
+            live = Access::Add(*cache, Live, Size);
+            tile = Access::Add(*cache, Tile, Size);
+        }
+    }
+    ~AliasedFixture() {
+        if (tile_mapped) {
+            device.Unmap(Tile, Size);
+        }
+    }
+
+    bool Watched(u64 vaddr) {
+        return process->GetPageTable().GetImpl().entries[vaddr >> 12].Type() ==
+               Common::PageType::RasterizerCachedMemory;
+    }
+    /// A guest CPU write. As in Core::Memory, the caches hear of it only on a watched page.
+    void CpuWrite(u64 vaddr, u32 value) {
+        u8* const pointer = bytes + (vaddr - 0x10000);
+        if (Watched(vaddr)) {
+            Common::ScratchBuffer<u32> scratch;
+            device.ApplyOpOnPointer(pointer, scratch, [&](DAddr address) {
+                cache->WriteMemory(address, sizeof(value));
+            });
+        }
+        std::memcpy(pointer, &value, sizeof(value));
+    }
+    u32 GpuRead(VideoCommon::BufferId id, DAddr address) {
+        Access::Upload(*cache, id, Common::AlignDown(address, Size), Size);
+        u32 value{};
+        auto& buffer = Access::Get(*cache, id);
+        std::memcpy(&value, buffer.bytes.data() + (address - buffer.CpuAddr()), sizeof(value));
+        return value;
+    }
+};
+
+/// Runs `first` and `second` at the same time `rounds` times, with `check` after each round.
+void RunTogether(int rounds, auto&& first, auto&& second, auto&& check) {
+    std::barrier sync{2};
+    std::jthread other{[&] {
+        for (int i = 0; i < rounds; ++i) {
+            sync.arrive_and_wait();
+            second(i);
+            sync.arrive_and_wait();
+        }
+    }};
+    for (int i = 0; i < rounds; ++i) {
+        sync.arrive_and_wait();
+        first(i);
+        sync.arrive_and_wait();
+        check(i);
+    }
+}
+
+} // namespace
+
+TEST_CASE("Dropping one device range keeps the CPU pages another one caches watched",
+          "[buffer_ports][page_watch]") {
+    AliasedFixture f;
+    constexpr u32 value = 0x3EA21A24;
+    REQUIRE(f.Watched(f.Live));
+    const bool drop = GENERATE(false, true);
+    if (drop) {
+        f.cache->WriteMemory(f.Tile, f.Size, false); // UnmapMemory's part
+        CHECK(f.Watched(f.Live));
+        f.device.Unmap(f.Tile, f.Size);
+        f.tile_mapped = false;
+    }
+    CHECK(f.Watched(f.Live));
+    f.CpuWrite(f.Live + 0x40, value);
+    CHECK(f.GpuRead(f.live, f.Live + 0x40) == value);
+    // The last range lets the page go: it isn't watched for good.
+    f.cache->WriteMemory(f.Live, f.Size, false);
+    f.cache->WriteMemory(f.Tile, f.Size, false);
+    CHECK_FALSE(f.Watched(f.Live));
+}
+
+TEST_CASE("A CPU page is watched while any of its device pages is counted",
+          "[buffer_ports][page_watch]") {
+    AliasedFixture f{false};
+    constexpr DAddr third = 0x500000;
+    f.device.Map(third, f.Live, f.Size, f.asid, true);
+    const std::array ranges{f.Live, f.Tile, third};
+    std::array<int, 3> counts{};
+    // Every order of taking and dropping counts, over several pages at once and one by one.
+    u32 random = 1;
+    for (int step = 0; step < 2000; ++step) {
+        random = random * 1664525 + 1013904223;
+        const size_t i = (random >> 16) % ranges.size();
+        const bool drop = counts[i] == 2 || (counts[i] != 0 && ((random >> 24) & 1) != 0);
+        const std::array batch{std::pair<DAddr, size_t>{ranges[i], 0x2000},
+                               std::pair<DAddr, size_t>{ranges[i] + 0x3000, 0x1000}};
+        if ((random >> 28) & 1) {
+            f.device.UpdatePagesCachedBatch(batch, drop ? -1 : 1);
+        } else {
+            for (const auto& [address, size] : batch) {
+                f.device.UpdatePagesCachedCount(address, size, drop ? -1 : 1);
+            }
+        }
+        counts[i] += drop ? -1 : 1;
+        const bool expected = counts != std::array<int, 3>{};
+        REQUIRE(f.Watched(f.Live) == expected);
+        REQUIRE(f.Watched(f.Live + 0x1000) == expected);
+        REQUIRE_FALSE(f.Watched(f.Live + 0x2000));
+        REQUIRE(f.Watched(f.Live + 0x3000) == expected);
+    }
+    f.device.Unmap(third, f.Size);
+}
+
+TEST_CASE("A CPU page is watched for the counts of its mapped device pages only",
+          "[buffer_ports][page_watch]") {
+    AliasedFixture f{false};
+    f.device.Unmap(f.Tile, f.Size);
+    f.tile_mapped = false;
+    // Every order of mapping, unmapping, taking and dropping counts, over ranges that share the
+    // memory in part. Counts outlive the unmap.
+    struct Range {
+        DAddr address;
+        u64 first; ///< Its first CPU page
+        bool mapped{};
+        std::array<int, 4> counts{};
+    };
+    std::array<Range, 5> ranges{
+        {{0x400000, 0}, {0x410000, 0}, {0x420000, 2}, {0x430000, 2}, {0x440000, 3}}};
+    int wrong = 0;
+    u32 random = 1;
+    const auto next = [&random](u32 count) {
+        random = random * 1664525 + 1013904223;
+        return (random >> 16) % count;
+    };
+    for (int step = 0; step < 20000; ++step) {
+        Range& range = ranges[next(5)];
+        if (next(4) == 0) {
+            if (range.mapped) {
+                f.device.Unmap(range.address, 0x4000);
+            } else {
+                f.device.Map(range.address, f.Live + range.first * 0x1000, 0x4000, f.asid, true);
+            }
+            range.mapped = !range.mapped;
+        } else {
+            const u32 page = next(4);
+            const bool drop = range.counts[page] != 0 && next(2) == 0;
+            f.device.UpdatePagesCachedCount(range.address + page * 0x1000, 0x1000, drop ? -1 : 1);
+            range.counts[page] += drop ? -1 : 1;
+        }
+        for (u64 page = 0; page < 8; ++page) {
+            const bool expected = std::ranges::any_of(ranges, [page](const Range& r) {
+                return r.mapped && page >= r.first && page - r.first < r.counts.size() &&
+                       r.counts[page - r.first] != 0;
+            });
+            wrong += f.Watched(f.Live + page * 0x1000) == expected ? 0 : 1;
+        }
+    }
+    CHECK(wrong == 0);
+    for (const Range& range : ranges) {
+        if (range.mapped) {
+            f.device.Unmap(range.address, 0x4000);
+        }
+    }
+}
+
+TEST_CASE("A device range over a CPU page's old memory leaves the new memory's watch alone",
+          "[buffer_ports][page_watch]") {
+    AliasedFixture f{false};
+    auto& entry = f.process->GetPageTable().GetImpl().entries.GetAndFault(f.Live >> 12);
+    const auto show = [&](u64 memory) { // the guest unmaps the page and maps another there
+        entry.Store(false, Common::PageType::Memory, 1,
+                    reinterpret_cast<uintptr_t>(f.bytes) + (memory - 0x10000) - f.Live);
+    };
+    constexpr DAddr newer = 0x500000;
+    f.device.UpdatePagesCachedCount(f.Tile, 0x1000, 1);
+    REQUIRE(f.Watched(f.Live));
+    show(0x30000);
+    f.device.Map(newer, f.Live, 0x1000, f.asid, true);
+    REQUIRE_FALSE(f.Watched(f.Live));
+
+    SECTION("dropping its count") {
+        f.device.UpdatePagesCachedCount(newer, 0x1000, 1);
+        REQUIRE(f.Watched(f.Live));
+        f.device.UpdatePagesCachedCount(f.Tile, 0x1000, -1);
+        CHECK(f.Watched(f.Live));
+        f.device.UpdatePagesCachedCount(newer, 0x1000, -1);
+        CHECK_FALSE(f.Watched(f.Live));
+    }
+    SECTION("taking a count, which nothing would take the mark away for") {
+        f.device.UpdatePagesCachedCount(f.Tile, 0x1000, -1);
+        f.device.UpdatePagesCachedCount(f.Tile, 0x1000, 1);
+        CHECK_FALSE(f.Watched(f.Live));
+        f.device.UpdatePagesCachedCount(f.Tile, 0x1000, -1);
+    }
+    SECTION("the old memory comes back") {
+        f.device.UpdatePagesCachedCount(f.Tile, 0x1000, -1);
+        show(f.Live);
+        f.device.UpdatePagesCachedCount(f.Tile, 0x1000, 1);
+        CHECK(f.Watched(f.Live));
+        f.device.UpdatePagesCachedCount(f.Tile, 0x1000, -1);
+        CHECK_FALSE(f.Watched(f.Live));
+    }
+    SECTION("nothing mapped there") {
+        entry.Store(false, Common::PageType::Unmapped, 0, 0);
+        f.device.UpdatePagesCachedCount(f.Tile, 0x1000, -1);
+        f.device.UpdatePagesCachedCount(f.Tile, 0x1000, 1);
+        CHECK(entry.Type() == Common::PageType::Unmapped);
+        f.device.UpdatePagesCachedCount(f.Tile, 0x1000, -1);
+    }
+    f.device.Unmap(newer, 0x1000);
+    show(f.Live);
+}
+
+TEST_CASE("A CPU page is watched for both registrations of its process",
+          "[buffer_ports][page_watch]") {
+    AliasedFixture f{false};
+    constexpr DAddr other = 0x500000;
+    const Core::Asid second = f.device.RegisterProcess(&f.process->GetMemory());
+    f.device.Map(other, f.Live, f.Size, second, true);
+    f.device.UpdatePagesCachedCount(f.Tile, f.Size, 1);
+    f.device.UpdatePagesCachedCount(other, f.Size, 1);
+    f.device.UpdatePagesCachedCount(f.Tile, f.Size, -1);
+    CHECK(f.Watched(f.Live));
+    f.device.UpdatePagesCachedCount(other, f.Size, -1);
+    CHECK_FALSE(f.Watched(f.Live));
+    f.device.Unmap(other, f.Size);
+    f.device.UnregisterProcess(second);
+}
+
+TEST_CASE("Two threads changing two device ranges of a CPU page leave it watched if either is",
+          "[buffer_ports][page_watch]") {
+    AliasedFixture f{false};
+    constexpr int rounds = 20000;
+    int wrong = 0;
+    // In every round one range goes from 0 to 1 and the other from 1 to 0.
+    f.device.UpdatePagesCachedCount(f.Tile, 0x1000, 1);
+    RunTogether(
+        rounds,
+        [&](int i) { f.device.UpdatePagesCachedCount(f.Live, 0x1000, i % 2 == 0 ? 1 : -1); },
+        [&](int i) { f.device.UpdatePagesCachedCount(f.Tile, 0x1000, i % 2 == 0 ? -1 : 1); },
+        [&](int) { wrong += f.Watched(f.Live) ? 0 : 1; });
+    CHECK(wrong == 0);
+    // Now both go up, then both down.
+    f.device.UpdatePagesCachedCount(f.Tile, 0x1000, -1);
+    CHECK_FALSE(f.Watched(f.Live));
+    wrong = 0;
+    const auto both = [&](DAddr address) {
+        return [&f, address](int i) {
+            f.device.UpdatePagesCachedCount(address, 0x1000, i % 2 == 0 ? 1 : -1);
+        };
+    };
+    RunTogether(rounds, both(f.Live), both(f.Tile),
+                [&](int i) { wrong += f.Watched(f.Live) == (i % 2 == 0) ? 0 : 1; });
+    CHECK(wrong == 0);
+}
+
+TEST_CASE("Two threads changing parts of one device page leave it watched if either is",
+          "[buffer_ports][page_watch]") {
+    AliasedFixture f{false};
+    int wrong = 0;
+    f.device.UpdatePagesCachedCount(f.Live + 0x800, 0x100, 1);
+    RunTogether(
+        20000,
+        [&](int i) { f.device.UpdatePagesCachedCount(f.Live, 0x100, i % 2 == 0 ? 1 : -1); },
+        [&](int i) { f.device.UpdatePagesCachedCount(f.Live + 0x800, 0x100, i % 2 == 0 ? -1 : 1); },
+        [&](int) { wrong += f.Watched(f.Live) ? 0 : 1; });
+    CHECK(wrong == 0);
+}
+
+TEST_CASE("A device range mapped or unmapped while another changes leaves the page's watch right",
+          "[buffer_ports][page_watch]") {
+    AliasedFixture f{false};
+    f.device.Unmap(f.Tile, f.Size);
+    f.tile_mapped = false;
+    int wrong_mapped = 0;
+    int wrong_unmapped = 0;
+    f.device.UpdatePagesCachedCount(f.Live, f.Size, 1);
+    RunTogether(
+        8000,
+        [&](int i) {
+            // Alone on the memory when this may begin.
+            f.device.UpdatePagesCachedCount(f.Live, f.Size, i % 2 == 0 ? -1 : 1);
+        },
+        [&](int i) {
+            if (i % 2 == 0) {
+                f.device.Map(f.Tile, f.Live, f.Size, f.asid, true);
+                f.device.UpdatePagesCachedCount(f.Tile, f.Size, 1);
+            } else {
+                f.device.Unmap(f.Tile, f.Size); // still counted
+                f.device.UpdatePagesCachedCount(f.Tile, f.Size, -1);
+            }
+        },
+        [&](int i) {
+            int& wrong = i % 2 == 0 ? wrong_mapped : wrong_unmapped;
+            for (u64 offset = 0; offset < f.Size; offset += 0x1000) {
+                wrong += f.Watched(f.Live + offset) ? 0 : 1;
+            }
+        });
+    CHECK(wrong_mapped == 0);
+    CHECK(wrong_unmapped == 0);
+    f.device.UpdatePagesCachedCount(f.Live, f.Size, -1);
+    CHECK_FALSE(f.Watched(f.Live));
+}
+
+TEST_CASE("A count let go after the unmap is not left on the device page",
+          "[buffer_ports][page_watch]") {
+    AliasedFixture f{false};
+    constexpr u64 other = 0x30000;
+    f.device.UpdatePagesCachedCount(f.Tile, f.Size, 1);
+    REQUIRE(f.Watched(f.Live));
+    f.device.Unmap(f.Tile, f.Size);
+    f.tile_mapped = false;
+    // Nothing caches the page any more.
+    CHECK_FALSE(f.Watched(f.Live));
+    CHECK(f.device.IsRangeCached(f.Tile, f.Size));
+
+    SECTION("before the address is used again") {
+        f.device.UpdatePagesCachedCount(f.Tile, f.Size, -1);
+        CHECK_FALSE(f.device.IsRangeCached(f.Tile, 0x1000));
+        f.device.Map(f.Tile, other, f.Size, f.asid, true);
+        CHECK_FALSE(f.Watched(other));
+        f.device.UpdatePagesCachedCount(f.Tile, f.Size, 1);
+        CHECK(f.Watched(other));
+        f.device.UpdatePagesCachedCount(f.Tile, f.Size, -1);
+        CHECK_FALSE(f.Watched(other));
+    }
+    SECTION("after") {
+        // The new page is watched for the count that is still there.
+        f.device.Map(f.Tile, other, f.Size, f.asid, true);
+        CHECK(f.Watched(other));
+        f.device.UpdatePagesCachedCount(f.Tile, f.Size, 1);
+        f.device.UpdatePagesCachedCount(f.Tile, f.Size, -1);
+        CHECK(f.Watched(other));
+        f.device.UpdatePagesCachedCount(f.Tile, f.Size, -1);
+        CHECK_FALSE(f.Watched(other));
+    }
+    f.device.Unmap(f.Tile, f.Size);
+}
+
+TEST_CASE("Memory mapped at a device address a buffer still tracks is watched",
+          "[buffer_ports][page_watch]") {
+    AliasedFixture f;
+    constexpr u64 other = 0x30000;
+    constexpr u32 value = 0x3EA21A24;
+    // Memory destroyed (nvhost_as_gpu::Nx2Release): only the SMMU unmap's InvalidateRegion, which
+    // keeps tracked pages tracked.
+    f.cache->WriteMemory(f.Tile, f.Size, true, true);
+    f.device.Unmap(f.Tile, f.Size);
+    f.device.Map(f.Tile, other, f.Size, f.asid, true);
+    CHECK(f.GpuRead(f.tile, f.Tile + 0x40) == 0);
+    CHECK(f.Watched(other));
+    f.CpuWrite(other + 0x40, value);
+    CHECK(f.GpuRead(f.tile, f.Tile + 0x40) == value);
+}

@@ -100,7 +100,8 @@ public:
     template <typename Func>
     void ApplyOpOnPAddr(PAddr address, Common::ScratchBuffer<u32>& buffer, Func&& operation) {
         DAddr subbits = DAddr(address & page_mask);
-        const u32 base = compressed_device_addr[(address >> page_bits)];
+        const u32 base =
+            compressed_device_addr[address >> page_bits].load(std::memory_order_acquire);
         if ((base >> MULTI_FLAG_BITS) == 0) [[likely]] {
             const DAddr d_address = (DAddr(base) << page_bits) + subbits;
             operation(d_address);
@@ -185,8 +186,7 @@ public:
 
     /// Held by a thread from before it drops the lock it untracked pages under until it has
     /// applied their count changes (RasterizerVulkan::OnCPUWrite). Unmap waits for every holder
-    /// after invalidating the range: a change applied once the page has no backing is lost, and
-    /// the page would keep its count and never be protected again.
+    /// after invalidating the range, so that it finds the counts those left.
     void BeginDeferredCachedUpdates() {
         deferred_cached_updates.fetch_add(1, std::memory_order_relaxed);
     }
@@ -227,6 +227,25 @@ private:
     // Internal helper that performs the update assuming the caller already holds the necessary lock.
     void UpdatePagesCachedCountNoLock(DAddr addr, size_t size, s32 delta);
     void UpdatePagesCachedRangesNoLock(std::span<const std::pair<DAddr, size_t>> ranges, s32 delta);
+
+    /// Whether several device pages map the physical page behind this one. Needs the page's
+    /// counter_guard range or watch_guard.
+    [[nodiscard]] bool HasOtherDevicePages(size_t page) const;
+    /// Whether another device page over the same CPU page is counted. Needs watch_guard.
+    [[nodiscard]] bool OtherDevicePageCounted(size_t page) const;
+    /// Whether two device pages over one physical page also have the same CPU page.
+    [[nodiscard]] bool SameCpuPage(size_t page, size_t other) const;
+    /// Whether the CPU page this device page was mapped from still shows the same memory. If not,
+    /// the mark there is not this device page's to change. Takes no locks.
+    [[nodiscard]] bool BacksCpuPage(size_t page) const;
+    /// Calls func(interface, vaddr, size) for each contiguous run of the CPU pages behind the
+    /// mapped device pages of [first, first + count) that `wanted` picks.
+    void ForEachCpuRun(size_t first, size_t count, auto&& wanted, auto&& func);
+    /// The end of Map, without its locks: watches the CPU pages of the new device pages if any
+    /// device page over them is counted. `joined`: device pages that were alone on their memory
+    /// until then, sorted, each with its physical page.
+    void WatchMappedPages(size_t first, size_t count,
+                          std::span<const std::pair<u32, u32>> joined);
 
 private:
     static constexpr size_t device_virtual_bits = Traits::device_virtual_bits;
@@ -275,7 +294,8 @@ private:
         u32 continuity_tracker;
         u32 compressed_physical_ptr;
     };
-    Common::SparseLargeVector<u32> compressed_device_addr;
+    /// Atomic because ApplyOpOnPAddr reads it without a lock while Map and Unmap write it.
+    Common::SparseLargeVector<std::atomic<u32>> compressed_device_addr;
     Common::SparseLargeVector<TrackedEntry> tracked_entries;
     /// Asid.id + 1 of the process the last Map of each device page was attributed to; 0 when no
     /// mapping was recorded (also the value a never-committed page reads back as). Kept out of
@@ -345,7 +365,25 @@ private:
         (1ULL << (device_virtual_bits - page_bits)) / subentries;
     using CachedPages = std::array<CounterEntry, num_counter_entries>;
     std::unique_ptr<CachedPages> cached_pages;
+    // A CPU page is watched (its writes reach the caches) while a mapped device page over it is
+    // counted in cached_pages. A device page keeps the memory it was mapped with: once the CPU page
+    // shows other memory, only the device pages mapped since have a say. The page has one watched
+    // mark, but several device pages can map it, each with its own count:
+    // - counter_guard, over a range of device pages, guards their counts and their own mapping.
+    //   Alone it is enough for a CPU page with one device page, which is nearly every one.
+    // - watch_guard guards the lists of device pages that share a physical page, and how many of
+    //   each are counted. With several, a count goes to or from 0 under it, together with the look
+    //   at the other counts and the change of the mark: two device pages cannot each see the
+    //   other's old count, or mark in the wrong order.
+    // - Map can give a page its second device page while a count of the first changes with
+    //   counter_guard alone. It lists the new page, waits for the first one's range, and only then
+    //   sets the mark from the counts. Changes that begin later find both. map_guard makes the
+    //   next Map wait until that is done.
+    // Order: map_guard, counter_guard (one range at a time), watch_guard, mapping_guard. Marking
+    // takes locks of Core::Memory, which must not be held when calling here.
+    std::mutex map_guard;
     Common::RangeMutex counter_guard;
+    std::mutex watch_guard;
     std::mutex mapping_guard;
     std::atomic<u32> deferred_cached_updates{};
 

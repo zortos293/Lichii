@@ -8,6 +8,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <source_location>
 #include <string_view>
 #include <thread>
@@ -60,6 +61,17 @@ public:
             index = add_value(current->value, index);
         }
         buffer.resize(index);
+    }
+
+    /// Calls func with each value until it returns false. Returns whether none did.
+    template <typename Func>
+    bool ForEachValue(u32 start_entry, Func&& func) const {
+        for (u32 id = start_entry; id != 0; id = storage[id - 1].next_entry) {
+            if (!func(storage[id - 1].value)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     u32 Register(u32 value) {
@@ -188,10 +200,18 @@ struct DeviceMemoryManagerAllocator {
     static constexpr DAddr first_address = 1ULL << 16;
     static constexpr DAddr max_device_area = 1ULL << device_virtual_bits;
 
-    DeviceMemoryManagerAllocator() : main_allocator(first_address) {}
+    explicit DeviceMemoryManagerAllocator(size_t physical_pages)
+        : main_allocator(first_address), counted_sharers(physical_pages) {}
 
     Common::FlatAllocator<DAddr, 0, device_virtual_bits> main_allocator;
     MultiAddressContainer multi_dev_address;
+    /// For a physical page with several device pages, how many of them are counted: none is the
+    /// usual case, and then the list needs no walk. Means nothing for other pages. Needs
+    /// watch_guard.
+    Common::SparseLargeVector<u32> counted_sharers;
+    /// Set until WatchMappedPages counts a new list: more than there are device pages, so the list
+    /// is walked.
+    static constexpr u32 sharers_not_counted = 1U << 30;
 
     /// Returns true when vaddr -> vaddr+size is fully contained in the buffer
     template <bool pin_area>
@@ -257,7 +277,7 @@ DeviceMemoryManager<Traits>::DeviceMemoryManager(const DeviceMemory& device_memo
     , tracked_entries(device_as_size >> Memory::LICHII_PAGEBITS)
     , mapping_asid_plus1(device_as_size >> Memory::LICHII_PAGEBITS)
 {
-    impl = std::make_unique<DeviceMemoryManagerAllocator<Traits>>();
+    impl = std::make_unique<DeviceMemoryManagerAllocator<Traits>>(compressed_device_addr.size());
     cached_pages = std::make_unique<CachedPages>();
 }
 
@@ -346,7 +366,15 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
     Core::Memory::Memory* process_memory = registered_processes[asid.id];
     size_t start_page_d = address >> Memory::LICHII_PAGEBITS;
     size_t num_pages = Common::AlignUp(size, Memory::LICHII_PAGESIZE) >> Memory::LICHII_PAGEBITS;
-    std::scoped_lock lk(kept_mutex, mapping_guard);
+    bool counted = false; // a new device page has a count from before
+    bool shares = false;  // or shares its memory
+    std::vector<std::pair<u32, u32>> joined; // with these, which had it alone
+    std::scoped_lock map_lock{map_guard};
+    std::optional<Common::ScopedRangeLock> own_lock{std::in_place, counter_guard, address,
+                                                    num_pages << Memory::LICHII_PAGEBITS};
+    std::unique_lock watch_lock{watch_guard};
+    std::unique_lock kept_lock{kept_mutex};
+    std::unique_lock mapping_lock{mapping_guard};
 
     tracked_entries.CommitRegion(start_page_d, start_page_d + num_pages);
     CutContinuityAt(start_page_d);
@@ -375,22 +403,183 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
         auto phys_addr = static_cast<u32>(GetRawPhysicalAddr(ptr) >> Memory::LICHII_PAGEBITS) + 1U;
         tracked_entries.GetUnchecked(start_page_d + i).compressed_physical_ptr = phys_addr;
         InsertCPUBacking(start_page_d + i, new_vaddress, asid);
-        const u32 base_dev = compressed_device_addr[phys_addr - 1U];
+        auto& device_entry = compressed_device_addr.GetAndFault(phys_addr - 1U);
+        const u32 base_dev = device_entry.load(std::memory_order_relaxed);
         const u32 new_dev = static_cast<u32>(start_page_d + i);
+        const bool new_counted = cached_pages->at(new_dev >> subentries_shift)
+                                     .Count(new_dev)
+                                     .load(std::memory_order_relaxed) != 0;
+        counted |= new_counted;
         if (base_dev == 0) [[likely]] {
-            compressed_device_addr.GetAndFault(phys_addr - 1U) = new_dev;
+            device_entry.store(new_dev, std::memory_order_release);
             continue;
         }
+        shares = true;
         u32 start_id = base_dev & MULTI_MASK;
         if ((base_dev >> MULTI_FLAG_BITS) == 0) {
+            joined.emplace_back(base_dev, phys_addr - 1U);
+            impl->counted_sharers.GetAndFault(phys_addr - 1U) = impl->sharers_not_counted;
             start_id = impl->multi_dev_address.Register(base_dev);
-            compressed_device_addr.GetAndFault(phys_addr - 1U) = MULTI_FLAG | start_id;
+            device_entry.store(MULTI_FLAG | start_id, std::memory_order_release);
         }
         impl->multi_dev_address.Register(new_dev, start_id);
+        impl->counted_sharers.GetAndFault(phys_addr - 1U) += new_counted ? 1 : 0;
     }
     translation_generation.fetch_add(1, std::memory_order_release);
     if (track) {
         TrackContinuityImpl(address, virtual_address, size, asid);
+    }
+    mapping_lock.unlock();
+    kept_lock.unlock();
+    watch_lock.unlock();
+    own_lock.reset();
+    if (counted || shares) {
+        std::ranges::sort(joined);
+        WatchMappedPages(start_page_d, num_pages, joined);
+    }
+}
+
+template <typename Traits>
+bool DeviceMemoryManager<Traits>::HasOtherDevicePages(size_t page) const {
+    const u32 physical = tracked_entries[page].compressed_physical_ptr;
+    return physical != 0 &&
+           (compressed_device_addr[physical - 1U].load(std::memory_order_acquire) >>
+            MULTI_FLAG_BITS) != 0;
+}
+
+template <typename Traits>
+bool DeviceMemoryManager<Traits>::OtherDevicePageCounted(size_t page) const {
+    if (!HasOtherDevicePages(page)) {
+        return false;
+    }
+    const auto counted = [this](size_t index) {
+        return cached_pages->at(index >> subentries_shift)
+                   .Count(index)
+                   .load(std::memory_order_acquire) != 0;
+    };
+    const u32 physical = tracked_entries[page].compressed_physical_ptr - 1U;
+    if (impl->counted_sharers[physical] == (counted(page) ? 1U : 0U)) {
+        return false;
+    }
+    // The mark belongs to the CPU page: device pages that reach the memory through another CPU
+    // address or process have a mark of their own.
+    return !impl->multi_dev_address.ForEachValue(
+        compressed_device_addr[physical].load(std::memory_order_relaxed) & MULTI_MASK,
+        [&](u32 other) {
+            return other == page || !counted(other) || !SameCpuPage(page, other);
+        });
+}
+
+template <typename Traits>
+bool DeviceMemoryManager<Traits>::SameCpuPage(size_t page, size_t other) const {
+    const VAddr backing = tracked_entries[page].cpu_backing_address;
+    const VAddr other_backing = tracked_entries[other].cpu_backing_address;
+    if (backing == other_backing) {
+        return true;
+    }
+    // A process can be registered twice.
+    const size_t asid = backing >> asid_start_bit;
+    const size_t other_asid = other_backing >> asid_start_bit;
+    return ((backing ^ other_backing) & guest_mask) == 0 && asid < registered_processes.size() &&
+           other_asid < registered_processes.size() && registered_processes[asid] != nullptr &&
+           registered_processes[asid] == registered_processes[other_asid];
+}
+
+template <typename Traits>
+bool DeviceMemoryManager<Traits>::BacksCpuPage(size_t page) const {
+    const VAddr backing = tracked_entries[page].cpu_backing_address;
+    const size_t asid = backing >> asid_start_bit;
+    Memory::Memory* const process_memory =
+        asid < registered_processes.size() ? registered_processes[asid] : nullptr;
+    return process_memory != nullptr &&
+           process_memory->GetPointerSilent(Common::ProcessAddress(backing & guest_mask)) ==
+               GetPointer<u8>(static_cast<DAddr>(page) << Memory::LICHII_PAGEBITS);
+}
+
+template <typename Traits>
+void DeviceMemoryManager<Traits>::ForEachCpuRun(size_t first, size_t count, auto&& wanted,
+                                                auto&& func) {
+    Asid run_asid{0};
+    VAddr run_begin = 0;
+    size_t run_bytes = 0;
+    const auto end_run = [&] {
+        Memory::Memory* const process_memory =
+            run_asid.id < registered_processes.size() ? registered_processes[run_asid.id] : nullptr;
+        if (run_bytes != 0 && process_memory != nullptr) {
+            func(process_memory, run_begin, run_bytes);
+        }
+        run_bytes = 0;
+    };
+    for (size_t page = first; page < first + count; ++page) {
+        if (tracked_entries[page].compressed_physical_ptr == 0 || !wanted(page)) {
+            end_run();
+            continue;
+        }
+        const auto [asid, vaddr] = ExtractCPUBacking(page);
+        if (run_bytes != 0 && (asid.id != run_asid.id || vaddr != run_begin + run_bytes)) {
+            end_run();
+        }
+        if (run_bytes == 0) {
+            run_asid = asid;
+            run_begin = vaddr;
+        }
+        run_bytes += Memory::LICHII_PAGESIZE;
+    }
+    end_run();
+}
+
+template <typename Traits>
+void DeviceMemoryManager<Traits>::WatchMappedPages(size_t first, size_t count,
+                                                   std::span<const std::pair<u32, u32>> joined) {
+    // A count change that began while its device page was alone marks the CPU page without looking
+    // at others. Once its range was free, none is left.
+    for (size_t i = 0; i < joined.size();) {
+        const u32 begin = joined[i].first;
+        u32 end = begin + 1;
+        for (++i; i < joined.size() && joined[i].first <= end; ++i) {
+            end = joined[i].first + 1;
+        }
+        const Common::ScopedRangeLock wait{counter_guard, u64{begin} << Memory::LICHII_PAGEBITS,
+                                           u64{end - begin} << Memory::LICHII_PAGEBITS};
+    }
+    const bool mem_change = VideoCommon::Nx2FastDraw::TryBeginMemoryChange();
+    bool changed = false;
+    {
+        Common::ScopedRangeLock own_lock{counter_guard, u64{first} << Memory::LICHII_PAGEBITS,
+                                         u64{count} << Memory::LICHII_PAGEBITS};
+        std::scoped_lock watch_lock{watch_guard};
+        for (const auto& [device_page, physical] : joined) {
+            const u32 base = compressed_device_addr[physical].load(std::memory_order_relaxed);
+            if ((base >> MULTI_FLAG_BITS) == 0) {
+                continue; // unmapped again meanwhile
+            }
+            u32 sharers = 0;
+            impl->multi_dev_address.ForEachValue(base & MULTI_MASK, [&](u32 page) {
+                sharers += cached_pages->at(page >> subentries_shift)
+                                       .Count(page)
+                                       .load(std::memory_order_relaxed) != 0
+                               ? 1
+                               : 0;
+                return true;
+            });
+            impl->counted_sharers.GetAndFault(physical) = sharers;
+        }
+        ForEachCpuRun(
+            first, count,
+            [&](size_t page) {
+                return (cached_pages->at(page >> subentries_shift)
+                                .Count(page)
+                                .load(std::memory_order_relaxed) != 0 ||
+                        OtherDevicePageCounted(page)) &&
+                       BacksCpuPage(page);
+            },
+            [&](Memory::Memory* process_memory, VAddr vaddr, size_t size) {
+                Traits::DeviceMethods::MarkRegionCaching(process_memory, vaddr, size, true);
+                changed = true;
+            });
+    }
+    if (mem_change) {
+        VideoCommon::Nx2FastDraw::EndMemoryChange(changed);
     }
 }
 
@@ -401,6 +590,31 @@ void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
     device_inter->InvalidateRegion(address, size);
     while (deferred_cached_updates.load(std::memory_order_acquire) != 0) {
         std::this_thread::yield();
+    }
+    const Common::ScopedRangeLock own_lock{counter_guard, address,
+                                           num_pages << Memory::LICHII_PAGEBITS};
+    std::scoped_lock watch_lock{watch_guard};
+    // Pages still counted stay so (a cache drops its count when it is done with the range), but no
+    // longer have a CPU page to watch. The next Map here watches the new one. A CPU page that got
+    // other memory since is left alone: the mark there now may be another range's.
+    {
+        const bool mem_change = VideoCommon::Nx2FastDraw::TryBeginMemoryChange();
+        bool changed = false;
+        ForEachCpuRun(
+            start_page_d, num_pages,
+            [&](size_t page) {
+                return cached_pages->at(page >> subentries_shift)
+                               .Count(page)
+                               .load(std::memory_order_relaxed) != 0 &&
+                       !OtherDevicePageCounted(page) && BacksCpuPage(page);
+            },
+            [&](Memory::Memory* process_memory, VAddr vaddr, size_t bytes) {
+                Traits::DeviceMethods::MarkRegionCaching(process_memory, vaddr, bytes, false);
+                changed = true;
+            });
+        if (mem_change) {
+            VideoCommon::Nx2FastDraw::EndMemoryChange(changed);
+        }
     }
     std::scoped_lock lk(kept_mutex, mapping_guard);
     if (!kept_pages.empty()) {
@@ -420,18 +634,23 @@ void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
         entry.continuity_tracker = 0;
         mapping_asid_plus1.GetAndFault(start_page_d + i).store(0, std::memory_order_release);
         if (phys_addr != 0) [[likely]] {
-            u32& base_dev = compressed_device_addr.GetAndFault(phys_addr - 1U);
+            auto& device_entry = compressed_device_addr.GetAndFault(phys_addr - 1U);
+            const u32 base_dev = device_entry.load(std::memory_order_relaxed);
             if ((base_dev >> MULTI_FLAG_BITS) == 0) [[likely]] {
-                base_dev = 0;
+                device_entry.store(0, std::memory_order_release);
                 continue;
+            }
+            const size_t page = start_page_d + i;
+            if (cached_pages->at(page >> subentries_shift)
+                    .Count(page)
+                    .load(std::memory_order_relaxed) != 0) {
+                --impl->counted_sharers.GetAndFault(phys_addr - 1U);
             }
             const auto [more_entries, new_start] = impl->multi_dev_address.Unregister(
-                static_cast<u32>(start_page_d + i), base_dev & MULTI_MASK);
-            if (!more_entries) {
-                base_dev = impl->multi_dev_address.ReleaseEntry(new_start);
-                continue;
-            }
-            base_dev = new_start | MULTI_FLAG;
+                static_cast<u32>(page), base_dev & MULTI_MASK);
+            device_entry.store(more_entries ? new_start | MULTI_FLAG
+                                            : impl->multi_dev_address.ReleaseEntry(new_start),
+                               std::memory_order_release);
         }
     }
     translation_generation.fetch_add(1, std::memory_order_release);
@@ -500,7 +719,7 @@ void DeviceMemoryManager<Traits>::InnerGatherDeviceAddresses(Common::ScratchBuff
                                                              PAddr address) {
     size_t phys_addr = address >> page_bits;
     std::scoped_lock lk(mapping_guard);
-    u32 backing = compressed_device_addr[phys_addr];
+    const u32 backing = compressed_device_addr[phys_addr].load(std::memory_order_relaxed);
     if ((backing >> MULTI_FLAG_BITS) != 0) {
         impl->multi_dev_address.GatherValues(backing & MULTI_MASK, buffer);
         return;
@@ -958,6 +1177,10 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedRangesNoLock(
         }
     };
 
+    // Taken at the first page with several device pages, until every mark is made (see the note at
+    // watch_guard).
+    std::unique_lock watch_lock{watch_guard, std::defer_lock};
+
     static constexpr size_t MaxBridgeGapPages = 16;
 
     for (const auto& [addr, size] : ranges) {
@@ -984,7 +1207,8 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedRangesNoLock(
                 const size_t gv = gap_vaddr >> Memory::LICHII_PAGEBITS;
                 if (gv == 0 || gap_asid.id != asid.id || gv != gap_vpage + 1 ||
                     cached_pages->at(gp >> subentries_shift).Count(gp).load(
-                        std::memory_order_relaxed) == 0) {
+                        std::memory_order_relaxed) == 0 ||
+                    !BacksCpuPage(gp)) {
                     bridge_ok = false;
                     break;
                 }
@@ -1002,6 +1226,9 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedRangesNoLock(
             vpage >>= Memory::LICHII_PAGEBITS;
 
             if (vpage == 0) {
+                // Counted all the same: a cache can let go of a range after its Unmap, and the
+                // page may get its memory later.
+                count.fetch_add(static_cast<CounterType>(delta), std::memory_order_release);
                 release_pending();
                 continue;
             }
@@ -1021,15 +1248,27 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedRangesNoLock(
 
             old_vpage = vpage;
 
+            // counter_guard covers the page: only this thread changes its count.
+            const CounterType marks_at = delta > 0 ? 0 : 1;
+            const bool shared = count.load(std::memory_order_relaxed) == marks_at &&
+                                HasOtherDevicePages(page);
+            if (shared && !watch_lock.owns_lock()) {
+                watch_lock.lock();
+            }
+
             // Adds or subtracts 1, as count is a unsigned 8-bit value
             const CounterType new_count =
                 static_cast<CounterType>(count.fetch_add(static_cast<CounterType>(delta),
                                                          std::memory_order_release) +
                                          static_cast<CounterType>(delta));
+            if (shared) {
+                impl->counted_sharers.GetAndFault(
+                    tracked_entries[page].compressed_physical_ptr - 1U) += static_cast<u32>(delta);
+            }
 
             // Assume delta is either -1 or 1
             watch_changed |= new_count == (delta > 0 ? 1 : 0);
-            if (new_count == 0) {
+            if (new_count == 0 && !(shared && OtherDevicePageCounted(page)) && BacksCpuPage(page)) {
                 if (uncache_bytes == 0) {
                     uncache_begin = vpage;
                 }
@@ -1041,7 +1280,9 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedRangesNoLock(
                 }
                 uncache_bytes = 0;
             }
-            if (delta > 0 && (new_count == 1 || (cache_bytes > 0 && can_bridge && new_count >= 1))) {
+            if (delta > 0 &&
+                (new_count == 1 || (cache_bytes > 0 && can_bridge && new_count >= 1)) &&
+                BacksCpuPage(page)) {
                 if (cache_bytes == 0) {
                     cache_begin = vpage;
                 }
@@ -1155,7 +1396,9 @@ bool DeviceMemoryManager<Traits>::CollectReadableHostSpans(
 
 template <typename Traits>
 void DeviceMemoryManager<Traits>::UpdatePagesCachedCount(DAddr addr, size_t size, s32 delta) {
-    Common::ScopedRangeLock lk(counter_guard, addr, size);
+    const DAddr lock_begin = Common::AlignDown(addr, Memory::LICHII_PAGESIZE);
+    const DAddr lock_end = Common::AlignUp(addr + size, Memory::LICHII_PAGESIZE);
+    Common::ScopedRangeLock lk(counter_guard, lock_begin, lock_end - lock_begin);
     UpdatePagesCachedCountNoLock(addr, size, delta);
 }
 
@@ -1171,8 +1414,9 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedBatch(std::span<const std::pa
             return a.first > b.first || a.first + a.second >= b.first;
         }) == ranges.end();
     if (separated && !VideoCommon::Nx2Perf::Verify()) {
-        const DAddr lock_begin = ranges.front().first;
-        const DAddr lock_end = ranges.back().first + ranges.back().second;
+        const DAddr lock_begin = Common::AlignDown(ranges.front().first, Memory::LICHII_PAGESIZE);
+        const DAddr lock_end =
+            Common::AlignUp(ranges.back().first + ranges.back().second, Memory::LICHII_PAGESIZE);
         Common::ScopedRangeLock lk(counter_guard, lock_begin,
                                    static_cast<size_t>(lock_end - lock_begin));
         UpdatePagesCachedRangesNoLock(ranges, delta);
@@ -1209,9 +1453,11 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedBatch(std::span<const std::pa
         }
     }
 
-    const DAddr lock_begin = coalesced.front().first;
-    const DAddr lock_end = coalesced.back().first + coalesced.back().second;
-    Common::ScopedRangeLock lk(counter_guard, lock_begin, static_cast<size_t>(lock_end - lock_begin));
+    const DAddr lock_begin = Common::AlignDown(coalesced.front().first, Memory::LICHII_PAGESIZE);
+    const DAddr lock_end =
+        Common::AlignUp(coalesced.back().first + coalesced.back().second, Memory::LICHII_PAGESIZE);
+    Common::ScopedRangeLock lk(counter_guard, lock_begin,
+                               static_cast<size_t>(lock_end - lock_begin));
     UpdatePagesCachedRangesNoLock(coalesced, delta);
 }
 
