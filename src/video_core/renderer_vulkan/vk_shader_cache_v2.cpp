@@ -7,12 +7,19 @@
 #include <fstream>
 #include <istream>
 #include <map>
+#include <optional>
+#include <vector>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/unique_function.h"
+#include "shader_recompiler/program_header.h"
+#include "shader_recompiler/stage.h"
+#include "video_core/engines/maxwell_3d.h"
 #include "video_core/pipeline_cache_files.h"
+#include "video_core/pipeline_cache_policy.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_records.h"
@@ -458,6 +465,309 @@ std::vector<ShaderCacheV2::LogAppend> RelinkPipelineRecords(
     return appends;
 }
 
+std::unordered_map<u64, u64> ProgramAttributeMasks(std::span<const ShaderCacheV2::LogRecord> live) {
+    std::unordered_map<u64, u64> masks;
+    for (const ShaderCacheV2::LogRecord& record : live) {
+        if (record.kind != RecordKind::Program) {
+            continue;
+        }
+        const auto identity = ShaderCacheV2::ReadProgramIdentity(record.payload);
+        if (!identity) {
+            continue;
+        }
+        u64 mask = ~u64{0};
+        if (identity->stage == static_cast<u32>(Shader::Stage::VertexB)) {
+            Shader::ProgramHeader sph;
+            static_assert(sizeof(sph) == sizeof(identity->sph));
+            std::memcpy(&sph, identity->sph.data(), sizeof(sph));
+            std::array<std::array<bool, 4>, Tegra::Engines::Maxwell3D::Regs::NumVertexAttributes> input_generic{};
+            for (size_t index = 0; index < input_generic.size(); ++index) {
+                input_generic[index] = sph.vtg.InputGeneric(index);
+            }
+            mask = VideoCommon::VertexAttributeMask(input_generic);
+        }
+        masks.insert_or_assign(identity->unique_hash, mask);
+    }
+    return masks;
+}
+
+namespace {
+/// VertexB SPH input map from a graphics record payload; nullopt when the record has no native
+/// VertexB environment (task/mesh) or cannot be read.
+std::optional<u64> VertexBAttributeMaskFromPayload(std::span<const u8> payload) {
+    std::vector<VideoCommon::FileEnvironment> envs;
+    Common::UniqueFunction<void, std::istream&, VideoCommon::FileEnvironment> read_compute{
+        [](std::istream&, VideoCommon::FileEnvironment) {
+            throw std::ios_base::failure("Compute pipeline in another kind of record");
+        }};
+    Common::UniqueFunction<void, std::istream&, std::vector<VideoCommon::FileEnvironment>> read_graphics{
+        [&](std::istream& file, std::vector<VideoCommon::FileEnvironment> read) {
+            GraphicsPipelineCacheKey read_key;
+            file.read(reinterpret_cast<char*>(&read_key), sizeof(read_key));
+            VideoCommon::CheckGraphicsRecord(read_key.unique_hashes, read.size());
+            envs = std::move(read);
+        }};
+    try {
+        VideoCommon::ReadPipelinePayload(payload, read_compute, read_graphics);
+    } catch (const std::ios_base::failure&) {
+        return std::nullopt;
+    }
+    for (const VideoCommon::FileEnvironment& env : envs) {
+        if (env.ShaderStage() != Shader::Stage::VertexB || !env.IsNativeProgram()) {
+            continue;
+        }
+        std::array<std::array<bool, 4>, Tegra::Engines::Maxwell3D::Regs::NumVertexAttributes>
+            input_generic{};
+        for (size_t index = 0; index < input_generic.size(); ++index) {
+            input_generic[index] = env.SPH().vtg.InputGeneric(index);
+        }
+        return VideoCommon::VertexAttributeMask(input_generic);
+    }
+    return std::nullopt;
+}
+} // Anonymous namespace
+
+MaskedPipelineRecords MaskPipelineAttributeTypes(
+    std::span<const ShaderCacheV2::LogRecord* const> records,
+    const std::unordered_map<u64, u64>& masks, const std::function<bool()>& stop) {
+    MaskedPipelineRecords result;
+    std::unordered_set<u64> graphics_keys;
+    std::unordered_map<u64, std::span<const u8>> graphics_payloads;
+    for (const ShaderCacheV2::LogRecord* const record : records) {
+        if (record->kind == RecordKind::Graphics) {
+            graphics_keys.insert(record->key);
+            graphics_payloads.emplace(record->key, record->payload);
+        }
+    }
+    constexpr size_t VertexB = static_cast<size_t>(Tegra::Engines::Maxwell3D::Regs::ShaderType::VertexB);
+    for (const ShaderCacheV2::LogRecord* const record : records) {
+        if (stop && stop()) {
+            break;
+        }
+        if (record->kind != RecordKind::Graphics) {
+            continue;
+        }
+        auto key = PipelineRecordKey<GraphicsPipelineCacheKey>(record->payload);
+        if (!key || key->state.dynamic_vertex_input == 0 || key->state.attribute_types == 0) {
+            continue;
+        }
+        std::array<u64, Tegra::Engines::Maxwell3D::Regs::MaxShaderProgram> attribute_masks{};
+        bool known = true;
+        for (size_t stage = 0; stage < key->unique_hashes.size(); ++stage) {
+            if (key->unique_hashes[stage] == 0) {
+                continue;
+            }
+            if (const auto it = masks.find(key->unique_hashes[stage]); it != masks.end()) {
+                attribute_masks[stage] = it->second;
+                continue;
+            }
+            // Program masks are present: a missing hash means leave the record alone (task/mesh).
+            if (!masks.empty()) {
+                known = false;
+                break;
+            }
+            // Legacy-converted caches have no Program records: take VertexB from the payload SPH.
+            if (stage == VertexB) {
+                if (const auto derived = VertexBAttributeMaskFromPayload(record->payload)) {
+                    attribute_masks[stage] = *derived;
+                    continue;
+                }
+                known = false;
+                break;
+            }
+            // Same as ProgramAttributeMasks for non-VertexB stages
+            attribute_masks[stage] = ~u64{0};
+        }
+        if (!known) {
+            continue;
+        }
+        const u64 attribute_types = VideoCommon::KeyedAttributeTypes(
+            key->state.attribute_types, key->unique_hashes, attribute_masks);
+        if (attribute_types == key->state.attribute_types) {
+            continue;
+        }
+        key->state.attribute_types = attribute_types;
+        const u64 new_key = GraphicsRecordKey(*key);
+        std::vector<u8> payload(record->payload.begin(), record->payload.end());
+        std::memcpy(payload.data() + payload.size() - sizeof(*key), &*key, sizeof(*key));
+        auto& candidates = result.candidates[new_key];
+        // A graphics record that already holds the masked key is a candidate too: it may be the
+        // incomplete capture, and the source the complete one.
+        if (candidates.empty()) {
+            if (const auto existing = graphics_payloads.find(new_key);
+                existing != graphics_payloads.end()) {
+                candidates.push_back(
+                    {new_key, std::vector<u8>(existing->second.begin(), existing->second.end())});
+            }
+        }
+        candidates.push_back({record->key, payload});
+        // Records that differed only in unread attribute types share the masked key
+        if (graphics_keys.insert(new_key).second) {
+            result.appends.push_back({RecordKind::Graphics, new_key, std::move(payload)});
+        }
+        result.appends.push_back({RecordKind::Tombstone, record->key,
+                                  ShaderCacheV2::TombstonePayload(record->kind)});
+        result.moves.push_back({RecordKind::Graphics, new_key, {}});
+        result.moves.push_back({RecordKind::Tombstone, record->key, {}});
+    }
+    return result;
+}
+
+namespace {
+std::optional<std::vector<VideoCommon::FileEnvironment>> ReadGraphicsCapture(
+    std::span<const u8> payload) {
+    std::vector<VideoCommon::FileEnvironment> envs;
+    Common::UniqueFunction<void, std::istream&, VideoCommon::FileEnvironment> read_compute{
+        [](std::istream&, VideoCommon::FileEnvironment) {
+            throw std::ios_base::failure("Compute pipeline in another kind of record");
+        }};
+    Common::UniqueFunction<void, std::istream&, std::vector<VideoCommon::FileEnvironment>>
+        read_graphics{[&](std::istream& file, std::vector<VideoCommon::FileEnvironment> read) {
+            GraphicsPipelineCacheKey read_key;
+            file.read(reinterpret_cast<char*>(&read_key), sizeof(read_key));
+            VideoCommon::CheckGraphicsRecord(read_key.unique_hashes, read.size());
+            envs = std::move(read);
+        }};
+    try {
+        VideoCommon::ReadPipelinePayload(payload, read_compute, read_graphics);
+    } catch (const std::ios_base::failure&) {
+        return std::nullopt;
+    }
+    return envs;
+}
+
+bool HoldsRecordedTextures(VideoCommon::FileEnvironment& capture,
+                           VideoCommon::FileEnvironment& peer) {
+    constexpr u32 HandleLimit = 256;
+    for (u32 handle = 0; handle < HandleLimit; ++handle) {
+        try {
+            static_cast<void>(peer.ReadTextureType(handle));
+        } catch (const VideoCommon::MissingRecordedValue&) {
+            continue;
+        } catch (const Shader::LogicError&) {
+            continue;
+        }
+        try {
+            static_cast<void>(capture.ReadTextureType(handle));
+            static_cast<void>(capture.ReadTexturePixelFormat(handle));
+        } catch (const Shader::LogicError&) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool HoldsPeerRecordedTextures(std::span<const u8> payload,
+                               std::span<const MaskCandidate> candidates) {
+    auto capture = ReadGraphicsCapture(payload);
+    if (!capture) {
+        return false;
+    }
+    for (const MaskCandidate& candidate : candidates) {
+        auto peer = ReadGraphicsCapture(candidate.payload);
+        if (!peer || peer->size() != capture->size()) {
+            continue;
+        }
+        for (size_t index = 0; index < capture->size(); ++index) {
+            if (!HoldsRecordedTextures((*capture)[index], (*peer)[index])) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+} // Anonymous namespace
+
+void ChooseMaskedPipelineCaptures(
+    MaskedPipelineRecords& masked,
+    const std::function<bool(std::span<const u8>, const GraphicsPipelineCacheKey&)>& verified) {
+    std::unordered_set<u64> kept_sources;
+    std::unordered_map<u64, std::vector<u8>> chosen_payloads;
+    for (auto& [masked_key, candidates] : masked.candidates) {
+        if (candidates.empty()) {
+            continue;
+        }
+        const auto key = PipelineRecordKey<GraphicsPipelineCacheKey>(candidates.front().payload);
+        if (!key) {
+            for (const MaskCandidate& candidate : candidates) {
+                if (candidate.old_key != masked_key) {
+                    kept_sources.insert(candidate.old_key);
+                }
+            }
+            continue;
+        }
+        const MaskCandidate* chosen = nullptr;
+        const auto acceptable = [&](const MaskCandidate& candidate) {
+            if (verified && !verified(candidate.payload, *key)) {
+                return false;
+            }
+            return HoldsPeerRecordedTextures(candidate.payload, candidates);
+        };
+        for (const MaskCandidate& candidate : candidates) {
+            if (candidate.old_key == masked_key && acceptable(candidate)) {
+                chosen = &candidate;
+                break;
+            }
+        }
+        if (!chosen) {
+            for (const MaskCandidate& candidate : candidates) {
+                if (candidate.old_key != masked_key && acceptable(candidate)) {
+                    chosen = &candidate;
+                    break;
+                }
+            }
+        }
+        if (!chosen) {
+            for (const MaskCandidate& candidate : candidates) {
+                if (candidate.old_key != masked_key) {
+                    kept_sources.insert(candidate.old_key);
+                }
+            }
+            continue;
+        }
+        if (chosen->old_key != masked_key) {
+            chosen_payloads.emplace(masked_key, chosen->payload);
+        }
+    }
+
+    std::vector<ShaderCacheV2::LogAppend> kept;
+    kept.reserve(masked.appends.size() + chosen_payloads.size());
+    std::unordered_set<u64> written;
+    for (const auto& [masked_key, payload] : chosen_payloads) {
+        kept.push_back({RecordKind::Graphics, masked_key, payload});
+        written.insert(masked_key);
+    }
+    for (ShaderCacheV2::LogAppend& append : masked.appends) {
+        if (append.kind == RecordKind::Graphics) {
+            if (written.insert(append.key).second) {
+                if (const auto chosen = chosen_payloads.find(append.key);
+                    chosen != chosen_payloads.end()) {
+                    append.payload = chosen->second;
+                }
+                kept.push_back(std::move(append));
+            }
+            continue;
+        }
+        if (append.kind == RecordKind::Tombstone && kept_sources.contains(append.key)) {
+            continue;
+        }
+        kept.push_back(std::move(append));
+    }
+    masked.appends = std::move(kept);
+
+    std::vector<ShaderCacheV2::LogAppend> moves;
+    moves.reserve(masked.moves.size());
+    for (size_t index = 0; index + 1 < masked.moves.size(); index += 2) {
+        const u64 source = masked.moves[index + 1].key;
+        if (kept_sources.contains(source)) {
+            continue;
+        }
+        moves.push_back(masked.moves[index]);
+        moves.push_back(masked.moves[index + 1]);
+    }
+    masked.moves = std::move(moves);
+}
+
 namespace {
 struct UsedSession {
     u64 key;
@@ -545,9 +855,16 @@ std::vector<ShaderCacheV2::LogAppend> RelinkUsedPipelines(
     if (moved.empty() && moved_compute.empty()) {
         return result;
     }
+    // A record can move twice in one boot (to relowered programs, then to its attribute mask)
     const auto new_key = [&moved](u64 key) {
-        const auto it = moved.find(key);
-        return it == moved.end() ? key : it->second;
+        for (size_t step = 0; step < 2; ++step) {
+            const auto it = moved.find(key);
+            if (it == moved.end()) {
+                break;
+            }
+            key = it->second;
+        }
+        return key;
     };
     const auto new_compute_key = [&moved_compute](u64 key) {
         const auto it = moved_compute.find(key);
