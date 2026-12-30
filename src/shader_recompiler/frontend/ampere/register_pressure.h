@@ -232,13 +232,21 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
     }
     case 0x36d: // TXD.B prefixes the coordinates with a GPR handle.
     case 0xb6c:
-    case 0xf6c: // TXD: results in Rd/Rd+1 and the second pair, coordinates in Ra (Ra+2 is the layer
-                // of ARRAY_2D), gradients in Rb..Rb+3.
-        operand(16, 2);
+    case 0xf6c: { // TXD: coordinates in Ra (Ra+2 is the layer of ARRAY_2D), gradients in Rb..Rb+3.
+        // The first two enabled channels go to Rd, Rd+1 and the others to the second destination:
+        // a third channel alone is one register, which can be the last of its quartet.
+        const u32 channels = static_cast<u32>(std::popcount(input.Bits(72, 4)));
+        if (channels == 0) {
+            result.valid = false;
+            return result;
+        }
+        operand(16, (std::min)(channels, 2U));
         operand(24, (input.Bits(61, 3) == 5 ? 3 : 2) + (opcode == 0x36d));
         operand(32, 4);
-        operand(64, 2);
+        if (channels > 2)
+            operand(64, channels - 2);
         break;
+    }
     case 0x224:
     case 0x223:
         operand(16);
