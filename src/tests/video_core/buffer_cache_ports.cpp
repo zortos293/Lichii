@@ -266,7 +266,7 @@ using MultiRangeCache = VideoCommon::BufferCache<MultiRangePolicy>;
 /// Aliases split buffers in 64 KiB blocks, on a device with a given storage buffer limit.
 struct AliasRuntime : MultiRangeRuntime {
     bool PrefersSparseSources() const noexcept {
-        return true;
+        return prefers_sparse;
     }
     u64 MultiRangeBlockSize() const noexcept {
         return 0x10000;
@@ -297,7 +297,11 @@ struct AliasRuntime : MultiRangeRuntime {
     void BindStorageBuffer(Buffer&, u32, u32 size, bool) {
         bound_size = size;
     }
+    void BindTransformFeedbackBuffers(VideoCommon::HostBindings<Buffer>& bindings) {
+        bound_size = static_cast<u32>(bindings.sizes[0]);
+    }
 
+    bool prefers_sparse{true};
     bool can_alias{true};
     u64 max_range{1ULL << 30};
     std::vector<u32> pieces;
@@ -820,6 +824,40 @@ struct BufferCacheTestAccess {
         cache.ForEachWrittenComputeStorageBuffer(
             [&written](const Buffer&, u64, DAddr, GPUVAddr, u32 size, bool) { written += size; });
         return written;
+    }
+    /// A dispatch that writes a storage buffer with a size of its own. Returns the bytes it reports
+    /// written.
+    static u64 DispatchWrite(AliasCache& cache, GPUVAddr descriptor) {
+        auto& channel = *cache.channel_state;
+        channel.enabled_compute_storage_buffers = 1;
+        channel.written_compute_storage_buffers = 1;
+        channel.compute_storage_buffers[0] =
+            cache.StorageBufferBinding(descriptor, 0, true, false, false, true);
+        channel.compute_storage_write_marks[0] = channel.compute_storage_buffers[0].size;
+        return DispatchWrites(cache);
+    }
+    /// A draw that writes one.
+    static void DrawWrite(AliasCache& cache, GPUVAddr descriptor) {
+        auto& channel = *cache.channel_state;
+        channel.enabled_storage_buffers[0] = 1;
+        channel.written_storage_buffers[0] = 1;
+        channel.storage_buffers[0][0] =
+            cache.StorageBufferBinding(descriptor, 0, true, false, false, false);
+        cache.UpdateStorageBuffers(0);
+        cache.BindHostGraphicsStorageBuffers(0);
+    }
+    /// A draw that captures its vertices at [gpu_addr, gpu_addr + size).
+    static void TransformFeedback(AliasCache& cache, GPUVAddr gpu_addr, u32 size) {
+        auto& regs = cache.maxwell3d->regs;
+        regs.transform_feedback_enabled = 1;
+        regs.transform_feedback.controls[0].stride = 4;
+        auto& target = regs.transform_feedback.buffers[0];
+        target.enable = 1;
+        target.address_high = static_cast<u32>(gpu_addr >> 32);
+        target.address_low = static_cast<u32>(gpu_addr);
+        target.size = size;
+        cache.UpdateTransformFeedbackBuffers();
+        cache.BindHostTransformFeedbackBuffers();
     }
     static bool GpuModified(AliasCache& cache, DAddr address, u64 size) {
         return cache.gpu_modified_ranges.Intersects(address, size);
@@ -1415,6 +1453,122 @@ TEST_CASE("A joined compute buffer stays whole for reads and reports what is bou
         CHECK(Access::GpuModified(*f.cache, 0x20000, block));
         CHECK_FALSE(Access::GpuModified(*f.cache, 0x40000, block));
     }
+}
+
+namespace {
+
+/// GPU writes whose size reaches past the end of their mapping.
+struct WriteFixture : BasicFixture<AliasRuntime, AliasCache> {
+    static constexpr GPUVAddr Gpu = 0x4000000;
+    enum class By { Engine, Dispatch, Draw, TransformFeedback };
+
+    WriteFixture() {
+        state.memory_manager = &*memory;
+        state.payload.emplace(system, *memory, state);
+        cache->CreateChannel(state);
+        cache->BindToChannel(state.bind_id);
+    }
+
+    void Write(By by, u32 size) {
+        Descriptor(Gpu, size);
+        reported = 0;
+        switch (by) {
+        case By::Engine:
+            static_cast<void>(cache->ObtainBuffer(
+                Gpu, size, VideoCommon::ObtainBufferSynchronize::FullSynchronize,
+                VideoCommon::ObtainBufferOperation::MarkAsWritten));
+            break;
+        case By::Dispatch:
+            reported = Access::DispatchWrite(*cache, 0x100000);
+            break;
+        case By::Draw:
+            Access::DrawWrite(*cache, 0x100000);
+            break;
+        case By::TransformFeedback:
+            Access::TransformFeedback(*cache, Gpu, size);
+            break;
+        }
+    }
+
+    Tegra::Control::ChannelState state{0};
+    u64 reported{}; ///< Bytes a dispatch reports written
+};
+
+} // namespace
+
+TEST_CASE("A GPU write past the end of its mapping isn't one to the memory behind it",
+          "[buffer_ports][write_bounds]") {
+    using By = WriteFixture::By;
+    const By by = GENERATE(By::Engine, By::Dispatch, By::Draw, By::TransformFeedback);
+    CAPTURE(static_cast<int>(by));
+    WriteFixture f;
+    f.runtime.prefers_sparse = false; // else storage buffers bind both pieces
+    f.memory->Map(f.Gpu, 0x20000, 0x8000, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(f.Gpu + 0x8000, 0x40000, 0x8000, Tegra::PTEKind::PITCH, false);
+    constexpr DAddr behind = 0x28000;
+    std::memset(f.bytes + 0x18000, 0x33, 0x8000);
+    const auto intact = [&f] {
+        return std::ranges::all_of(std::span{f.bytes + 0x18000, 0x8000},
+                                   [](u8 value) { return value == 0x33; });
+    };
+    SECTION("of another mapping") {
+        // The buffers have older bytes than the memory, which something else wrote since.
+        static_cast<void>(Access::Add(*f.cache, behind, 0x8000));
+        f.Write(by, 0x10000);
+        REQUIRE(Access::GpuModified(*f.cache, 0x20000, 0x8000));
+        CHECK_FALSE(Access::GpuModified(*f.cache, behind, 0x8000));
+    }
+    SECTION("mapped there later") {
+        f.device.Unmap(behind, 0x8000);
+        f.Write(by, 0x10000);
+        REQUIRE(Access::GpuModified(*f.cache, 0x20000, 0x8000));
+        f.device.Map(behind, behind, 0x8000, f.asid);
+    }
+    // As a guest read does
+    f.cache->DownloadMemory(behind, 0x8000);
+    CHECK(intact());
+    if (by != By::Engine) {
+        CHECK(f.runtime.bound_size == 0x8000);
+    }
+    CHECK(f.reported == (by == By::Dispatch ? 0x8000 : 0));
+}
+
+TEST_CASE("A GPU write over several mappings of one device range is marked in all of them",
+          "[buffer_ports][write_bounds]") {
+    using By = WriteFixture::By;
+    const By by = GENERATE(By::Engine, By::Dispatch, By::Draw, By::TransformFeedback);
+    CAPTURE(static_cast<int>(by));
+    WriteFixture f;
+    f.runtime.prefers_sparse = false;
+    f.memory->Map(f.Gpu, 0x20000, 0x3000, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(f.Gpu + 0x3000, 0x23000, 0x5000, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(f.Gpu + 0x8000, 0x28000, 0x8000, Tegra::PTEKind::PITCH, false);
+    f.Write(by, 0x10000);
+    for (DAddr page = 0x20000; page < 0x30000; page += 0x1000) {
+        CAPTURE(page);
+        CHECK(Access::GpuModified(*f.cache, page, 0x1000));
+    }
+    CHECK_FALSE(Access::GpuModified(*f.cache, 0x30000, 0x10000));
+    if (by != By::Engine) {
+        CHECK(f.runtime.bound_size == 0x10000);
+    }
+    CHECK(f.reported == (by == By::Dispatch ? 0x10000 : 0));
+}
+
+TEST_CASE("Storage buffer writes over split device ranges are marked in each",
+          "[buffer_ports][write_bounds]") {
+    using By = WriteFixture::By;
+    const By by = GENERATE(By::Dispatch, By::Draw);
+    CAPTURE(static_cast<int>(by));
+    WriteFixture f;
+    f.memory->Map(f.Gpu, 0x20000, 0x8000, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(f.Gpu + 0x8000, 0x40000, 0x8000, Tegra::PTEKind::PITCH, false);
+    f.Write(by, 0x10000);
+    CHECK(Access::GpuModified(*f.cache, 0x20000, 0x8000));
+    CHECK(Access::GpuModified(*f.cache, 0x40000, 0x8000));
+    CHECK_FALSE(Access::GpuModified(*f.cache, 0x28000, 0x18000));
+    CHECK(f.runtime.pieces == std::vector<u32>{0x8000, 0x8000});
+    CHECK(f.reported == (by == By::Dispatch ? 0x10000 : 0));
 }
 
 TEST_CASE("Storage binding cache does not reuse a destroyed address space", "[buffer_ports]") {

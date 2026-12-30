@@ -913,6 +913,10 @@ struct TextureCacheTestAccess {
         cache.uncommitted_downloads.push_back({.is_swizzle = true, .object_id = id});
     }
     template <class C>
+    static void LandQueuedDownloads(C& cache) {
+        cache.LandQueuedDownloads();
+    }
+    template <class C>
     static void QueueUnswizzle(C& cache, ImageId id) {
         cache.QueueAsyncUnswizzle(cache.slot_images[id], id);
     }
@@ -2870,6 +2874,117 @@ TEST_CASE("Without memory for a download's helper, an overlapped image goes with
     CHECK(f.runtime.reserved_downloads == 0);
     CHECK(Access::WaitingWritebacks(cache) == 0);
     CHECK(std::all_of(f.bytes, f.bytes + GuestSize, [](u8 byte) { return byte == 0; }));
+}
+
+TEST_CASE("Image downloads that landed before their fences don't land again",
+          "[video_core][texture_cache][writeback]") {
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.separate_downloads = true;
+    constexpr size_t GuestSize = 0x4000;
+    std::array<VideoCommon::ImageId, 3> ids;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        ids[i] =
+            Access::Insert(cache, MakeInfo(), 0x100000 + i * GuestSize, 0x10000 + i * GuestSize);
+        Access::WriteGpu(cache, ids[i],
+                         std::vector<u8>(Access::Image(cache, ids[i]).unswizzled_size_bytes, 0xA1));
+    }
+    const auto guest = [&f](size_t i) { return f.bytes[i * GuestSize]; };
+    Access::QueueDownload(cache, ids[0]);
+    cache.CommitAsyncFlushes();
+    cache.CommitAsyncFlushes(); // A fence with nothing to download
+    Access::QueueDownload(cache, ids[1]);
+    cache.CommitAsyncFlushes();
+    Access::QueueDownload(cache, ids[2]);
+    Access::LandQueuedDownloads(cache);
+    CHECK(guest(0) == 0xA1);
+    CHECK(guest(1) == 0xA1);
+    CHECK(guest(2) == 0); // Not staged before its fence
+    std::memset(f.bytes, 0x22, 2 * GuestSize);
+    cache.CommitAsyncFlushes();
+    for (int fence = 0; fence < 3; ++fence) {
+        cache.PopAsyncFlushes();
+        CHECK(guest(2) == 0);
+    }
+    cache.PopAsyncFlushes();
+    CHECK(guest(0) == 0x22);
+    CHECK(guest(1) == 0x22);
+    CHECK(guest(2) == 0xA1);
+    CHECK_FALSE(cache.ShouldWaitAsyncFlushes());
+}
+
+TEST_CASE("A copy's write-back lands in the address space it was queued in",
+          "[video_core][texture_cache][writeback]") {
+    constexpr GPUVAddr Destination = 0x108000;
+    constexpr size_t Size = 64 * 4 * 2;
+    // The same GPU address in the two address spaces, 0x10000 apart in guest memory.
+    constexpr size_t First = 0x8000;
+    constexpr size_t Second = First + 0x10000;
+    enum class Landing { Uncommitted, Committed, Fence };
+    const auto landing = GENERATE(Landing::Uncommitted, Landing::Committed, Landing::Fence);
+    const bool padded = GENERATE(false, true);
+    const bool closed = GENERATE(false, true);
+    CAPTURE(static_cast<int>(landing), padded, closed);
+
+    Fixture f;
+    auto& cache = *f.cache;
+    auto info = MakeInfo();
+    info.type = VideoCommon::ImageType::e2D;
+    info.format = VideoCore::Surface::PixelFormat::A8B8G8R8_UNORM;
+    info.size = {64, 64, 1};
+    info.block = {0, 0, 0};
+    info.resources = {1, 1};
+    info.native_tiling = false;
+
+    // Another channel, with an address space of its own.
+    auto memory = std::make_shared<Tegra::MemoryManager>(f.system, f.device, 32, 1ULL << 31, 16);
+    memory->BindRasterizer(&f.rasterizer);
+    memory->Map(0x100000, 0x20000, 0x10000, Tegra::PTEKind::PITCH, true);
+    Tegra::Control::ChannelState channel{1};
+    channel.memory_manager = memory.get();
+    channel.payload.emplace(f.system, *memory, channel);
+    cache.CreateChannel(channel);
+
+    const auto id = Access::Insert(cache, info, 0x100000, 0x10000);
+    Access::WriteGpu(cache, id, std::vector<u8>(Size, 0x3C));
+    VideoCommon::BufferImageCopy copy{};
+    copy.buffer_row_length = padded ? 128 : 64;
+    copy.buffer_image_height = 2;
+    copy.buffer_size = copy.buffer_row_length * 4 * 2;
+    copy.image_subresource = {.base_level = 0, .base_layer = 0, .num_layers = 1};
+    copy.image_extent = {64, 2, 1};
+
+    std::memset(f.bytes + First, 0x5A, copy.buffer_size);
+    std::memset(f.bytes + Second, 0x5A, copy.buffer_size);
+    cache.BindToChannel(1);
+    cache.DownloadImageIntoBuffer(&Access::Image(cache, id), TestBufferType{}, 0, std::array{copy},
+                                  Destination, copy.buffer_size);
+    if (landing != Landing::Uncommitted) {
+        cache.CommitAsyncFlushes();
+    }
+    cache.BindToChannel(0);
+    if (closed) {
+        channel.payload.reset();
+        memory.reset();
+    }
+    if (landing == Landing::Fence) {
+        cache.PopAsyncFlushes();
+    } else {
+        Access::LandQueuedDownloads(cache);
+    }
+
+    CHECK(f.bytes[First] == 0x5A);
+    CHECK(f.bytes[First + copy.buffer_size - 1] == 0x5A);
+    CHECK(f.bytes[Second] == (closed ? 0x5A : 0x3C));
+    CHECK(f.bytes[Second + copy.buffer_row_length * 4] == (closed ? 0x5A : 0x3C));
+    if (landing == Landing::Uncommitted) {
+        cache.CommitAsyncFlushes();
+    }
+    if (landing != Landing::Fence) {
+        cache.PopAsyncFlushes();
+    }
+    CHECK_FALSE(cache.ShouldWaitAsyncFlushes());
+    cache.EraseChannel(1);
 }
 
 TEST_CASE("A render target made again at another size", "[video_core][texture_cache][writeback]") {

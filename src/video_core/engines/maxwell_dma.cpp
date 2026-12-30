@@ -530,7 +530,25 @@ void MaxwellDMA::CopyBlockLinearToPitch() {
         copy_info.length_x = regs.line_length_in;
         copy_info.length_y = regs.line_count;
         auto& accelerate = rasterizer->AccessAccelerateDMA();
-        if (accelerate.ImageToBuffer(copy_info, src_operand, dst_operand)) {
+        const u64 row_bytes = u64{bytes_per_pixel} * regs.line_length_in;
+        const u64 span =
+            regs.line_count == 0 ? 0 : u64{dst_operand.pitch} * (regs.line_count - 1) + row_bytes;
+        if (memory_manager.MaxContinuousRange(regs.offset_out, span) == span) {
+            if (accelerate.ImageToBuffer(copy_info, src_operand, dst_operand)) {
+                return;
+            }
+        } else if (accelerate.ImageToMemory(copy_info, src_operand, dst_operand,
+                                            intermediate_buffer)) {
+            // No buffer has the destination as one span. Only the rows are written; what only the
+            // GPU has of the images and buffers around them goes to guest memory before.
+            memory_manager.FlushRegion(regs.offset_out, span);
+            const size_t block =
+                dst_operand.pitch == row_bytes ? intermediate_buffer.size() : row_bytes;
+            for (size_t offset = 0; offset < intermediate_buffer.size();
+                 offset += (std::max<size_t>)(dst_operand.pitch, block)) {
+                memory_manager.WriteBlock(regs.offset_out + offset,
+                                          intermediate_buffer.data() + offset, block);
+            }
             return;
         }
     }
@@ -586,7 +604,9 @@ void MaxwellDMA::CopyBlockLinearToPitch() {
     const bool src_native = NativeTilingAt(src_operand.address, src_size);
     Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead> tmp_read_buffer(
         memory_manager, src_operand.address, src_size, &read_buffer);
-    Tegra::Memory::GpuGuestMemoryScoped<u8, Tegra::Memory::GuestMemoryFlags::UnsafeReadCachedWrite>
+    // The bytes between the lines stay as they are, wherever they are newest. The write tells the
+    // buffers itself: skip_cpu_inner_invalidation would drop a cached one.
+    Tegra::Memory::GpuGuestMemoryScoped<u8, Tegra::Memory::GuestMemoryFlags::SafeReadWrite>
         tmp_write_buffer(memory_manager, LowestLine(regs.offset_out, regs.pitch_out, lines),
                          dst_size, &write_buffer);
     // Lines that go down or overlap are put in order aside.

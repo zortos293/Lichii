@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstring>
@@ -12,6 +13,7 @@
 #include <optional>
 #include <semaphore>
 #include <span>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -494,9 +496,8 @@ struct Fixture {
         memory->Map(SplitPages + 0x1000, First + 0x4000, 0x1000, Tegra::PTEKind::PITCH, false);
     }
 
-    /// Writes to the split pages with the GPU. A DMA copy from an image always goes on past the
-    /// first page instead of to the second one's place. A draw does where storage buffers don't
-    /// bind sparse memory (DrawStrays).
+    /// Writes to the split pages with the GPU. Where storage buffers don't bind sparse memory, a
+    /// draw writes only the first one.
     [[nodiscard]] bool TryWriteSplit(SplitWrite write) {
         if (write == SplitWrite::Draw) {
             Draw(SplitPages, 2 * ImageWords);
@@ -514,14 +515,10 @@ struct Fixture {
         return blitted;
     }
 
-    /// Whether a draw wrote to the first of the split pages, as it does on every driver, and
-    /// whether it went on past it.
-    struct SplitDraw {
-        bool drew;
-        bool strayed;
-    };
-    SplitDraw ReadSplitDraw() {
-        return {Read(Other)[0] != 0, Read(Other + 0x1000)[0] != 0};
+    /// Whether a GPU write reached the first of the split pages, and not the one between them in
+    /// device memory.
+    bool SplitWritten() {
+        return Read(Other)[0] != 0 && Read(Other + 0x1000)[0] == 0;
     }
 
     void SetDma(u32 byte_offset, u32 word) {
@@ -917,22 +914,12 @@ TEST_CASE("A GPU write over split pages doesn't keep a dispatch from an image's 
     }
     f.Dispatch(Neighbour);
     CHECK(Count(f.Read(Neighbour), 7) == ImageWords);
-    // It went on past the first page instead of to the second one's place. Where storage buffers
-    // bind sparse memory, only the DMA copy does.
+    // It didn't go on past the first page. The DMA copy wrote the second one where it is.
     CHECK(f.Read(Other)[0] == written);
+    CHECK(f.Read(Other + 0x1000)[0] == 0);
     if (written == 9) {
-        CHECK(f.Read(Other + 0x1000)[0] == 9);
+        CHECK(f.Read(Other + 0x4000)[0] == 9);
     }
-}
-
-/// Whether the draws to the split pages strayed. Says so if they didn't: what follows them then
-/// passes whatever becomes of stray writes.
-static bool DrawsStray(const Fixture::SplitDraw& draw) {
-    REQUIRE(draw.drew);
-    if (!draw.strayed) {
-        WARN("Storage buffers bind sparse memory here: a draw over split pages doesn't stray");
-    }
-    return draw.strayed;
 }
 
 TEST_CASE("A dispatch adds to what a DMA fill or copy left after a GPU write over split pages",
@@ -946,7 +933,6 @@ TEST_CASE("A dispatch adds to what a DMA fill or copy left after a GPU write ove
     f.Blit(Copies, Between);
     f.Dispatch(Between); // The buffer and the image hold the same words
     u32 expected = 4;
-    bool fill_is_last = true;
     SECTION("a fill") {
         REQUIRE(f.TryWriteSplit(write));
         f.Fill(3, Between);
@@ -973,16 +959,10 @@ TEST_CASE("A dispatch adds to what a DMA fill or copy left after a GPU write ove
     SECTION("the write is after the fill") {
         f.Fill(3, Between);
         REQUIRE(f.TryWriteSplit(write));
-        fill_is_last = false;
     }
     f.Dispatch(Between);
-    const std::vector<u32> words = f.Read(Between);
-    const bool strays = write != SplitWrite::Draw || DrawsStray(f.ReadSplitDraw());
-    if (!fill_is_last && strays) {
-        // The buffer may have lost the fill, which the image never got: its old words are left
-        expected = 7;
-    }
-    CHECK(Count(words, expected) == ImageWords);
+    CHECK(Count(f.Read(Between), expected) == ImageWords);
+    CHECK(f.SplitWritten());
 }
 
 TEST_CASE("Transform feedback over split pages doesn't keep a dispatch from an image's contents",
@@ -1113,16 +1093,7 @@ static bool DispatchRecorded(Fixture& f, GPUVAddr address) {
 
 TEST_CASE("A dispatch recorded for the render thread adds to what a DMA fill or copy left",
           "[video_core][vulkan][compute_storage_images][gpu_split][render_follower]") {
-    // A dispatch takes the stray writes when the back of the split records it, and the render
-    // thread tells the images when it plays it. The last one here is recorded before it plays.
-    enum class Order {
-        WriteFill,
-        WriteCopy,
-        /// Another dispatch takes the write: the fill has to wait until that one was played
-        WriteDispatchFill,
-        /// The last dispatch takes the write
-        FillWrite,
-    };
+    enum class Order { WriteFill, WriteCopy, WriteDispatchFill, FillWrite };
     const Order order =
         GENERATE(Order::WriteFill, Order::WriteCopy, Order::WriteDispatchFill, Order::FillWrite);
     const SplitWrite write = GENERATE(SplitWrite::Draw, SplitWrite::ImageCopy);
@@ -1183,14 +1154,10 @@ TEST_CASE("A dispatch recorded for the render thread adds to what a DMA fill or 
     }
     REQUIRE(written);
     CHECK(recorded);
-    bool strays = true;
-    if (write == SplitWrite::Draw) {
-        Fixture::SplitDraw draw{};
-        split.Run([&] { draw = f.ReadSplitDraw(); });
-        strays = DrawsStray(draw);
-    }
-    // The buffer may have lost a fill before the write: the image's old words are left
-    CHECK(Count(words, order == Order::FillWrite && strays ? 7 : 4) == ImageWords);
+    CHECK(Count(words, 4) == ImageWords);
+    bool split_written = false;
+    split.Run([&] { split_written = f.SplitWritten(); });
+    CHECK(split_written);
 }
 
 TEST_CASE("A Switch 2 clear of a colour target to zero reaches the buffers under it",
@@ -1256,4 +1223,216 @@ TEST_CASE("A dispatch leaves a target it can't take scaled",
     CHECK(f.watch.pass_widths == cleared);
     CHECK(f.watch.dispatches != 0);
     CHECK(f.watch.dispatches_in_pass == 0);
+}
+
+TEST_CASE("Lines of two images copied side by side, also to split pages, are all kept",
+          "[video_core][vulkan][compute_storage_images]") {
+    const bool split = GENERATE(false, true);
+    const bool gpu_read = GENERATE(false, true);
+    const bool skip = GENERATE(false, true);
+    CAPTURE(split, gpu_read, skip);
+    const ScopedSkipInvalidation skipping{skip};
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    f.layout = Fermi2D::MemoryLayout::BlockLinear;
+    // The right one ends with this mapping
+    constexpr GPUVAddr Target = GpuBase + 0x200000;
+    constexpr DAddr Device = DeviceBase + (Other - GpuBase);
+    const DAddr second = split ? 0x4000 : 0x1000;
+    f.memory->Map(Target, Device, 0x1000, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(Target + 0x1000, Device + second, 0x1000, Tegra::PTEKind::PITCH, false);
+    const auto draw = [&f](u32 left, u32 right) {
+        f.Write(Lines + 0x2000, left);
+        f.Write(Lines + 0x3000, right);
+        return f.TryBlit(Lines + 0x2000, Lines) && f.TryBlit(Lines + 0x3000, Lines + 0x1000);
+    };
+    REQUIRE(draw(9, 5));
+    // The first copy of an image always goes through guest memory
+    f.CopyToLines(Lines, Copies, 2 * ImagePitch);
+    f.CopyToLines(Lines + 0x1000, Copies, 2 * ImagePitch);
+    REQUIRE(draw(7, 6));
+    f.Dispatch(Other);
+    f.Dispatch(Other + second);
+    f.CopyToLines(Lines, Target, 2 * ImagePitch);
+    f.memory->FlushCaching();
+    f.CopyToLines(Lines + 0x1000, Target + ImagePitch, 2 * ImagePitch);
+    f.memory->FlushCaching();
+    if (gpu_read) {
+        f.Dispatch(Other);
+        f.Dispatch(Other + second);
+    }
+    const u32 added = gpu_read ? 1 : 0;
+    for (const GPUVAddr page : {Other, Other + second}) {
+        const std::vector<u32> words = f.Read(page);
+        CHECK(Count(words, 7 + added) == ImageWords / 2);
+        CHECK(Count(words, 6 + added) == ImageWords / 2);
+    }
+}
+
+TEST_CASE("Lines copied from an image leave what the GPU wrote between them",
+          "[video_core][vulkan][compute_storage_images]") {
+    const bool split = GENERATE(false, true);
+    const bool gpu_read = GENERATE(false, true);
+    const bool skip = GENERATE(false, true);
+    const bool first_copy = GENERATE(false, true); // Through guest memory
+    CAPTURE(split, gpu_read, skip, first_copy);
+    const ScopedSkipInvalidation skipping{skip};
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    f.layout = Fermi2D::MemoryLayout::BlockLinear;
+    constexpr GPUVAddr Target = GpuBase + 0x200000;
+    constexpr DAddr Device = DeviceBase + (Other - GpuBase);
+    const DAddr second = split ? 0x4000 : 0x1000;
+    f.memory->Map(Target, Device, 0x1000, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(Target + 0x1000, Device + second, 0x1000, Tegra::PTEKind::PITCH, false);
+    f.Write(Lines + 0x2000, 5);
+    REQUIRE(f.TryBlit(Lines + 0x2000, Lines));
+    if (!first_copy) {
+        f.CopyToLines(Lines, Copies, 2 * ImagePitch);
+    }
+    f.Write(Lines + 0x2000, 9);
+    REQUIRE(f.TryBlit(Lines + 0x2000, Lines));
+    f.Dispatch(Other);
+    f.Dispatch(Other + second);
+    f.CopyToLines(Lines, Target + ImagePitch, 2 * ImagePitch); // The last line ends the mapping
+    // Only a copy on the host leaves guest memory for later
+    u32 guest;
+    std::memcpy(&guest, f.Bytes(Other + ImagePitch), sizeof(guest));
+    CHECK((guest == 9) == (split || first_copy));
+    f.memory->FlushCaching();
+    if (gpu_read) {
+        f.Dispatch(Other);
+        f.Dispatch(Other + second);
+    }
+    const u32 added = gpu_read ? 1 : 0;
+    for (const GPUVAddr page : {Other, Other + second}) {
+        const std::vector<u32> words = f.Read(page);
+        CHECK(Count(words, 9 + added) == ImageWords / 2);
+        CHECK(Count(words, 1 + added) == ImageWords / 2);
+    }
+}
+
+TEST_CASE("An image is copied to split pages without being written back itself",
+          "[video_core][vulkan][compute_storage_images]") {
+    // Some images can't be: guest memory would give the copy their old contents.
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    f.MapSplit();
+    f.layout = Fermi2D::MemoryLayout::BlockLinear;
+    f.Write(Lines + 0x2000, 5);
+    REQUIRE(f.TryBlit(Lines + 0x2000, Lines));
+    f.CopyToLines(Lines, Copies, 2 * ImagePitch); // The first one goes through guest memory
+    f.Write(Lines + 0x2000, 9);
+    REQUIRE(f.TryBlit(Lines + 0x2000, Lines));
+    f.CopyToLines(Lines, SplitPages, 2 * ImagePitch);
+    f.memory->FlushCaching();
+    CHECK(Count(f.Read(Other), 9) == ImageWords / 2);
+    CHECK(Count(f.Read(Other + 0x4000), 9) == ImageWords / 2);
+    CHECK(f.Read(Other + 0x1000)[0] == 0);
+    u32 guest;
+    std::memcpy(&guest, f.Bytes(Lines), sizeof(guest));
+    CHECK(guest == 5);
+}
+
+TEST_CASE("Lines copied to split pages leave the rest of the images there",
+          "[video_core][vulkan][compute_storage_images]") {
+    const ScopedSkipInvalidation skip{GENERATE(false, true)};
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    f.MapSplit();
+    f.layout = Fermi2D::MemoryLayout::BlockLinear;
+    f.Write(Lines + 0x2000, 5);
+    REQUIRE(f.TryBlit(Lines + 0x2000, Lines));
+    f.CopyToLines(Lines, Copies, 2 * ImagePitch); // The first one goes through guest memory
+    f.Write(Lines + 0x2000, 9);
+    REQUIRE(f.TryBlit(Lines + 0x2000, Lines));
+    f.Write(Lines + 0x3000, 4);
+    REQUIRE(f.TryBlit(Lines + 0x3000, Other));
+    REQUIRE(f.TryBlit(Lines + 0x3000, Other + 0x4000));
+    f.CopyToLines(Lines, SplitPages, 2 * ImagePitch);
+    f.memory->FlushCaching();
+    for (const GPUVAddr page : {Other, Other + 0x4000}) {
+        const std::vector<u32> words = f.Read(page);
+        CHECK(Count(words, 9) == ImageWords / 2);
+        CHECK(Count(words, 4) == ImageWords / 2);
+    }
+}
+
+TEST_CASE("Lines copied to split pages stay over an older copy whose write-back waited",
+          "[video_core][vulkan][compute_storage_images]") {
+    const bool fence_between = GENERATE(false, true);
+    const bool dispatch_between = GENERATE(false, true);
+    const bool other_address = GENERATE(false, true);
+    const u32 shift = GENERATE(0U, ImagePitch / 2); // Over halves of the older lines
+    CAPTURE(fence_between, dispatch_between, other_address, shift);
+    std::atomic<bool> blocked{};
+    std::atomic<bool> unblocked{};
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    const auto unblock = [&unblocked] {
+        unblocked = true;
+        unblocked.notify_all();
+    };
+    SCOPE_EXIT {
+        unblock();
+    };
+    f.MapSplit();
+    f.layout = Fermi2D::MemoryLayout::BlockLinear;
+    const auto signal = [&f] { f.rasterizer->SignalFence([] {}); };
+    f.Write(Lines + 0x2000, 5);
+    REQUIRE(f.TryBlit(Lines + 0x2000, Lines));
+    f.CopyToLines(Lines, Copies, ImagePitch); // The first one goes through guest memory
+    f.Write(Lines + 0x2000, 7);
+    REQUIRE(f.TryBlit(Lines + 0x2000, Lines));
+    if (fence_between) {
+        // Keep the fencing thread at this fence, so that the next one stays committed. A fence
+        // with nothing to download could run its operation here instead.
+        f.CopyToLines(Lines, Copies, ImagePitch);
+        f.rasterizer->SignalFence([&, here = std::this_thread::get_id()] {
+            if (std::this_thread::get_id() != here) {
+                blocked = true;
+                unblocked.wait(false);
+            }
+        });
+        f.scheduler.Finish();
+        for (int i = 0; i < 10000 && !blocked; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
+        REQUIRE(blocked);
+    }
+    f.CopyToLines(Lines, other_address ? Other : SplitPages, ImagePitch); // Fills the first page
+    if (dispatch_between) {
+        f.Dispatch(Other);
+    }
+    if (fence_between) {
+        signal();
+    }
+    f.Write(Lines + 0x2000, 9);
+    REQUIRE(f.TryBlit(Lines + 0x2000, Lines));
+    f.CopyToLines(Lines, SplitPages + shift, 2 * ImagePitch);
+    f.memory->FlushCaching();
+    const auto count = [&f](GPUVAddr page, u32 value) {
+        std::vector<u32> words(ImageWords);
+        std::memcpy(words.data(), f.Bytes(page), ImageBytes);
+        return Count(words, value);
+    };
+    const u32 rest = dispatch_between ? 8 : 7;
+    const auto check = [&] {
+        CHECK(count(Other, 9) == ImageWords / 2);
+        CHECK(count(Other, rest) == ImageWords / 2);
+        CHECK(count(Other + 0x4000, 9) == ImageWords / 2);
+    };
+    check();
+    unblock();
+    // Once every fence there was has run, and one more
+    signal();
+    f.rasterizer->ReleaseFences(true);
+    check();
+    CHECK(Count(f.Read(Other), 9) == ImageWords / 2);
+    // Copies after that still wait for their own fence
+    f.CopyToLines(Lines, Other, ImagePitch);
+    CHECK(count(Other, 9) == ImageWords / 2);
+    signal();
+    f.rasterizer->ReleaseFences(true);
+    CHECK(count(Other, 9) == ImageWords);
 }

@@ -115,6 +115,16 @@ public:
     virtual bool ImageToBuffer(const DMA::ImageCopy& copy_info, const DMA::ImageOperand& src,
                                const DMA::BufferOperand& dst) = 0;
 
+    /// ImageToBuffer for a destination that isn't one span of device memory: waits for the host GPU
+    /// and leaves the lines in `lines`, dst.pitch apart, for the caller to write. They are empty,
+    /// and the copy is skipped, if the host refused a helper the copy needs.
+    virtual bool ImageToMemory([[maybe_unused]] const DMA::ImageCopy& copy_info,
+                               [[maybe_unused]] const DMA::ImageOperand& src,
+                               [[maybe_unused]] const DMA::BufferOperand& dst,
+                               [[maybe_unused]] Common::ScratchBuffer<u8>& lines) {
+        return false;
+    }
+
     virtual bool BufferToImage(const DMA::ImageCopy& copy_info, const DMA::BufferOperand& src,
                                const DMA::ImageOperand& dst) = 0;
 

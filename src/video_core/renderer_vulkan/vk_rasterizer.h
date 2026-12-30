@@ -90,6 +90,10 @@ public:
     bool ImageToBuffer(const Tegra::DMA::ImageCopy& copy_info, const Tegra::DMA::ImageOperand& src,
                        const Tegra::DMA::BufferOperand& dst) override;
 
+    bool ImageToMemory(const Tegra::DMA::ImageCopy& copy_info, const Tegra::DMA::ImageOperand& src,
+                       const Tegra::DMA::BufferOperand& dst,
+                       Common::ScratchBuffer<u8>& lines) override;
+
     bool BufferToImage(const Tegra::DMA::ImageCopy& copy_info, const Tegra::DMA::BufferOperand& src,
                        const Tegra::DMA::ImageOperand& dst) override;
 
@@ -104,11 +108,8 @@ private:
     template <bool IS_IMAGE_UPLOAD>
     bool DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
                             const Tegra::DMA::BufferOperand& src,
-                            const Tegra::DMA::ImageOperand& dst);
-
-    /// Has the images forget what stray writes may have taken from the buffers. For before a fill
-    /// or a copy is noted: a later dispatch that took them would have the images forget that too.
-    void ApplyStrayWrites();
+                            const Tegra::DMA::ImageOperand& dst,
+                            Common::ScratchBuffer<u8>* lines = nullptr);
 
     BufferCache& buffer_cache;
     TextureCache& texture_cache;

@@ -700,6 +700,12 @@ public:
         const Tegra::DMA::ImageCopy& copy_info, const Tegra::DMA::BufferOperand& buffer_operand,
         const Tegra::DMA::ImageOperand& image_operand, ImageId image_id, bool modifies_image);
 
+    /// Waits for the host GPU and leaves the first `size` bytes of what `copies` copy in `data`, or
+    /// nothing without memory for a helper. Downloads queued before are in guest memory then, so
+    /// that `data` can be written there at once.
+    void ReadImage(Image& image, std::span<const BufferImageCopy> copies, size_t size,
+                   std::optional<bool> stencil_low_override, Common::ScratchBuffer<u8>& data);
+
     void DownloadImageIntoBuffer(Image* image, BufferType buffer, size_t buffer_offset,
                                  std::span<const VideoCommon::BufferImageCopy> copies,
                                  GPUVAddr address = 0, size_t size = 0,
@@ -1313,6 +1319,7 @@ private:
     u32 swizzle_slices_per_batch = 0;
 
     struct BufferDownload {
+        std::weak_ptr<Tegra::MemoryManager> memory; ///< The address space `address` is in
         GPUVAddr address;
         size_t size;
         size_t data_offset{};
@@ -1338,6 +1345,11 @@ private:
     std::vector<AsyncBuffer> uncommitted_async_buffers;
     std::deque<std::vector<AsyncBuffer>> async_buffers;
     std::deque<AsyncBuffer> async_buffers_death_ring;
+
+    /// Writes downloads that the host GPU has made to guest memory, and empties both lists.
+    void LandDownloads(std::vector<PendingDownload>& downloads, std::vector<AsyncBuffer>& buffers);
+    /// Writes what is queued to guest memory before its fence. The host GPU must be idle.
+    void LandQueuedDownloads();
 
     struct LRUItemParams {
         using ObjectType = ImageId;

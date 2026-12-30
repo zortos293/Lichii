@@ -3753,8 +3753,6 @@ struct RasterizerVulkan::UnlentDispatch {
     std::optional<u32> publish_collision_index;
     boost::container::small_vector<VideoCommon::Nx2UnlentListCopy<VkBuffer>, 4> list_copies;
     ComputeStorageWrites written_storage_buffers;
-    /// BufferCache::TakeStrayWrites
-    boost::container::small_vector<std::pair<DAddr, size_t>, 1> stray_writes;
     std::optional<VideoCommon::Nx2UnlentReadDownload<VkBuffer, StagingBufferRef>> early_download;
     u64 position{};
 
@@ -3943,9 +3941,6 @@ bool RasterizerVulkan::TryUnlendDispatch() {
                     pipeline->ConfigureBack(*kepler_compute, *gpu_memory, buffer_cache,
                                             dispatch.half, UnlendCapture());
                     CollectComputeStorageWrites(dispatch.written_storage_buffers);
-                    buffer_cache.TakeStrayWrites([&dispatch](DAddr device_addr, size_t size) {
-                        dispatch.stray_writes.emplace_back(device_addr, size);
-                    });
                     if (indirect_address) {
                         const auto [buffer, offset] =
                             VideoCommon::ObtainIndirectBuffer(buffer_cache, *indirect_address);
@@ -4009,9 +4004,6 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
     FlushWork(true);
     buffer_cache_runtime.Arena().PlayWriteWait(dispatch.half.commands.TakeWriteWait());
     std::scoped_lock lock{texture_cache.mutex};
-    for (const auto& [device_addr, size] : dispatch.stray_writes) {
-        texture_cache.ForgetBufferContents(device_addr, size);
-    }
     auto& slots = buffer_cache_runtime.Nx2Slots();
     if (dispatch.list_slot && !slots.Held(*dispatch.list_slot)) {
         split.NoteUnlentSlotUnheld();
@@ -4201,9 +4193,6 @@ void RasterizerVulkan::DispatchCompute() {
     }
     ComputeStorageWrites written_storage_buffers;
     CollectComputeStorageWrites(written_storage_buffers);
-    buffer_cache.TakeStrayWrites([this](DAddr device_addr, size_t size) {
-        texture_cache.ForgetBufferContents(device_addr, size);
-    });
     SCOPE_EXIT {
         if (!frame_dump.Capturing()) {
             return;
@@ -7400,12 +7389,6 @@ AccelerateDMA::AccelerateDMA(BufferCache& buffer_cache_, TextureCache& texture_c
                              Scheduler& scheduler_)
     : buffer_cache{buffer_cache_}, texture_cache{texture_cache_}, scheduler{scheduler_} {}
 
-void AccelerateDMA::ApplyStrayWrites() {
-    buffer_cache.TakeStrayWrites([this](DAddr device_addr, size_t size) {
-        texture_cache.ForgetBufferContents(device_addr, size);
-    });
-}
-
 bool AccelerateDMA::BufferClear(GPUVAddr src_address, u64 amount, u32 value) {
     RENDER_LEND_RESULT(BufferClear(src_address, amount, value))
     // The host fills whole words only, and a buffer's size is a 32-bit count of bytes
@@ -7420,7 +7403,6 @@ bool AccelerateDMA::BufferClear(GPUVAddr src_address, u64 amount, u32 value) {
         }
         buffer_cache.Nx2CollectListCopies(false);
     }
-    ApplyStrayWrites();
     // The buffers have the words now, or take them from the caller's guest write.
     texture_cache.NoteBufferReplaced(src_address, amount * sizeof(u32));
     return fills;
@@ -7440,7 +7422,6 @@ bool AccelerateDMA::BufferCopy(GPUVAddr src_address, GPUVAddr dest_address, u64 
     // (pitch linear data textures such as Kirby Air Riders' vertex lighting) would keep their old
     // contents, and stale pages would skip the upload of images made there later.
     if (copied) {
-        ApplyStrayWrites();
         texture_cache.WriteDmaCopy(src_address, dest_address, amount, gpu_written);
     }
     return copied;
@@ -7449,17 +7430,23 @@ bool AccelerateDMA::BufferCopy(GPUVAddr src_address, GPUVAddr dest_address, u64 
 template <bool IS_IMAGE_UPLOAD>
 bool AccelerateDMA::DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
                                        const Tegra::DMA::BufferOperand& buffer_operand,
-                                       const Tegra::DMA::ImageOperand& image_operand) {
-    RENDER_LEND_RESULT(DmaBufferImageCopy<IS_IMAGE_UPLOAD>(copy_info, buffer_operand, image_operand))
+                                       const Tegra::DMA::ImageOperand& image_operand,
+                                       Common::ScratchBuffer<u8>* lines) {
+    RENDER_LEND_RESULT(
+        DmaBufferImageCopy<IS_IMAGE_UPLOAD>(copy_info, buffer_operand, image_operand, lines))
     std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
     const auto image_id =
         texture_cache.DmaImageId(image_operand, copy_info, buffer_operand, IS_IMAGE_UPLOAD);
     if (image_id == VideoCommon::NULL_IMAGE_ID) {
         return false;
     }
-    const u64 size = u64{buffer_operand.pitch} * buffer_operand.height;
+    u64 size = u64{buffer_operand.pitch} * buffer_operand.height;
     if (size == 0 || size > (std::numeric_limits<u32>::max)()) {
         return false;
+    }
+    if constexpr (!IS_IMAGE_UPLOAD) {
+        // To the end of the last row: other memory can follow it.
+        size -= buffer_operand.pitch - u64{image_operand.bytes_per_pixel} * copy_info.length_x;
     }
     const u32 buffer_size = static_cast<u32>(size);
     const auto prepare_image = [&] {
@@ -7484,13 +7471,28 @@ bool AccelerateDMA::DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
                 buffer_operand.address % 4 != 0 || image->OutOfMemory() ||
                 level >= image->HostMipLevels() ||
                 copy.image_extent.height > copy.buffer_image_height ||
-                u64{copy.buffer_row_length} * copy.image_extent.height * 4 > size ||
+                (u64{copy.buffer_row_length} * (copy.image_extent.height - 1) +
+                 copy.image_extent.width) * 4 > size ||
                 u64{static_cast<u32>(copy.image_offset.x)} + copy.image_extent.width >
                     (std::max)(image->info.size.width >> level, 1U) ||
                 u64{static_cast<u32>(copy.image_offset.y)} + copy.image_extent.height >
                     (std::max)(image->info.size.height >> level, 1U)) {
                 return false;
             }
+        }
+    }
+    std::optional<bool> stencil_low_override;
+    if (image_operand.remap == Tegra::DMA::RemapKind::RotateRight1) {
+        stencil_low_override = true;
+    } else if (image_operand.remap == Tegra::DMA::RemapKind::RotateLeft1) {
+        stencil_low_override = false;
+    }
+    if constexpr (!IS_IMAGE_UPLOAD) {
+        if (lines != nullptr) {
+            const auto& [image, copy] = download;
+            texture_cache.ReadImage(*image, std::span{&copy, 1}, buffer_size, stencil_low_override,
+                                    *lines);
+            return true;
         }
     }
     static constexpr auto sync_info = VideoCommon::ObtainBufferSynchronize::FullSynchronize;
@@ -7530,12 +7532,6 @@ bool AccelerateDMA::DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
         if (offset % BytesPerBlock(image->info.format)) {
             return false;
         }
-        std::optional<bool> stencil_low_override;
-        if (image_operand.remap == Tegra::DMA::RemapKind::RotateRight1) {
-            stencil_low_override = true;
-        } else if (image_operand.remap == Tegra::DMA::RemapKind::RotateLeft1) {
-            stencil_low_override = false;
-        }
         texture_cache.DownloadImageIntoBuffer(image, buffer->Handle(), offset, copy_span,
                                               buffer_operand.address, buffer_size,
                                               stencil_low_override);
@@ -7547,6 +7543,13 @@ bool AccelerateDMA::ImageToBuffer(const Tegra::DMA::ImageCopy& copy_info,
                                   const Tegra::DMA::ImageOperand& image_operand,
                                   const Tegra::DMA::BufferOperand& buffer_operand) {
     return DmaBufferImageCopy<false>(copy_info, buffer_operand, image_operand);
+}
+
+bool AccelerateDMA::ImageToMemory(const Tegra::DMA::ImageCopy& copy_info,
+                                  const Tegra::DMA::ImageOperand& image_operand,
+                                  const Tegra::DMA::BufferOperand& buffer_operand,
+                                  Common::ScratchBuffer<u8>& lines) {
+    return DmaBufferImageCopy<false>(copy_info, buffer_operand, image_operand, &lines);
 }
 
 bool AccelerateDMA::BufferToImage(const Tegra::DMA::ImageCopy& copy_info,

@@ -4766,22 +4766,12 @@ void TextureCache<P>::CommitAsyncFlushes() {
 }
 
 template <class P>
-void TextureCache<P>::PopAsyncFlushes() {
-    if (committed_downloads.empty()) {
-        return;
-    }
-    VideoCommon::Nx2Profile::Scope profile_scope{VideoCommon::Nx2Profile::Zone::TextureCache};
+void TextureCache<P>::LandDownloads(std::vector<PendingDownload>& downloads,
+                                    std::vector<AsyncBuffer>& buffers) {
     if constexpr (IMPLEMENTS_ASYNC_DOWNLOADS) {
-        const auto& download_ids = committed_downloads.front();
-        if (download_ids.empty()) {
-            committed_downloads.pop_front();
-            async_buffers.pop_front();
-            return;
-        }
-        auto download_map = std::move(async_buffers.front());
-        for (size_t i = download_ids.size(); i > 0; i--) {
-            auto& download_info = download_ids[i - 1];
-            auto& download_buffer = download_map[download_info.async_buffer_id];
+        for (size_t i = downloads.size(); i > 0; i--) {
+            auto& download_info = downloads[i - 1];
+            auto& download_buffer = buffers[download_info.async_buffer_id];
             if (download_info.is_swizzle) {
                 ImageBase& image = download_info.GetImage(slot_images);
                 if constexpr (requires { runtime.IsFree(u64{}); }) {
@@ -4824,26 +4814,64 @@ void TextureCache<P>::PopAsyncFlushes() {
                 const BufferDownload& buffer_info = slot_buffer_downloads[download_info.object_id];
                 std::span<u8> download_span = download_buffer.mapped_span.subspan(
                     download_buffer.offset + buffer_info.data_offset);
+                // Another channel can be bound by now. Without its address space, nothing says
+                // which memory the download was for.
+                const std::shared_ptr<Tegra::MemoryManager> memory = buffer_info.memory.lock();
+                if (!memory) {
+                    slot_buffer_downloads.erase(download_info.object_id);
+                    continue;
+                }
                 if (buffer_info.row_pitch != 0) {
                     for (u32 row = 0; row < buffer_info.rows; ++row) {
                         const size_t offset = static_cast<size_t>(row) * buffer_info.row_pitch;
-                        gpu_memory->WriteBlockUnsafe(buffer_info.address + offset,
-                                                     download_span.data() + offset,
-                                                     buffer_info.row_bytes);
-                        ClearStaleGpu(*gpu_memory, buffer_info.address + offset,
-                                      buffer_info.row_bytes);
+                        memory->WriteBlockUnsafe(buffer_info.address + offset,
+                                                 download_span.data() + offset,
+                                                 buffer_info.row_bytes);
+                        ClearStaleGpu(*memory, buffer_info.address + offset, buffer_info.row_bytes);
                     }
                 } else {
-                    gpu_memory->WriteBlockUnsafe(buffer_info.address, download_span.data(),
-                                                 buffer_info.size);
-                    ClearStaleGpu(*gpu_memory, buffer_info.address, buffer_info.size);
+                    memory->WriteBlockUnsafe(buffer_info.address, download_span.data(),
+                                             buffer_info.size);
+                    ClearStaleGpu(*memory, buffer_info.address, buffer_info.size);
                 }
                 slot_buffer_downloads.erase(download_info.object_id);
             }
         }
-        for (auto& download_buffer : download_map) {
+        downloads.clear();
+        for (auto& download_buffer : buffers) {
             async_buffers_death_ring.emplace_back(download_buffer);
         }
+        buffers.clear();
+    }
+}
+
+template <class P>
+void TextureCache<P>::LandQueuedDownloads() {
+    if constexpr (IMPLEMENTS_ASYNC_DOWNLOADS) {
+        // Their fences still pop the batches, empty now.
+        for (size_t i = 0; i < committed_downloads.size(); ++i) {
+            LandDownloads(committed_downloads[i], async_buffers[i]);
+        }
+        // Images are only staged when they are committed.
+        std::vector<PendingDownload> buffers;
+        std::erase_if(uncommitted_downloads, [&buffers](const PendingDownload& download) {
+            if (!download.is_swizzle) {
+                buffers.push_back(download);
+            }
+            return !download.is_swizzle;
+        });
+        LandDownloads(buffers, uncommitted_async_buffers);
+    }
+}
+
+template <class P>
+void TextureCache<P>::PopAsyncFlushes() {
+    if (committed_downloads.empty()) {
+        return;
+    }
+    VideoCommon::Nx2Profile::Scope profile_scope{VideoCommon::Nx2Profile::Zone::TextureCache};
+    if constexpr (IMPLEMENTS_ASYNC_DOWNLOADS) {
+        LandDownloads(committed_downloads.front(), async_buffers.front());
         committed_downloads.pop_front();
         async_buffers.pop_front();
     } else {
@@ -5293,6 +5321,35 @@ std::pair<typename TextureCache<P>::Image*, BufferImageCopy> TextureCache<P>::Dm
 }
 
 template <class P>
+void TextureCache<P>::ReadImage(Image& image, std::span<const BufferImageCopy> copies, size_t size,
+                                std::optional<bool> stencil_low_override,
+                                Common::ScratchBuffer<u8>& data) {
+    // Each waits for the host GPU: how many, every 10 s.
+    static u64 reads{};
+    static std::chrono::steady_clock::time_point next_report{};
+    ++reads;
+    if (const auto now = std::chrono::steady_clock::now(); now >= next_report) {
+        next_report = now + std::chrono::seconds{10};
+        LOG_INFO(HW_GPU,
+                 "DMA copies from images to split pages: {} since the last report, each waited "
+                 "for the host GPU",
+                 std::exchange(reads, 0));
+    }
+    const auto map = runtime.DownloadStagingBuffer(size);
+    std::array buffers{map.buffer};
+    std::array offsets{static_cast<size_t>(map.offset)};
+    if (!image.TryDownloadMemory(buffers, offsets, copies, stencil_low_override)) {
+        NoteRefusedHelper("copy", image);
+        data.resize_destructive(0);
+        return;
+    }
+    runtime.Finish();
+    LandQueuedDownloads();
+    data.resize_destructive(size);
+    std::memcpy(data.data(), map.mapped_span.data(), size);
+}
+
+template <class P>
 void TextureCache<P>::DownloadImageIntoBuffer(typename TextureCache<P>::Image* image,
                                               typename TextureCache<P>::BufferType buffer,
                                               size_t buffer_offset,
@@ -5300,7 +5357,7 @@ void TextureCache<P>::DownloadImageIntoBuffer(typename TextureCache<P>::Image* i
                                               GPUVAddr address, size_t size,
                                               std::optional<bool> stencil_low_override) {
     if constexpr (IMPLEMENTS_ASYNC_DOWNLOADS) {
-        BufferDownload new_buffer_download{address, size};
+        BufferDownload new_buffer_download{gpu_memory->weak_from_this(), address, size};
         if (copies.size() == 1) {
             const auto& copy = copies.front();
             const u32 block_width = VideoCore::Surface::DefaultBlockWidth(image->info.format);
