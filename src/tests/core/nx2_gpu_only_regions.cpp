@@ -628,6 +628,60 @@ TEST_CASE("nx2:gpu 216 maps cacheable uncompressed 64 KiB tiles into lazily-back
     });
 }
 
+TEST_CASE("nx2:gpu 216 on part of a GPU-only region's tile leaves the rest of the tile mapped",
+          "[core][nx2_gsv]") {
+    WithGpuOnlyRegion(0x040078001CCF6000ULL, [](const auto& send_216, MappingEvents& events, auto) {
+        const auto map = [&](u64 at, u64 size, u64 offset) {
+            send_216({RegionStart + at, size, 0, 1, 0, 0xfe, 0x6, 0, 0, 1, 0, offset});
+        };
+        const auto unmap = [&](u64 at, u64 size) {
+            send_216({RegionStart + at, size, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+        };
+        using Ranges = std::map<u64, u64>; ///< Offset in the region -> size
+        // The ranges that no longer show the game's memory, whether the region has its own or not.
+        const auto take_restored = [&] {
+            std::scoped_lock lk{events.mutex};
+            Ranges ranges;
+            for (const auto& [gpu, cpu, size] : events.maps) {
+                CHECK(ranges.emplace(gpu - RegionStart, size).second);
+            }
+            for (const auto& [gpu, size] : events.unmaps) {
+                CHECK(ranges.emplace(gpu - RegionStart, size).second);
+            }
+            events.maps.clear();
+            events.unmaps.clear();
+            return ranges;
+        };
+
+        // An unmap of the middle, then of everything.
+        map(0, 0x50000, 0x100000);
+        take_restored();
+        unmap(0x20000, 0x10000);
+        CHECK(take_restored() == Ranges{{0x20000, 0x10000}});
+        unmap(0, 0x50000);
+        CHECK(take_restored() == Ranges{{0, 0x20000}, {0x30000, 0x20000}});
+        unmap(0, 0x50000);
+        CHECK(take_restored().empty());
+
+        // Another tile over the middle, then one over the ends of both that are left of the first.
+        map(0, 0x50000, 0x100000);
+        map(0x20000, 0x10000, 0x200000);
+        map(0x10000, 0x30000, 0x300000);
+        take_restored();
+        unmap(0, 0x50000);
+        CHECK(take_restored() == Ranges{{0, 0x10000}, {0x10000, 0x30000}, {0x40000, 0x10000}});
+
+        // An unmap that reaches over the ends of two tiles.
+        map(0, 0x20000, 0x100000);
+        map(0x20000, 0x20000, 0x200000);
+        take_restored();
+        unmap(0x10000, 0x20000);
+        CHECK(take_restored() == Ranges{{0x10000, 0x10000}, {0x20000, 0x10000}});
+        unmap(0, 0x40000);
+        CHECK(take_restored() == Ranges{{0, 0x10000}, {0x30000, 0x10000}});
+    });
+}
+
 TEST_CASE("nx2:gpu 216 preserves a temporary world-map writer before its pages change",
           "[core][nx2_gsv]") {
     WithGpuOnlyRegion(Settings::MarioKartWorldProgramId, [](const auto& send_216,
