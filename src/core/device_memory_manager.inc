@@ -1313,6 +1313,18 @@ bool DeviceMemoryManager<Traits>::IsRangeCached(DAddr addr, size_t size) const {
 }
 
 template <typename Traits>
+bool DeviceMemoryManager<Traits>::IsAnyPageCached(DAddr addr, size_t size) const {
+    const size_t page_end = Common::DivCeil(addr + size, Memory::LICHII_PAGESIZE);
+    for (size_t page = addr >> Memory::LICHII_PAGEBITS; page < page_end; ++page) {
+        if (cached_pages->at(page >> subentries_shift).Count(page).load(
+                std::memory_order_acquire) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template <typename Traits>
 bool DeviceMemoryManager<Traits>::IsRangeUnbackedZero(DAddr addr, size_t size) const {
     if (size == 0) {
         return true;

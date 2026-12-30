@@ -541,6 +541,10 @@ public:
                 Common::AlignDown(device_addr, Core::DEVICE_PAGESIZE));
     }
 
+    /// The device range is freed and its GPU data was dropped (WriteMemory): forgets the downloads
+    /// still to land there and the guest reads seen there, GPU-modified or not.
+    void ForgetRange(DAddr device_addr, u64 size);
+
     /// Without downloads at every fence, a guest CPU read is the only way GPU-written buffer
     /// data reaches guest memory, so reads must ask the buffer cache (GetFlushArea).
     bool FlushesOnCpuRead() const {

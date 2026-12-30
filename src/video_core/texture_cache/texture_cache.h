@@ -4062,6 +4062,40 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
 }
 
 template <class P>
+bool TextureCache<P>::HoldsContentsIn(DAddr cpu_addr, size_t size) {
+    if (WritebackPendingOver(cpu_addr, size)) {
+        return true;
+    }
+    // Loaded again from guest memory before its next use, whole, as every image is whose mapping
+    // changed (TryUnmapGPUMemory) until something uses it again.
+    const auto reloads = [](const ImageBase& image) {
+        return True(image.flags & ImageFlagBits::CpuModified) && !image.gpu_written &&
+               image.dirty_layers.empty() && image.dirty_ranges.empty();
+    };
+    bool holds = false;
+    ForEachImageInRegion(cpu_addr, size, [&](ImageId, Image& image) {
+        if (False(image.flags & ImageFlagBits::Remapped) &&
+            (True(image.flags & ImageFlagBits::Sparse) || image.cpu_addr < cpu_addr ||
+             cpu_addr + size < image.cpu_addr_end)) {
+            holds = true; // of memory that is still mapped
+        } else if (reloads(image)) {
+            // Its next use also copies aliases that are newer.
+            holds = std::ranges::any_of(image.aliased_images, [&](const AliasedImage& aliased) {
+                const ImageBase& alias = slot_images[aliased.id];
+                return alias.modification_tick > image.modification_tick && !reloads(alias);
+            });
+        } else {
+            // A remapped image stays in use where a view of it is kept, and the GPU can write to it
+            // again. Copies of aliases leave no mark of their own once they are flushed.
+            holds = image.gpu_written || True(image.flags & ImageFlagBits::GpuModified) ||
+                    !image.aliased_images.empty();
+        }
+        return holds;
+    });
+    return holds;
+}
+
+template <class P>
 void TextureCache<P>::UnmapMemory(Tegra::GPU& gpu, DAddr cpu_addr, size_t size) {
     {
         std::scoped_lock lock{mutex};

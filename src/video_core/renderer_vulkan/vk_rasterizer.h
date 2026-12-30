@@ -181,6 +181,8 @@ public:
     bool OnCPUWrite(DAddr addr, u64 size) override;
     void InvalidateGPUCache() override;
     void UnmapMemory(DAddr addr, u64 size) override;
+    bool DropMemory(DAddr addr, u64 size,
+                    VideoCommon::CacheType which = VideoCommon::CacheType::All) override;
     void ModifyGPUMemory(size_t as_id, GPUVAddr addr, u64 size) override;
     void SignalFence(std::function<void()>&& func) override;
     void SyncOperation(std::function<void()>&& func) override;

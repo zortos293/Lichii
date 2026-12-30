@@ -185,15 +185,15 @@ struct Fixture {
     }
 
     /// Copies one image to another with the 2D engine, which makes the images there are none of.
-    void Blit(GPUVAddr source, GPUVAddr destination) {
-        const auto surface = [](GPUVAddr address) {
+    void Blit(GPUVAddr source, GPUVAddr destination, u32 height = ImageHeight) {
+        const auto surface = [height](GPUVAddr address) {
             Fermi2D::Surface result{};
             result.format = Tegra::RenderTargetFormat::A8B8G8R8_UNORM;
             result.linear = Fermi2D::MemoryLayout::Pitch;
             result.depth = 1;
             result.pitch = ImagePitch;
             result.width = ImageWidth;
-            result.height = ImageHeight;
+            result.height = height;
             result.addr_upper = static_cast<u32>(address >> 32);
             result.addr_lower = static_cast<u32>(address);
             return result;
@@ -205,11 +205,11 @@ struct Fixture {
             .dst_x0 = 0,
             .dst_y0 = 0,
             .dst_x1 = static_cast<s32>(ImageWidth),
-            .dst_y1 = static_cast<s32>(ImageHeight),
+            .dst_y1 = static_cast<s32>(height),
             .src_x0 = 0,
             .src_y0 = 0,
             .src_x1 = static_cast<s32>(ImageWidth),
-            .src_y1 = static_cast<s32>(ImageHeight),
+            .src_y1 = static_cast<s32>(height),
         };
         REQUIRE(rasterizer->AccelerateSurfaceCopy(surface(source), surface(destination), config));
     }
@@ -502,4 +502,66 @@ TEST_CASE("Only DMA copies over split pages leave the buffers",
     CHECK(accelerate.BufferCopy(Storage, Copies, 2 * ImageBytes));
     CHECK_FALSE(accelerate.BufferCopy(Storage, Split, 2 * ImageBytes));
     CHECK_FALSE(accelerate.BufferCopy(Split, Storage, 2 * ImageBytes));
+}
+
+// The texture cache looks an image over split pages up as if it went on in device memory where it
+// starts, so it is found for the page between them too.
+TEST_CASE("A device range an image over split pages reaches into isn't dropped",
+          "[video_core][vulkan][dma_copy_split][nx2_tiles]") {
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    constexpr DAddr between = DeviceBase + (Between - GpuBase);
+    const auto on_gpu_thread = [](auto&& func) {
+        std::thread{[&] {
+            VideoCommon::GpuSplit::MarkGpuThread(); // images in use are only taken away there
+            func();
+        }}.join();
+    };
+    const auto drop = [&] {
+        bool dropped = false;
+        on_gpu_thread([&] { dropped = f.rasterizer->DropMemory(between, 0x1000); });
+        return dropped;
+    };
+    f.Write(Storage, 8);
+    f.Write(Storage + ImageBytes, 9);
+
+    SECTION("while the image is in use") {
+        f.Blit(Storage, Split, 2 * ImageHeight);
+        CHECK_FALSE(drop());
+        // The image still has what the GPU wrote, and takes it on.
+        f.Blit(Split, Copies, 2 * ImageHeight);
+        CHECK(Count(f.Read(Copies), 8) == ImageWords);
+        CHECK(Count(f.Read(Copies + ImageBytes), 9) == ImageWords);
+        // Its pages are mapped to other memory, and nothing uses it any more.
+        on_gpu_thread([&] {
+            f.memory->Map(Split, DeviceBase + (Far - GpuBase), 0x2000, Tegra::PTEKind::PITCH,
+                          false);
+        });
+        CHECK(drop());
+    }
+    SECTION("nor is one with an image inside that the GPU wrote to") {
+        f.Blit(Storage, Between);
+        CHECK_FALSE(drop());
+        CHECK(Count(f.Read(Between), 8) == ImageWords);
+        f.Blit(Storage + ImageBytes, Between);
+        on_gpu_thread([&] {
+            f.memory->Map(Between, DeviceBase + (Far - GpuBase), 0x1000, Tegra::PTEKind::PITCH,
+                          false);
+        });
+        CHECK(drop());
+    }
+    SECTION("but one with a copy of guest memory inside is") {
+        f.Write(Between, 7);
+        f.Blit(Between, Copies);
+        CHECK(drop());
+        CHECK(Count(f.Read(Copies), 7) == ImageWords);
+        CHECK(Count(f.Read(Between), 7) == ImageWords);
+    }
+    SECTION("so is one with images next to it") {
+        f.Blit(Storage, First);
+        f.Blit(Storage, Between + 0x1000);
+        CHECK(drop());
+        CHECK(Count(f.Read(First), 8) == ImageWords);
+        CHECK(Count(f.Read(Between + 0x1000), 8) == ImageWords);
+    }
 }

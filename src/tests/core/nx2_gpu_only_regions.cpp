@@ -377,6 +377,7 @@ struct MappingEvents {
     enum class Step { Publish, Invalidate, Bind, Destroy };
     std::vector<Step> steps;
     std::vector<std::tuple<u64, u64, u64>> maps;
+    std::vector<std::tuple<u64, u64, u64>> tile_maps; ///< Whose device ranges go when unmapped
     std::vector<std::pair<u64, u64>> unmaps;
     std::vector<std::tuple<u64, u64, u64, bool>> tiles;
     std::vector<size_t> tiles_at_destroy;
@@ -497,6 +498,11 @@ void WithGpuOnlyRegion(u64 program_id, const auto& exercise) {
             events.tiles.emplace_back(gpu, cpu, sz, publish);
             Service::Nvidia::Devices::RemapSparseTile(events, publish ? &events : nullptr, gpu, cpu,
                                                       sz, Core::Asid{});
+        },
+        {}, {},
+        [&](u64 gpu, u64 cpu, u64 sz) {
+            std::scoped_lock lk{events.mutex};
+            events.tile_maps.emplace_back(gpu, cpu, sz);
         });
     SCOPE_EXIT {
         registry.RemoveListener(&events);
@@ -625,6 +631,25 @@ TEST_CASE("nx2:gpu 216 maps cacheable uncompressed 64 KiB tiles into lazily-back
         REQUIRE(events.unmaps.size() == 1);
         CHECK(events.unmaps[0] == std::pair<u64, u64>{RegionStart + 0x10000, u64{0x10000}});
         CHECK(events.tiles.empty());
+        CHECK(events.tile_maps.empty());
+    });
+}
+
+TEST_CASE("nx2:gpu 216 maps Street Fighter 6's tiles so that their device ranges can be freed",
+          "[core][nx2_gsv]") {
+    WithGpuOnlyRegion(0x040078001CCF6000ULL, [](const auto& send_216, MappingEvents& events, auto) {
+        send_216({RegionStart, 0x10000, 0, 1, 0, 0xfe, 0x6, 0, 0, 1, 0, 0x30000});
+        {
+            std::scoped_lock lk{events.mutex};
+            REQUIRE(events.tile_maps.size() == 1);
+            CHECK(events.tile_maps[0] ==
+                  std::tuple<u64, u64, u64>{RegionStart, PoolBase + 0x30000, u64{0x10000}});
+        }
+        // Unmapped, the region's own memory shows again where it has some.
+        send_216({RegionStart, 0x10000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+        std::scoped_lock lk{events.mutex};
+        CHECK(events.tile_maps.size() + events.unmaps.size() == 2);
+        CHECK(events.maps.empty());
     });
 }
 
@@ -642,13 +667,13 @@ TEST_CASE("nx2:gpu 216 on part of a GPU-only region's tile leaves the rest of th
         const auto take_restored = [&] {
             std::scoped_lock lk{events.mutex};
             Ranges ranges;
-            for (const auto& [gpu, cpu, size] : events.maps) {
+            for (const auto& [gpu, cpu, size] : events.tile_maps) {
                 CHECK(ranges.emplace(gpu - RegionStart, size).second);
             }
             for (const auto& [gpu, size] : events.unmaps) {
                 CHECK(ranges.emplace(gpu - RegionStart, size).second);
             }
-            events.maps.clear();
+            events.tile_maps.clear();
             events.unmaps.clear();
             return ranges;
         };

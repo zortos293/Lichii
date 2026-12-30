@@ -171,6 +171,9 @@ public:
     /// rasterizer (Core::Memory's write paths) instead of landing unseen.
     [[nodiscard]] bool IsRangeCached(DAddr addr, size_t size) const;
 
+    /// Whether any page of [addr, addr + size) is cached, mapped or not.
+    [[nodiscard]] bool IsAnyPageCached(DAddr addr, size_t size) const;
+
     /// Whether every page of [addr, addr + size) has no physical backing and no non-zero kept
     /// writes (so reading it yields all zeros without faulting or copying).
     [[nodiscard]] bool IsRangeUnbackedZero(DAddr addr, size_t size) const;

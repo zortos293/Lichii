@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -16,7 +18,7 @@
 TEST_CASE("Camera aliases reuse the parent's device range, including on replay",
           "[video_core][nx2_mapping]") {
     using Service::Nvidia::Devices::Nx2GpuMemoryRegistry;
-    using Service::Nvidia::Devices::Nx2ImageAliasAddress;
+    using Service::Nvidia::Devices::Nx2ImageAliasParent;
     struct Range {
         u64 address;
     };
@@ -38,7 +40,9 @@ TEST_CASE("Camera aliases reuse the parent's device range, including on replay",
                 },
                 [&](u64 gpu, u64) { addresses.erase(gpu); }, {}, {}, {}, {},
                 [&](u64 gpu, u64 cpu, u64 size) {
-                    addresses[gpu] = Nx2ImageAliasAddress(ranges, cpu, size).value_or(0);
+                    const auto parent = Nx2ImageAliasParent(ranges, cpu, size);
+                    REQUIRE(parent != ranges.end());
+                    addresses[gpu] = parent->second.address + (cpu - parent->first.first);
                 });
         };
         if (!replay) {
@@ -52,7 +56,7 @@ TEST_CASE("Camera aliases reuse the parent's device range, including on replay",
         }
         REQUIRE(addresses.at(Alias) == Device + Size);
         CHECK(registry.DeviceAddressOfGpu(Alias) == addresses.at(Alias));
-        CHECK_FALSE(Nx2ImageAliasAddress(ranges, Parent + 2 * Size, Size + 1));
+        CHECK(Nx2ImageAliasParent(ranges, Parent + 2 * Size, Size + 1) == ranges.end());
         registry.Unmap(Alias, Size);
         CHECK_FALSE(addresses.contains(Alias));
         CHECK(addresses.at(Parent) == Device);
@@ -453,6 +457,76 @@ TEST_CASE("NX2 released memory loses the device addresses of the ranges inside i
     REQUIRE_FALSE(registry.DeviceAddressOf(0x11000));
     REQUIRE(registry.DeviceAddressOf(0x13800) == 0x300800U);
     REQUIRE(registry.DeviceAddressOf(0x14000) == 0x400000U);
+}
+
+TEST_CASE("NX2 a tile range is unused once no GPU mapping reaches any of it",
+          "[video_core][nx2_mapping][nx2_tiles]") {
+    using Service::Nvidia::Devices::Nx2TileUses;
+    using Keys = std::vector<Nx2TileUses::Key>;
+    constexpr Key first{0x10000, 0x4000};
+    constexpr Key second{0x20000, 0x4000};
+    Nx2TileUses uses;
+    CHECK(uses.Set(0x100000, 0x4000, first).empty());
+
+    SECTION("mapped again to the same range") {
+        CHECK(uses.Set(0x100000, 0x4000, first).empty());
+    }
+    SECTION("mapped twice") {
+        CHECK(uses.Set(0x200000, 0x4000, first).empty());
+        CHECK(uses.Set(0x200000, 0x4000, second).empty());
+    }
+    SECTION("cut in the middle") {
+        CHECK(uses.Set(0x101000, 0x1000, second).empty());
+        CHECK(uses.Set(0x100000, 0x1000, std::nullopt).empty());
+        CHECK(uses.Set(0x101000, 0x1000, std::nullopt) == Keys{second});
+    }
+    SECTION("cut at both ends by neighbours") {
+        CHECK(uses.Set(0xff000, 0x2000, second).empty());
+        CHECK(uses.Set(0x103000, 0x2000, second).empty());
+        // Past the tile's own address: nothing of it is there.
+        CHECK(uses.Set(0x104000, 0x4000, std::nullopt).empty());
+    }
+    SECTION("neighbours unmapped") {
+        CHECK(uses.Set(0xf0000, 0x10000, std::nullopt).empty());
+        CHECK(uses.Set(0x104000, 0x10000, std::nullopt).empty());
+    }
+    // Whatever pieces are left go together, once each.
+    const auto unused = uses.Set(0, 0x1000000, std::nullopt);
+    CHECK(std::ranges::count(unused, first) == 1);
+    CHECK(std::ranges::count(unused, second) <= 1);
+    CHECK(uses.Set(0, 0x1000000, std::nullopt).empty());
+}
+
+TEST_CASE("NX2 tile maps reach the tile listener, also on replay and when cut",
+          "[video_core][nx2_mapping][nx2_tiles]") {
+    Nx2GpuMemoryRegistry registry;
+    Recorder recorder;
+    const auto attach = [&] {
+        registry.AddListener(
+            &recorder, [&](u64 gpu, u64, u64) { recorder.Add("map " + std::to_string(gpu)); },
+            [](u64, u64) {}, {}, {}, {}, {}, {}, {},
+            [&](u64 gpu, u64, u64) { recorder.Add("tile " + std::to_string(gpu)); });
+    };
+    registry.MapAt(0x8000, 0x4000, 0x1000);
+    registry.MapTile(0x9000, 0x5000, 0x2000);
+    registry.Unmap(0x9000, 0x1000);
+    attach();
+    registry.MapTile(0xb000, 0x7000, 0x1000);
+    CHECK(recorder.Get() == std::vector<std::string>{"map 32768", "tile 40960", "tile 45056"});
+}
+
+TEST_CASE("NX2 a freed device range is not looked up, but a newer one in its place is",
+          "[video_core][nx2_mapping][nx2_tiles]") {
+    Nx2GpuMemoryRegistry registry;
+    registry.RecordDeviceRange(0x10000, 0x8000, 0x100000);
+    registry.RecordDeviceRange(0x12000, 0x1000, 0x200000);
+    REQUIRE(registry.DeviceAddressOf(0x12800) == 0x200800U);
+    CHECK(registry.ForgetDeviceRange(0x12000, 0x1000, 0x200000));
+    CHECK(registry.DeviceAddressOf(0x12800) == 0x102800U);
+
+    registry.RecordDeviceRange(0x12000, 0x1000, 0x300000);
+    CHECK_FALSE(registry.ForgetDeviceRange(0x12000, 0x1000, 0x200000));
+    CHECK(registry.DeviceAddressOf(0x12000) == 0x300000U);
 }
 
 TEST_CASE("NX2 sparse regions replay before overlaid maps and destroy trims them",

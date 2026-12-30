@@ -631,6 +631,11 @@ public:
 
     std::optional<VideoCore::RasterizerDownloadArea> GetFlushArea(DAddr cpu_addr, u64 size);
 
+    /// Whether UnmapMemory of a region that no GPU mapping reaches could lose more than copies of
+    /// guest memory: an image that reaches in from other memory, contents that only an image or a
+    /// waiting write-back has.
+    [[nodiscard]] bool HoldsContentsIn(DAddr cpu_addr, size_t size);
+
     /// Remove images in a region
     void UnmapMemory(Tegra::GPU& gpu, DAddr cpu_addr, size_t size);
 

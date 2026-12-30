@@ -5719,6 +5719,25 @@ void RasterizerVulkan::UnmapMemory(DAddr addr, u64 size) {
     pipeline_cache.OnCacheInvalidation(addr, size);
 }
 
+bool RasterizerVulkan::DropMemory(DAddr addr, u64 size, VideoCommon::CacheType which) {
+    RENDER_LEND_RESULT(DropMemory(addr, size, which))
+    if (which == VideoCommon::CacheType::All) {
+        {
+            std::scoped_lock lock{texture_cache.mutex};
+            if (texture_cache.HoldsContentsIn(addr, size)) {
+                return false;
+            }
+        }
+        UnmapMemory(addr, size);
+    }
+    std::scoped_lock lock{buffer_cache.mutex};
+    if (which != VideoCommon::CacheType::All) {
+        buffer_cache.WriteMemory(addr, size, false);
+    }
+    buffer_cache.ForgetRange(addr, size);
+    return true;
+}
+
 void RasterizerVulkan::ModifyGPUMemory(size_t as_id, GPUVAddr addr, u64 size) {
     RENDER_LEND(ModifyGPUMemory(as_id, addr, size))
     texture_cache.UnmapGPUMemory(gpu, as_id, addr, size);

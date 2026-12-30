@@ -113,6 +113,14 @@ void Nx2RefreshBacking(Tegra::MaxwellDeviceMemoryManager& smmu, Core::Memory::Me
     smmu.Map(device_address, cpu_address, size, asid, true);
 }
 
+/// What gives the space of a reclaimed device range back.
+auto FreeDeviceSpace(Tegra::MaxwellDeviceMemoryManager& smmu) {
+    return [&smmu](u64 address, u64 size) {
+        smmu.Free(address, size);
+        Nx2NoteDeviceSpace(0, size);
+    };
+}
+
 } // namespace
 
 nvhost_as_gpu::nvhost_as_gpu(Core::System& system_, Module& module_, NvCore::Container& core)
@@ -158,7 +166,7 @@ NvResult nvhost_as_gpu::Ioctl1(DeviceFD fd, Ioctl command, std::span<const u8> i
                 Nx2GpuMemoryRegistry::Get().AddListener(
                     this,
                     [this](u64 gpu_address, u64 cpu_address, u64 size) {
-                        Nx2Map(gpu_address, cpu_address, size);
+                        Nx2Map(gpu_address, cpu_address, size, Nx2MapKind::Memory);
                     },
                     [this](u64 gpu_address, u64 size) { Nx2Unmap(gpu_address, size); },
                     [this](u64 cpu_address, u64 size) { Nx2Release(cpu_address, size); },
@@ -172,9 +180,12 @@ NvResult nvhost_as_gpu::Ioctl1(DeviceFD fd, Ioctl command, std::span<const u8> i
                         Nx2SparseTile(gpu_address, cpu_address, size, publish);
                     },
                     [this](u64 gpu_address, u64 cpu_address, u64 size) {
-                        Nx2Map(gpu_address, cpu_address, size, true);
+                        Nx2Map(gpu_address, cpu_address, size, Nx2MapKind::ImageAlias);
                     },
-                    session->asid.id);
+                    session->asid.id,
+                    [this](u64 gpu_address, u64 cpu_address, u64 size) {
+                        Nx2Map(gpu_address, cpu_address, size, Nx2MapKind::Tile);
+                    });
             }
             return result;
         }
@@ -226,11 +237,98 @@ void nvhost_as_gpu::OnOpen(NvCore::SessionId session_id, DeviceFD fd) {
     nx2_session = session_id;
 }
 
-void nvhost_as_gpu::Nx2Map(u64 gpu_address, u64 cpu_address, u64 size, bool image_alias) {
+std::vector<Nx2ReclaimedRanges::Range> nvhost_as_gpu::Nx2SetTile(
+    u64 gpu_address, u64 size, std::optional<Nx2TileUses::Key> key) {
+    for (const auto& unused : nx2_tile_uses.Set(gpu_address, size, key)) {
+        const auto it = nx2_device_ranges.find(unused);
+        // Else released with its memory, or mapped as ordinary memory since.
+        if (it != nx2_device_ranges.end() && it->second.tile) {
+            nx2_idle_tiles.Add(unused);
+        }
+    }
+    if (key) {
+        nx2_idle_tiles.Remove(*key);
+    }
+
+    std::vector<Nx2ReclaimedRanges::Range> reclaimed;
+    auto& registry = Nx2GpuMemoryRegistry::Get();
+    const u64 limit = g_nx2_idle_tile_limit.load(std::memory_order_relaxed);
+    // Those on their way count too, but leave the others half: a tile mapped again soon finds its
+    // range, with what the GPU wrote there.
+    const u64 idle_limit = limit - (std::min)(limit / 2, nx2_reclaimed->Bytes());
+    for (const auto& oldest : nx2_idle_tiles.TakeOldest(idle_limit, Nx2TilesPerReclaim)) {
+        const auto [range_cpu, range_size] = oldest;
+        const auto it = nx2_device_ranges.find(oldest);
+        const Nx2DeviceRange range = it->second;
+        nx2_device_ranges.erase(it);
+        if (range.shared &&
+            !registry.ReleaseDeviceRange(range.asid, range_cpu, range_size)) {
+            continue; // another address space of the process still has it
+        }
+        if (registry.ForgetDeviceRange(range_cpu, range_size, range.address)) {
+            // Lookups go back to a range it hid, one that starts at the same address: the largest,
+            // if possible one the GPU still reaches.
+            const Nx2DeviceRange* hidden{};
+            u64 hidden_size{};
+            bool hidden_idle{};
+            for (auto other = nx2_device_ranges.lower_bound({range_cpu, 0});
+                 other != nx2_device_ranges.end() && other->first.first == range_cpu; ++other) {
+                const bool idle = nx2_idle_tiles.Contains(other->first);
+                if (hidden == nullptr || hidden_idle || !idle) {
+                    hidden = &other->second;
+                    hidden_size = other->first.second;
+                    hidden_idle = idle;
+                }
+            }
+            if (hidden != nullptr) {
+                registry.RecordDeviceRange(range_cpu, hidden_size, hidden->address);
+            }
+        }
+        reclaimed.push_back({range.address, range_size, range_cpu});
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!reclaimed.empty() && now - nx2_reclaim_log_time >= std::chrono::minutes{5}) {
+        nx2_reclaim_log_time = now;
+        const auto stats = nx2_reclaimed->GetStats();
+        LOG_INFO(Service_NVDRV,
+                 "Switch 2 tiles: {} device ranges ({} MiB) unused, freeing the oldest; {} "
+                 "({} MiB) freed so far, {} ({} MiB) waiting, {} ({} MiB) held by images",
+                 nx2_idle_tiles.Count(), nx2_idle_tiles.Bytes() >> 20, stats.freed,
+                 stats.freed_bytes >> 20, stats.waiting, stats.waiting_bytes >> 20, stats.held,
+                 stats.held_bytes >> 20);
+    }
+    return reclaimed;
+}
+
+void nvhost_as_gpu::Nx2ReclaimTiles(const std::vector<Nx2ReclaimedRanges::Range>& tiles) {
+    if (tiles.empty()) {
+        return;
+    }
+    auto* const rasterizer = system.GPU().Renderer().ReadRasterizer();
+    auto& smmu = system.Host1x().MemoryManager();
+    for (const auto& tile : tiles) {
+        // Behind the GMMU changes that took the last mapping of the range away.
+        system.GPU().RunInOrder([rasterizer, &smmu, reclaimed = nx2_reclaimed, tile] {
+            Nx2ReclaimRange(reclaimed, *rasterizer, smmu, tile, FreeDeviceSpace(smmu));
+        });
+    }
+}
+
+void nvhost_as_gpu::Nx2DropTiles(u64 gpu_address, u64 size) {
+    std::vector<Nx2ReclaimedRanges::Range> reclaimed;
+    {
+        std::scoped_lock lock(mutex);
+        reclaimed = Nx2SetTile(gpu_address, size, std::nullopt);
+    }
+    Nx2ReclaimTiles(reclaimed);
+}
+
+void nvhost_as_gpu::Nx2Map(u64 gpu_address, u64 cpu_address, u64 size, Nx2MapKind kind) {
     DAddr device_address{};
-    bool fresh = false; ///< Mapped to the current pages just now
+    bool fresh = false; ///< Allocated and mapped to the current pages just now
     std::optional<Core::Asid> asid{};
     Kernel::KProcess* process_owner{};
+    std::vector<Nx2ReclaimedRanges::Range> reclaimed_tiles;
     {
         std::scoped_lock lock(mutex);
         auto* session = container.GetSession(nx2_session);
@@ -242,18 +340,31 @@ void nvhost_as_gpu::Nx2Map(u64 gpu_address, u64 cpu_address, u64 size, bool imag
         // The same CPU range is often mapped twice (at its own address and in a sparse region), so
         // reuse its SMMU mapping.
         Nx2DeviceRange range{};
-        const auto parent =
-            image_alias ? Nx2ImageAliasAddress(nx2_device_ranges, cpu_address, size) : std::nullopt;
-        if (parent) {
-            range.address = *parent;
+        std::optional<Nx2TileUses::Key> tile{};
+        const auto parent = kind == Nx2MapKind::ImageAlias
+                                ? Nx2ImageAliasParent(nx2_device_ranges, cpu_address, size)
+                                : nx2_device_ranges.cend();
+        const bool has_parent = parent != nx2_device_ranges.cend();
+        if (has_parent) {
+            range.address = parent->second.address + (cpu_address - parent->first.first);
+            if (parent->second.tile) {
+                tile = parent->first;
+            }
         } else if (const auto it = nx2_device_ranges.find({cpu_address, size});
                    it != nx2_device_ranges.end()) {
             range = it->second;
+            if (range.tile && kind != Nx2MapKind::Tile) {
+                range.tile = false; // ordinary memory from now on
+                nx2_idle_tiles.Remove(it->first);
+            }
         } else if (session->has_preallocated_area &&
                    session->mapper->IsInBounds(cpu_address, size)) {
             range = {session->mapper->Map(cpu_address, size), true};
         } else {
             const auto allocate = [&]() -> u64 {
+                if (const DAddr held = nx2_reclaimed->TakeBack(cpu_address, size); held != 0) {
+                    return held; // still mapped, as if it had stayed idle
+                }
                 auto& smmu = system.Host1x().MemoryManager();
                 const DAddr address = smmu.Allocate(Common::AlignUp(size, 0x20000));
                 if (address != 0) {
@@ -279,33 +390,43 @@ void nvhost_as_gpu::Nx2Map(u64 gpu_address, u64 cpu_address, u64 size, bool imag
                              size);
                 return;
             }
+            range.tile = kind == Nx2MapKind::Tile;
         }
         device_address = range.address;
-        if (!parent) {
+        if (!has_parent) {
             nx2_device_ranges[{cpu_address, size}] = range;
             Nx2GpuMemoryRegistry::Get().RecordDeviceRange(cpu_address, size, device_address);
+            if (range.tile) {
+                tile = {cpu_address, size};
+            }
         }
+        reclaimed_tiles = Nx2SetTile(gpu_address, size, tile);
         asid = session->asid;
         process_owner = session->process; // used after the unlock; the session may be gone by then
     }
     // On the GPU thread, like unmaps: a GMMU map takes the texture cache lock, and the callers hold
     // nx2:gpu locks that the GPU thread takes under that lock (sparse blocks backed on write).
     // A reused range is checked there too, before the GMMU map, against the pages the CPU range
-    // has now (Nx2RefreshBacking).
+    // has now (Nx2RefreshBacking). At the address of a new one the buffer cache forgets what it
+    // has; another address space that shares the range hears of it later and so maps it later.
     // Queued work owns the address space: the game can close it before the GPU thread gets there.
     auto process = fresh ? nullptr
                          : std::make_shared<Kernel::KScopedAutoObject<Kernel::KProcess>>(
                                system.Kernel(), process_owner);
     system.GPU().MapInOrder(
         gpu_address, size,
-        [gmmu = gmmu, &smmu = system.Host1x().MemoryManager(), process = std::move(process),
-         asid = *asid, gpu_address, cpu_address, device_address, size] {
-            if (process) {
+        [gmmu = gmmu, &gpu = system.GPU(), &smmu = system.Host1x().MemoryManager(),
+         process = std::move(process), asid = *asid, gpu_address, cpu_address, device_address, size,
+         fresh] {
+            if (fresh) {
+                Nx2DropDeviceSpace(*gpu.Renderer().ReadRasterizer(), device_address, size);
+            } else {
                 Nx2RefreshBacking(smmu, process->GetPointerUnsafe()->GetMemory(), asid,
                                   device_address, cpu_address, size);
             }
             gmmu->Map(gpu_address, device_address, size, Tegra::PTEKind::PITCH, false);
         });
+    Nx2ReclaimTiles(reclaimed_tiles);
     LOG_DEBUG(Service_NVDRV, "Switch 2 GPU mapping {:#x}+{:#x} -> CPU {:#x}", gpu_address, size,
               cpu_address);
 }
@@ -342,6 +463,7 @@ void nvhost_as_gpu::Nx2Unmap(u64 gpu_address, u64 size) {
         system.GPU().RunInOrder(
             [gmmu = gmmu, gpu_address, size] { gmmu->Unmap(gpu_address, size); });
     }
+    Nx2DropTiles(gpu_address, size);
     LOG_DEBUG(Service_NVDRV, "Switch 2 GPU unmapping {:#x}+{:#x}", gpu_address, size);
 }
 
@@ -357,8 +479,9 @@ void nvhost_as_gpu::Nx2Release(u64 cpu_address, u64 size) {
             owned_mapper = session->mapper;
         }
         Nx2EraseContainedRanges(nx2_device_ranges, cpu_address, size,
-                                [&released](u64 range_cpu, u64 range_size,
+                                [this, &released](u64 range_cpu, u64 range_size,
                                             const Nx2DeviceRange& range) {
+            nx2_idle_tiles.Remove({range_cpu, range_size});
             if (range.shared &&
                 !Nx2GpuMemoryRegistry::Get().ReleaseDeviceRange(range.asid, range_cpu,
                                                                  range_size)) {
@@ -384,6 +507,14 @@ void nvhost_as_gpu::Nx2Release(u64 cpu_address, u64 size) {
         });
         LOG_DEBUG(Service_NVDRV, "Switch 2 released backing {:#x}+{:#x}", range_cpu, range_size);
     }
+    // Tiles given up before but held by an image, including by reclaims still queued.
+    system.GPU().RunInOrder([&gpu = system.GPU(), &smmu, reclaimed = nx2_reclaimed, cpu_address,
+                             size] {
+        if (const auto held = reclaimed->TakeReleased(cpu_address, size); !held.empty()) {
+            Nx2FreeRanges(reclaimed, *gpu.Renderer().ReadRasterizer(), smmu, held,
+                          FreeDeviceSpace(smmu));
+        }
+    });
 }
 
 void nvhost_as_gpu::Nx2Sparse(u64 gpu_address, u64 size, bool create) {
@@ -411,6 +542,7 @@ void nvhost_as_gpu::Nx2Sparse(u64 gpu_address, u64 size, bool create) {
             smmu.Unmap(device_address, size);
             smmu.Free(device_address, device_size);
         });
+        Nx2DropTiles(gpu_address, size);
         return;
     }
     DAddr device_address{};
@@ -430,9 +562,12 @@ void nvhost_as_gpu::Nx2Sparse(u64 gpu_address, u64 size, bool create) {
     }
     // On the GPU thread, as in Nx2Map.
     system.GPU().MapInOrder(
-        gpu_address, size, [gmmu = gmmu, gpu_address, device_address, size] {
+        gpu_address, size,
+        [gmmu = gmmu, &gpu = system.GPU(), gpu_address, device_address, size] {
+            Nx2DropDeviceSpace(*gpu.Renderer().ReadRasterizer(), device_address, size);
             gmmu->Map(gpu_address, device_address, size, Tegra::PTEKind::PITCH, false);
         });
+    Nx2DropTiles(gpu_address, size);
     LOG_DEBUG(Service_NVDRV, "Switch 2 sparse region {:#x}+{:#x} -> device {:#x}", gpu_address,
               size, device_address);
 }

@@ -1985,6 +1985,13 @@ void BufferCache<P>::ClearReplacedDownload(DAddr device_addr, u64 size) {
 }
 
 template <class P>
+void BufferCache<P>::ForgetRange(DAddr device_addr, u64 size) {
+    ClearReplacedDownload(device_addr, size);
+    ForgetReadTraps(device_addr, size);
+    cpu_read_ranges.Subtract(device_addr, size);
+}
+
+template <class P>
 void BufferCache<P>::ClearFenceDownloads(DAddr device_addr, u64 size) {
     for (auto& ranges : pending_download_ranges) {
         if (!ranges.Empty()) {

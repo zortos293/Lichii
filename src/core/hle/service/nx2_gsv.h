@@ -731,7 +731,7 @@ private:
                 for (const auto& [gpu_address, range_size] : leftovers) {
                     // Only what still reached this memory: a later map of the range is kept.
                     if (const auto backing = OwnBackingOf(gpu_address, range_size)) {
-                        registry.MapAt(gpu_address, *backing, range_size);
+                        MapInGpuOnlyRegion(gpu_address, *backing, range_size);
                     }
                     // The first 32, then every 1000th.
                     if (++m_destroy_leftovers <= 32 || m_destroy_leftovers % 1000 == 0) {
@@ -1536,7 +1536,6 @@ private:
     //   when it uploads it, which makes the game's pages behind it resident on the host, while
     //   unwritten blocks read as zero for free (title 1: ~1 GB less resident at 150 s).
     void ApplyGpuOnlyRequest(u64 region, const SparseMapRequest& request) {
-        auto& registry = Nvidia::Devices::Nx2GpuMemoryRegistry::Get();
         const u64 gpu_address = request.gpu_address;
         const u64 size = request.size;
         if (request.memory_handle == 0) {
@@ -1584,7 +1583,7 @@ private:
             }
         }
         DropGpuOnlyTiles(gpu_address, size, false);
-        registry.MapAt(gpu_address, memory->second.address + request.offset, size);
+        MapInGpuOnlyRegion(gpu_address, memory->second.address + request.offset, size);
         m_gpu_only_tiles[gpu_address] = {size, region, request.memory_handle, request.offset};
         if (!is_lazy_gpu_only) {
             m_gpu_only_memory[{request.memory_handle, request.offset}] = {request.offset + size,
@@ -1592,6 +1591,18 @@ private:
             m_gpu_only_tile_max = (std::max)(m_gpu_only_tile_max, size);
         }
         m_gpu_only_tile_bytes += size;
+    }
+
+    // Points a part of a GPU-only region at the game's memory, or back at the region's own. Street
+    // Fighter 6 does both a dozen times a second, at ever new offsets and sizes: kept for as long
+    // as the memory lives, their device ranges filled the 64 GiB SMMU space in about an hour.
+    void MapInGpuOnlyRegion(u64 gpu_address, u64 cpu_address, u64 size) {
+        auto& registry = Nvidia::Devices::Nx2GpuMemoryRegistry::Get();
+        if (ForcesTileMaps()) {
+            registry.MapTile(gpu_address, cpu_address, size);
+        } else {
+            registry.MapAt(gpu_address, cpu_address, size);
+        }
     }
 
     // Another GPU-only region whose tiles hold any of [offset, +size) of the memory, if one does.
@@ -1649,7 +1660,7 @@ private:
             const u64 end = (std::min)(tile_end, gpu_end);
             if (restore) {
                 if (const auto backing = OwnBackingOf(begin, end - begin)) {
-                    registry.MapAt(begin, *backing, end - begin);
+                    MapInGpuOnlyRegion(begin, *backing, end - begin);
                 } else {
                     registry.Unmap(begin, end - begin);
                 }
