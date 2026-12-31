@@ -216,6 +216,7 @@ add_executable(tests
     core/vfs_vector.cpp
     core/vfs_bounds.cpp
     core/compressed_storage_read_count.cpp
+    core/save_vault_vfs.cpp
     core/vfs_real.cpp
     core/multi_wait_bounds.cpp
     core/lm_log_reader.cpp
@@ -867,6 +868,11 @@ target_link_libraries(news_refresh_tests PRIVATE common fmt::fmt
     nlohmann_json::nlohmann_json Catch2::Catch2WithMain
     ${PLATFORM_LIBRARIES} Threads::Threads)
 add_test(NAME news_refresh_tests COMMAND news_refresh_tests)
+
+add_executable(save_vault_tests
+    common/save_vault.cpp)
+target_link_libraries(save_vault_tests PRIVATE common Catch2::Catch2WithMain)
+add_test(NAME save_vault_tests COMMAND save_vault_tests)
 
 # A libFuzzer target for the shader cache v2 reader, where the compiler has libFuzzer. Built on
 # request: ninja shader_cache_v2_fuzzer, then shader_cache_v2_fuzzer <corpus directory>
