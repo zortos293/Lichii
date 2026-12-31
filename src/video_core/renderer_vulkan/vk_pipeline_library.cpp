@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <exception>
+#include <thread>
+#include <vector>
 
 #include "common/logging.h"
 #include "video_core/renderer_vulkan/vk_pipeline_library.h"
@@ -147,6 +150,73 @@ size_t GraphicsPipelineLibraryCache::PruneUnused() {
     });
     total_libraries.fetch_sub(pruned, std::memory_order_relaxed);
     return pruned;
+}
+
+size_t GraphicsPipelineLibraryCache::Clear(const std::function<void()>& on_progress) {
+    std::vector<std::shared_ptr<const GplLibrary>> libs;
+    {
+        std::scoped_lock lock{mutex};
+        libs.reserve(entries.size());
+        for (auto& [key, entry] : entries) {
+            std::scoped_lock entry_lock{entry->mutex};
+            if (entry->library) {
+                libs.push_back(std::move(entry->library));
+            }
+        }
+        entries.clear();
+        total_libraries.store(0, std::memory_order_relaxed);
+    }
+    if (libs.empty()) {
+        return 0;
+    }
+    constexpr size_t ChunkSize = 64;
+    const size_t worker_count =
+        std::min<size_t>(std::max<size_t>(1, std::thread::hardware_concurrency()),
+                         std::max<size_t>(1, libs.size() / ChunkSize));
+    if (worker_count <= 1) {
+        size_t destroyed = 0;
+        for (auto& lib : libs) {
+            lib.reset();
+            if (++destroyed % ChunkSize == 0 && on_progress) {
+                on_progress();
+            }
+        }
+        if (on_progress) {
+            on_progress();
+        }
+        return libs.size();
+    }
+    std::atomic<size_t> next_index{0};
+    const auto worker = [&] {
+        for (;;) {
+            const size_t begin = next_index.fetch_add(ChunkSize, std::memory_order_relaxed);
+            if (begin >= libs.size()) {
+                break;
+            }
+            const size_t end = std::min(begin + ChunkSize, libs.size());
+            for (size_t i = begin; i < end; ++i) {
+                libs[i].reset();
+            }
+            if (on_progress) {
+                on_progress();
+            }
+        }
+    };
+    std::vector<std::jthread> threads;
+    try {
+        threads.reserve(worker_count - 1);
+        for (size_t i = 1; i < worker_count; ++i) {
+            threads.emplace_back(worker);
+        }
+    } catch (...) {
+        // Fall back to draining remaining chunks on the calling thread without terminating.
+    }
+    worker();
+    threads.clear();
+    if (on_progress) {
+        on_progress();
+    }
+    return libs.size();
 }
 
 } // namespace Vulkan

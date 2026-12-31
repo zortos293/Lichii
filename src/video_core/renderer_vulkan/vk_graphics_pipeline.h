@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <type_traits>
@@ -31,6 +32,7 @@
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_descriptor_buffer.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
+#include "video_core/renderer_vulkan/vk_pipeline_pool.h"
 #include "video_core/renderer_vulkan/vk_pipeline_library.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
@@ -152,11 +154,19 @@ public:
         DescriptorBufferRing& descriptor_buffer_ring, const PipelineBuildQueue& build_queue,
         Common::ThreadWorker* fragment_workers,
         GraphicsPipelineLibraryCache* library_cache,
+        SpirvByteArena* kept_spirv_arena,
         PipelineStatistics* pipeline_statistics, RenderPassCache& render_pass_cache,
         const GraphicsPipelineCacheKey& key, std::array<std::vector<u32>, NUM_STAGES> stages,
         const std::array<const Shader::Info*, NUM_STAGES>& infos,
         std::function<std::array<std::vector<u32>, NUM_STAGES>()> emit_stages = {},
         std::optional<MeshEmulationSetup> mesh_emulation = std::nullopt);
+
+    ~GraphicsPipeline();
+
+    static void* operator new(size_t size);
+    static void* operator new(size_t size, std::align_val_t alignment);
+    static void operator delete(void* ptr, size_t size) noexcept;
+    static void operator delete(void* ptr, size_t size, std::align_val_t alignment) noexcept;
 
     static std::chrono::nanoseconds TakeHoldTime() noexcept;
     /// Draws resolved from the texture memo and in full since the last call.
@@ -175,7 +185,7 @@ public:
         return key;
     }
     /// Each stage's SPIR-V (zstd), kept once the pipeline is built; empty for absent stages.
-    const std::array<std::vector<u8>, NUM_STAGES>& KeptSpirv() const noexcept {
+    const std::array<std::span<const u8>, NUM_STAGES>& KeptSpirv() const noexcept {
         return kept_spirv;
     }
 
@@ -229,6 +239,36 @@ public:
     /// Mesh pipeline drawn through the compute emulation (MeshEmulationSetup).
     [[nodiscard]] bool IsEmulatedMesh() const noexcept {
         return mesh_emulation.has_value();
+    }
+
+    /// Extracts thread-safe Vulkan handles and releases pool-bound allocators on the calling
+    /// thread so the pipeline object itself can be destroyed cleanly.
+    void PrepareForParallelDestroy(std::vector<vk::Pipeline>& out_pipelines,
+                                   std::vector<vk::DescriptorUpdateTemplate>& out_templates) {
+        if (pipeline) {
+            out_pipelines.push_back(std::move(pipeline));
+        }
+        for (auto& lib : interface_libraries) {
+            if (lib) {
+                out_pipelines.push_back(std::move(lib));
+            }
+        }
+        if (mesh_compute_pipeline) {
+            out_pipelines.push_back(std::move(mesh_compute_pipeline));
+        }
+        if (task_compute_pipeline) {
+            out_pipelines.push_back(std::move(task_compute_pipeline));
+        }
+        if (distribution_pipeline) {
+            out_pipelines.push_back(std::move(distribution_pipeline));
+        }
+        if (descriptor_update_template) {
+            out_templates.push_back(std::move(descriptor_update_template));
+        }
+        descriptor_allocator = DescriptorAllocator{};
+        distribution_allocator = DescriptorAllocator{};
+        current_separate_set.reset();
+        delta_separate_set.reset();
     }
 
     /// Output bytes the emulation needs for one mesh workgroup.
@@ -639,7 +679,9 @@ private:
 
     std::array<std::vector<u32>, NUM_STAGES> spirv; ///< Until the build makes its modules
     std::array<vk::ShaderModule, NUM_STAGES> spv_modules;
-    std::array<std::vector<u8>, NUM_STAGES> kept_spirv; ///< zstd, after the build
+    std::array<std::span<const u8>, NUM_STAGES> kept_spirv{}; ///< zstd, stored in kept_spirv_arena
+    std::array<SpirvByteArena::Allocation, NUM_STAGES> kept_spirv_allocs{};
+    SpirvByteArena* const kept_spirv_arena;
 
     std::array<Shader::Info, NUM_STAGES> stage_infos;
     VideoCommon::DepthFeedback depth_feedback{VideoCommon::DepthFeedback::None};
