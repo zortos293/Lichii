@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <utility>
 
 #include "common/assert.h"
 #include "common/bit_field.h"
@@ -86,6 +87,25 @@ Result NPad::Activate() {
 
     ref_counter++;
     return ResultSuccess;
+}
+
+void NPad::RefreshSharedMemory() {
+    std::scoped_lock lock{mutex};
+    std::scoped_lock shared_lock{*applet_resource_holder.shared_mutex};
+    for (std::size_t aruid_index = 0; aruid_index < AruidIndexMax; ++aruid_index) {
+        auto* const data =
+            applet_resource_holder.applet_resource->GetAruidDataByIndex(aruid_index);
+        if (data == nullptr || data->shared_memory_format == nullptr) {
+            continue;
+        }
+        for (std::size_t i = 0; i < controller_data[aruid_index].size(); ++i) {
+            auto& controller = controller_data[aruid_index][i];
+            if (controller.shared_memory != nullptr) {
+                controller.shared_memory =
+                    &data->shared_memory_format->npad.npad_entry[i].internal_state;
+            }
+        }
+    }
 }
 
 Result NPad::Activate(u64 aruid) {
@@ -569,6 +589,16 @@ void NPad::OnUpdate(Kernel::KernelCore& kernel, bool step_status) {
                 continue;
             }
 
+            // After a load guest memory has the controller of the save. Take it out, so that the
+            // one of this machine connects as new.
+            if (step_status && std::exchange(controller.is_from_save, false)) {
+                ClearState(npad);
+                WriteEmptyEntry(npad);
+                controller.is_connected = false;
+                npad_resource.SignalStyleSetUpdateEvent(kernel, aruid,
+                                                        controller.device->GetNpadIdType());
+            }
+
             const auto& controller_type = controller.device->GetNpadStyleIndex();
 
             if (controller_type == Core::HID::NpadStyleIndex::None ||
@@ -906,6 +936,21 @@ Result NPad::DisconnectNpad(Kernel::KernelCore& kernel, u64 aruid, Core::HID::Np
         LOG_WARNING(Service_HID, "shared_memory is null for npad_id={}", npad_id);
         return ResultSuccess;
     }
+    ClearState(shared_memory);
+
+    controller.is_dual_left_connected = true;
+    controller.is_dual_right_connected = true;
+    controller.is_connected = false;
+    if (npad_id == Core::HID::NpadIdType::Player1) {
+        ++p1_connection_generation;
+    }
+    controller.device->Disconnect();
+    npad_resource.SignalStyleSetUpdateEvent(kernel, aruid, npad_id);
+    WriteEmptyEntry(shared_memory);
+    return ResultSuccess;
+}
+
+void NPad::ClearState(NpadInternalState* shared_memory) {
     // Don't reset shared_memory->assignment_mode this value is persistent
     shared_memory->style_tag.raw = Core::HID::NpadStyleSet::None; // Zero out
     shared_memory->device_type.raw = 0;
@@ -930,17 +975,6 @@ Result NPad::DisconnectNpad(Kernel::KernelCore& kernel, u64 aruid, Core::HID::Np
         .right = {},
     };
     shared_memory->applet_footer_type = AppletFooterUiType::None;
-
-    controller.is_dual_left_connected = true;
-    controller.is_dual_right_connected = true;
-    controller.is_connected = false;
-    if (npad_id == Core::HID::NpadIdType::Player1) {
-        ++p1_connection_generation;
-    }
-    controller.device->Disconnect();
-    npad_resource.SignalStyleSetUpdateEvent(kernel, aruid, npad_id);
-    WriteEmptyEntry(shared_memory);
-    return ResultSuccess;
 }
 
 bool NPad::CompleteJoyDualPairsForTakeover(Kernel::KernelCore& kernel, u64 aruid) {

@@ -60,6 +60,11 @@ public:
     Result Activate();
     Result Activate(u64 aruid);
 
+    /// After the applets' shared memory addresses were taken again (a save state load from
+    /// another boot): the pointer of each controller into its applet's shared memory follows.
+    void RefreshSharedMemory();
+    void CaptureStyles(Core::SaveState::HostCapture& capture);
+
     Result ActivateNpadResource();
     Result ActivateNpadResource(u64 aruid);
 
@@ -172,6 +177,8 @@ private:
 
         bool is_active{};
         bool is_connected{};
+        /// A save state load put back guest memory of a time with other controllers.
+        bool is_from_save{};
 
         // Dual joycons can have only one side connected
         bool is_dual_left_connected{true};
@@ -213,6 +220,7 @@ private:
     void InitNewlyAddedController(Kernel::KernelCore& kernel, u64 aruid, Core::HID::NpadIdType npad_id);
     void RequestPadStateUpdate(Kernel::KernelCore& kernel, u64 aruid, Core::HID::NpadIdType npad_id,
                                bool step_status);
+    static void ClearState(NpadInternalState* shared_memory);
     void WriteEmptyEntry(NpadInternalState* npad);
 
     NpadControllerData& GetControllerFromHandle(

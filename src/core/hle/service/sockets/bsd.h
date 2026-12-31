@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -18,6 +19,7 @@
 #include "common/socket_types.h"
 #include "core/hle/service/service.h"
 #include "core/hle/service/sockets/sockets.h"
+#include "core/savestate/host_only.h"
 #include "network/network.h"
 
 namespace Core {
@@ -26,6 +28,10 @@ class System;
 
 namespace Kernel {
 class KEvent;
+}
+
+namespace Core::SaveState {
+class HostCapture;
 }
 
 namespace Service {
@@ -65,6 +71,16 @@ public:
     std::variant<s32, Errno> DuplicateSocketImpl(s32 fd);
     Errno CloseImpl(s32 fd);
     std::optional<std::shared_ptr<Network::SocketBase>> GetSocket(s32 fd);
+
+    /// The descriptor table in a save state (Core::SaveState::CaptureServices). bsd:s, bsd:u and
+    /// bsd:a share the table, so it is captured once. A load replaces the table with the saved
+    /// eventfds and sockets, as new host objects.
+    static void CaptureDescriptors(Core::SaveState::HostCapture& capture);
+    // An indefinite poll has no progress or deadline. It can run again from
+    // guest memory if its message and poll descriptors are still there.
+    std::vector<u8> RestartablePoll(HLERequestContext& ctx);
+    void RearmPoll(HLERequestContext& ctx);
+    void CaptureDeferred(Core::SaveState::HostCapture& capture, HLERequestContext& ctx) override;
 
 private:
     /// Maximum number of file descriptors
@@ -109,7 +125,28 @@ private:
         u32 send_timeout = 0;
         /// Read back by getsockopt. Shared with the duplicates, and replaced rather than changed.
         std::shared_ptr<const StoredSockOpts> stored_options;
+        /// What the socket was made with, for a save state that makes it again.
+        Type type = Type::Unspecified;
+        Protocol protocol = Protocol::IP;
+        /// The guest set an option of the socket or shut a side of it down: a save state cannot
+        /// make it again as it is.
+        bool set_up = false;
+        /// A room's socket (Network::ProxySocket), not a host one.
+        bool proxy = false;
+        /// The host refused to make the socket: it has no host handle.
+        bool host_failed = false;
     };
+
+    /// One descriptor in a save state.
+    struct SavedDescriptor;
+    /// Why the descriptor table cannot go into a save state now, or nothing. A save state keeps
+    /// eventfds, and host sockets of one descriptor each that are not bound or connected and
+    /// have no option set.
+    static std::optional<std::string> DescriptorsNotKept();
+    /// Marks every descriptor of `socket` as set up (FileDescriptor::set_up).
+    static void MarkSetUp(const std::shared_ptr<Network::SocketBase>& socket);
+    static std::vector<SavedDescriptor> SaveDescriptors();
+    static std::function<void()> PrepareDescriptors(const std::vector<SavedDescriptor>& saved);
 
     /// What a deferred Select, Poll, RecvMMsg, SendMMsg, Read or Write goes on with when retried.
     struct SelectRequest;
@@ -237,12 +274,13 @@ private:
     Errno ListenImpl(s32 fd, s32 backlog);
     std::pair<s32, Errno> FcntlImpl(s32 fd, FcntlCmd cmd, s32 arg);
     Errno GetSockOptImpl(s32 fd, u32 level, OptName optname, std::vector<u8>& optval);
-    Errno SetSockOptImpl(s32 fd, u32 level, OptName optname, std::span<const u8> optval);
+    Errno SetSockOptImpl(const std::optional<FileDescriptor>& descriptor, u32 level,
+                         OptName optname, std::span<const u8> optval);
     /// Keeps optval as the value of an option the host does not take, for getsockopt to read back
     /// on socket and its duplicates.
     void StoreSockOpt(const std::shared_ptr<Network::SocketBase>& socket, u32 level,
                       OptName optname, std::span<const u8> optval);
-    Errno ShutdownImpl(s32 fd, s32 how);
+    Errno ShutdownImpl(const std::optional<FileDescriptor>& descriptor, s32 how);
     std::pair<s32, Errno> RecvImpl(s32 fd, u32 flags, std::vector<u8>& message);
     std::pair<s32, Errno> RecvFromImpl(s32 fd, u32 flags, std::vector<u8>& message,
                                        std::vector<u8>& addr);
@@ -318,6 +356,14 @@ private:
     /// Owns the entries' events; created by the first CreateNoSfEventFdPair.
     std::unique_ptr<KernelHelpers::ServiceContext> no_sf_context;
     std::mutex no_sf_mutex;
+    Core::SaveState::HostOnlyCheck descriptors_host_only{[] { return DescriptorsNotKept(); }};
+    Core::SaveState::HostOnlyCheck no_sf_host_only{[this]() -> std::optional<std::string> {
+        std::scoped_lock lock{no_sf_mutex};
+        if (no_sf_entries.empty()) {
+            return std::nullopt;
+        }
+        return "the game is using a socket event pair";
+    }};
 
     /// Callback to parse and handle a received wifi packet. Returns whether a socket took it.
     static bool OnProxyPacketReceived(const Network::ProxyPacket& packet);

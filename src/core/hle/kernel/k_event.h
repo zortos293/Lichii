@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <cstddef>
+
 #include <functional>
 
 #include "core/hle/kernel/k_readable_event.h"
@@ -39,6 +41,10 @@ public:
         return m_owner;
     }
 
+    static constexpr bool IsWaitObjectOffset(size_t offset) {
+        return offset == offsetof(KEvent, m_readable_event);
+    }
+
     KReadableEvent& GetReadableEvent() {
         return m_readable_event;
     }
@@ -59,10 +65,29 @@ public:
         m_readable_event_destroyed = true;
     }
 
+    /// A number that no other event made in this run of Lichii has. A save state compares it:
+    /// an object is known by its address, and after a destroyed event the slot of an event of
+    /// the save can hold another event.
+    [[nodiscard]] u64 Serial() const {
+        return m_serial;
+    }
+    /// A kernel image of another run brought events with the serial numbers of that run: the
+    /// next event gets a number over `serial`.
+    static void KeepSerialsOver(u64 serial) {
+        u64 last = s_last_serial.load(std::memory_order_relaxed);
+        while (last < serial &&
+               !s_last_serial.compare_exchange_weak(last, serial, std::memory_order_relaxed)) {
+        }
+    }
+
 private:
+    /// The last serial number that was given.
+    static inline std::atomic<u64> s_last_serial{};
+
     KReadableEvent m_readable_event;
     KProcess* m_owner{};
     std::function<void()> m_signal_callback;
+    u64 m_serial{};
     bool m_initialized{};
     bool m_readable_event_destroyed{};
 };

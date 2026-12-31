@@ -62,6 +62,10 @@ public:
     explicit nvhost_as_gpu(Core::System& system_, Module& module, NvCore::Container& core);
     ~nvhost_as_gpu() override;
 
+    std::string_view DeviceName() const override {
+        return "/dev/nvhost-as-gpu";
+    }
+
     NvResult Ioctl1(DeviceFD fd, Ioctl command, std::span<const u8> input,
                     std::span<u8> output) override;
     NvResult Ioctl2(DeviceFD fd, Ioctl command, std::span<const u8> input,
@@ -73,6 +77,10 @@ public:
     void OnClose(DeviceFD fd) override;
 
     Kernel::KEvent* QueryEvent(u32 event_id) override;
+
+    Tegra::MemoryManager* AddressSpaceAtStop() const override {
+        return gmmu.get();
+    }
 
     struct VaRegion {
         u64 offset;
@@ -181,10 +189,33 @@ private:
         bool big_page : 1; // Only valid if fixed == false
         bool sparse_alloc : 1;
 
+        Mapping() = default;
         Mapping(NvCore::NvMap::Handle::Id handle_, DAddr ptr_, u64 offset_, u64 size_, bool fixed_, bool big_page_, bool sparse_alloc_)
             : ptr(ptr_), offset(offset_), size(size_), handle(handle_)
             , fixed(fixed_), big_page(big_page_), sparse_alloc(sparse_alloc_)
         {}
+
+        friend void Pack(Common::SaveState::Packer& out, const Mapping& mapping) {
+            Pack(out, mapping.ptr);
+            Pack(out, mapping.offset);
+            Pack(out, mapping.size);
+            Pack(out, mapping.handle);
+            Pack(out, mapping.fixed);
+            Pack(out, mapping.big_page);
+            Pack(out, mapping.sparse_alloc);
+        }
+        friend bool Unpack(Common::SaveState::Unpacker& in, Mapping& mapping) {
+            bool is_fixed{}, is_big_page{}, is_sparse{};
+            if (!Unpack(in, mapping.ptr) || !Unpack(in, mapping.offset) ||
+                !Unpack(in, mapping.size) || !Unpack(in, mapping.handle) ||
+                !Unpack(in, is_fixed) || !Unpack(in, is_big_page) || !Unpack(in, is_sparse)) {
+                return false;
+            }
+            mapping.fixed = is_fixed;
+            mapping.big_page = is_big_page;
+            mapping.sparse_alloc = is_sparse;
+            return true;
+        }
     };
 
     struct Allocation {
@@ -193,6 +224,19 @@ private:
         u32 page_size;
         bool sparse;
         bool big_pages;
+
+        friend void Pack(Common::SaveState::Packer& out, const Allocation& allocation) {
+            Pack(out, allocation.mappings);
+            Pack(out, allocation.size);
+            Pack(out, allocation.page_size);
+            Pack(out, allocation.sparse);
+            Pack(out, allocation.big_pages);
+        }
+        friend bool Unpack(Common::SaveState::Unpacker& in, Allocation& allocation) {
+            return Unpack(in, allocation.mappings) && Unpack(in, allocation.size) &&
+                   Unpack(in, allocation.page_size) && Unpack(in, allocation.sparse) &&
+                   Unpack(in, allocation.big_pages);
+        }
     };
 
     //!< This maps the base addresses of mapped buffers to their total sizes and
@@ -244,6 +288,7 @@ private:
     void Nx2Unmap(u64 gpu_address, u64 size);
     NvCore::SessionId nx2_session{};
     struct Nx2DeviceRange {
+        static constexpr bool plain_data = true; ///< Common::SaveState::IsPlainData
         DAddr address;
         bool heap; ///< Mapped through the session's heap mapper (else an SMMU allocation)
         bool shared{}; ///< A reference to the process's range in Nx2GpuMemoryRegistry
@@ -260,6 +305,11 @@ private:
     void Nx2SparseTile(u64 gpu_address, u64 cpu_address, u64 size, bool publish);
     std::mutex sparse_mutex;
     std::map<u64, std::pair<u64, DAddr>> nx2_sparse_ranges; ///< GPU address -> (size, device)
+
+public:
+    /// The records of what this address space maps. The save state module puts back the GPU
+    /// maps and the device maps themselves.
+    void CaptureHostState(Core::SaveState::HostCapture& capture) override;
 };
 
 } // namespace Service::Nvidia::Devices

@@ -7,6 +7,7 @@
 #include "core/core.h"
 #include "core/hle/service/cmif_serialization.h"
 #include "core/hle/service/psc/time/system_clock.h"
+#include "core/savestate/host_capture.h"
 
 namespace Service::PSC::Time {
 
@@ -15,6 +16,9 @@ SystemClock::SystemClock(Core::System& system_, SystemClockCore& clock_core, boo
     , m_clock_core{clock_core}
     , m_can_write_clock{can_write_clock}
     , m_can_write_uninitialized_clock{can_write_uninitialized_clock}
+    // Made with the session and not at the first request for it: a save state knows the event
+    // by the place of its context among the clock sessions.
+    , m_operation_event{std::make_unique<OperationEvent>(system_)}
 {
     // clang-format off
     static const FunctionInfo functions[] = {
@@ -26,6 +30,24 @@ SystemClock::SystemClock(Core::System& system_, SystemClockCore& clock_core, boo
     };
     // clang-format on
     RegisterHandlers(functions);
+}
+
+SystemClock::~SystemClock() {
+    if (m_operation_event_linked) {
+        m_clock_core.UnlinkOperationEvent(*m_operation_event);
+    }
+}
+
+void SystemClock::CaptureHostState(Core::SaveState::HostCapture& capture) {
+    capture.State([this] { return m_operation_event_linked; }, [this](bool linked) {
+        // A handle can predate the installation of the clock's context writer.
+        if (linked && !m_operation_event->IsLinked()) {
+            m_clock_core.RestoreOperationEvent(*m_operation_event);
+        } else if (!linked && m_operation_event->IsLinked()) {
+            m_clock_core.UnlinkOperationEvent(*m_operation_event);
+        }
+        m_operation_event_linked = linked;
+    });
 }
 
 Result SystemClock::GetCurrentTime(Out<s64> out_time) {
@@ -74,11 +96,9 @@ Result SystemClock::GetOperationEventReadableHandle(
     OutCopyHandle<Kernel::KReadableEvent> out_event) {
     LOG_DEBUG(Service_Time, "called.");
 
-    if (!m_operation_event) {
-        m_operation_event = std::make_unique<OperationEvent>(system);
-        R_UNLESS(m_operation_event != nullptr, ResultFailed);
-
+    if (!m_operation_event_linked) {
         m_clock_core.LinkOperationEvent(*m_operation_event);
+        m_operation_event_linked = true;
     }
 
     *out_event = &m_operation_event->m_event->GetReadableEvent();

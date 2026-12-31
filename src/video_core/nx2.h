@@ -12,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -122,6 +123,16 @@ inline void Nx2ClearGpuWrittenPages() {
     g_nx2_gpu_written_generation.fetch_add(1, std::memory_order_release);
 }
 
+/// A save state load puts the marks of its save back. Only with nothing GPU-written left in the
+/// buffer cache and no GPU work queued: `word(i)` gives each word of the bitmap.
+template <typename Func>
+inline void Nx2LoadGpuWrittenPages(Func&& word) {
+    for (size_t i = 0; i < g_nx2_gpu_written_pages.size(); ++i) {
+        g_nx2_gpu_written_pages[i].store(word(i), std::memory_order_relaxed);
+    }
+    g_nx2_gpu_written_generation.fetch_add(1, std::memory_order_release);
+}
+
 [[nodiscard]] inline bool Nx2IsGpuWritten(u64 device_address) {
     const u64 page = device_address >> Nx2WrittenPageBits;
     if (page >= g_nx2_gpu_written_pages.size() * 64) {
@@ -224,6 +235,22 @@ public:
         any.store(false, std::memory_order_release);
     }
 
+    /// The words as a GPU state keeps them (GpuTrace::StateAccess), sorted: they are not in guest
+    /// memory.
+    [[nodiscard]] std::vector<u64> Save() const {
+        std::scoped_lock lock{mutex};
+        std::vector<u64> saved(words.begin(), words.end());
+        std::ranges::sort(saved);
+        return saved;
+    }
+    /// Replaces the words by saved ones.
+    void Load(const std::vector<u64>& saved) {
+        std::scoped_lock lock{mutex};
+        words.clear();
+        words.insert(saved.begin(), saved.end());
+        any.store(!words.empty(), std::memory_order_release);
+    }
+
 private:
     static constexpr size_t MaxWords = 1024;
 
@@ -281,6 +308,27 @@ public:
     void Clear() {
         std::scoped_lock lock{mutex};
         count.store(0, std::memory_order_release);
+    }
+
+    /// The words as a GPU state keeps them (GpuTrace::StateAccess): address and whether the GPU
+    /// wrote them.
+    [[nodiscard]] std::vector<std::pair<u64, bool>> Save() const {
+        std::vector<std::pair<u64, bool>> saved(count.load(std::memory_order_acquire));
+        for (size_t i = 0; i < saved.size(); ++i) {
+            saved[i] = {words[i].address.load(std::memory_order_relaxed),
+                        words[i].gpu_written.load(std::memory_order_acquire)};
+        }
+        return saved;
+    }
+    /// Replaces the words by at most MaxWords saved ones.
+    void Load(std::span<const std::pair<u64, bool>> saved) {
+        std::scoped_lock lock{mutex};
+        count.store(0, std::memory_order_release);
+        for (size_t i = 0; i < saved.size(); ++i) {
+            words[i].address.store(saved[i].first, std::memory_order_relaxed);
+            words[i].gpu_written.store(saved[i].second, std::memory_order_relaxed);
+        }
+        count.store(saved.size(), std::memory_order_release);
     }
 
     static constexpr size_t MaxWords = 64;

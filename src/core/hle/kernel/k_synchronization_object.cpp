@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <memory>
 #include <span>
 
 #include <boost/container/small_vector.hpp>
@@ -74,6 +75,34 @@ private:
 };
 
 } // namespace
+
+std::span<KSynchronizationObject* const> KSynchronizationObject::ObjectsOfWait(
+    const KThreadQueue* queue) {
+    return queue->GetObjectsForDebugging();
+}
+
+KSynchronizationObject::RebuiltWait KSynchronizationObject::MakeWait(
+    KernelCore& kernel, KThread* thread, KSynchronizationObject** objects, s32 num_objects) {
+    RebuiltWait wait;
+    wait.nodes = std::make_unique<ThreadListNode[]>(static_cast<size_t>(num_objects));
+    for (s32 i = 0; i < num_objects; ++i) {
+        wait.nodes[static_cast<size_t>(i)].thread = thread;
+    }
+    auto queue = std::make_unique<ThreadQueueImplForKSynchronizationObjectWait>(
+        kernel, objects, wait.nodes.get(), num_objects);
+    queue->SetHardwareTimer(std::addressof(kernel.HardwareTimer()));
+    wait.queue = std::move(queue);
+    return wait;
+}
+
+void KSynchronizationObject::LinkWaiters(std::span<ThreadListNode* const> nodes) {
+    m_thread_list_head = nullptr;
+    m_thread_list_tail = nullptr;
+    for (ThreadListNode* const node : nodes) {
+        node->next = nullptr;
+        this->LinkNode(node);
+    }
+}
 
 void KSynchronizationObject::Finalize(KernelCore& kernel) {
     this->OnFinalizeSynchronizationObject();

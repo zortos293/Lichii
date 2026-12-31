@@ -8,6 +8,10 @@
 #include "common/common_types.h"
 #include "common/scratch_buffer.h"
 
+namespace VideoCommon::GpuTrace {
+struct StateAccess;
+}
+
 namespace Tegra {
 class MemoryManager;
 }
@@ -68,6 +72,8 @@ struct WrittenRange {
 [[nodiscard]] WrittenRange UploadedRange(const Registers& regs, bool is_linear);
 
 class State {
+    friend struct ::VideoCommon::GpuTrace::StateAccess;
+
 public:
     explicit State(MemoryManager& memory_manager_, Registers& regs_);
     ~State();
@@ -91,6 +97,11 @@ public:
         return copy_size;
     }
 
+    /// An upload started (ProcessExec) and has not received all its data yet.
+    [[nodiscard]] bool InFlight() const {
+        return copy_size != 0 && received < copy_size;
+    }
+
 private:
     void ProcessData(std::span<const u8> read_buffer);
 
@@ -98,6 +109,7 @@ private:
     u32 flushed_offset{};
     u32 write_offset = 0;
     u32 copy_size = 0;
+    u32 received = 0; ///< Bytes of data since ProcessExec, whole words
     Common::ScratchBuffer<u8> inner_buffer;
     Common::ScratchBuffer<u8> tmp_buffer;
     bool is_linear = false;

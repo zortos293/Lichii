@@ -36,6 +36,10 @@ struct RequestParser;
 struct ResponseBuilder;
 }
 
+namespace Core::SaveState {
+class HostCapture;
+}
+
 namespace Service {
 class ServiceFrameworkBase;
 class ServerManager;
@@ -87,8 +91,23 @@ public:
         return nullptr;
     }
 
+    /// The name the handler was made with, for example "IFile". The save state module uses it
+    /// to tell which service owns a session.
+    [[nodiscard]] const char* GetHandlerName() const noexcept {
+        return handler_name;
+    }
+
+    /// A save state calls it at a stop point, when no request is in progress. A
+    /// service object with host-side state that a load must put back gives that state to the
+    /// capture (core/savestate/host_capture.h).
+    virtual void CaptureHostState(Core::SaveState::HostCapture&) {}
+    virtual void CaptureDeferred(Core::SaveState::HostCapture&, HLERequestContext&) {}
+
 protected:
     Kernel::KernelCore& kernel;
+
+private:
+    const char* handler_name;
 };
 
 using SessionRequestHandlerWeakPtr = std::weak_ptr<SessionRequestHandler>;
@@ -108,6 +127,14 @@ public:
 
     bool IsDomain() const {
         return is_domain;
+    }
+
+    /// Makes the session a plain one again, without its domain's objects: a load of a save state
+    /// from before the game made it a domain.
+    void ConvertFromDomain() {
+        std::scoped_lock lk{domain_mutex};
+        domain_handlers.clear();
+        is_domain = false;
     }
 
     void ConvertToDomain() {
@@ -167,6 +194,17 @@ public:
         return domain_handlers.size();
     }
 
+    /// Puts `handler` at domain slot `index` (object id index + 1), and grows the domain with
+    /// empty slots up to it. A load of a save state from a file uses it to make an object of the
+    /// state again.
+    void SetDomainHandler(std::size_t index, SessionRequestHandlerPtr handler) {
+        std::scoped_lock lk{domain_mutex};
+        if (index >= domain_handlers.size()) {
+            domain_handlers.resize(index + 1);
+        }
+        domain_handlers[index] = std::move(handler);
+    }
+
     void SetSessionHandler(SessionRequestHandlerPtr&& handler) {
         session_handler = std::move(handler);
     }
@@ -188,6 +226,30 @@ public:
 
     void SetIsInitializedForSm() {
         is_initialized_for_sm = true;
+    }
+
+    /// A copy of a session's request manager: the domain state and the service objects of the
+    /// domain. A save state walks the domain's objects through it.
+    struct HostState {
+        bool convert_to_domain{};
+        bool is_domain{};
+        bool is_initialized_for_sm{};
+        std::vector<SessionRequestHandlerPtr> domain_handlers;
+    };
+    void RestoreSessionFlags(bool pending, bool initialized, bool root_open,
+                             std::vector<SessionRequestHandlerPtr> handlers) {
+        std::scoped_lock lk{domain_mutex};
+        if (!handlers.empty()) {
+            handlers.front() = root_open ? session_handler : nullptr;
+        }
+        domain_handlers.swap(handlers);
+        is_domain = !domain_handlers.empty();
+        convert_to_domain = pending;
+        is_initialized_for_sm = initialized;
+    }
+    [[nodiscard]] HostState CopyHostState() const {
+        std::scoped_lock lk{domain_mutex};
+        return {convert_to_domain, is_domain.load(), is_initialized_for_sm, domain_handlers};
     }
 
 private:
@@ -243,6 +305,9 @@ public:
     [[nodiscard]] Kernel::KServerSession* Session() {
         return server_session;
     }
+
+    /// The incoming message without the rest of the thread's TLS.
+    [[nodiscard]] std::span<const u32> RequestWords() const;
 
     /// Populates this context with data from the requesting process/thread. Fails for a message
     /// larger than the command buffer, and for one whose headers or command id go past its end.
