@@ -7,8 +7,10 @@
 #include <unordered_set>
 #include <cstddef>
 #include <utility>
+#include <boost/container/small_vector.hpp>
 #include "common/common_types.h"
 #include "common/slot_vector.h"
+#include "video_core/texture_cache/writeback_ranges.h"
 
 namespace VideoCommon {
 
@@ -24,6 +26,13 @@ struct PendingImageDownload {
     u64 retired_tick{};
     /// There was no memory to stage its contents: nothing to write to guest memory.
     bool refused{};
+    /// Guest byte ranges [begin, end) overwritten by newer buffer/DMA data, kept independently
+    /// of the live image so later GPU writes clearing the image's overwrite ranges don't let this
+    /// older staged snapshot overwrite landed buffer bytes.
+    boost::container::small_vector<std::pair<DAddr, DAddr>, 2> buffer_keep{};
+    /// Snapshotted per-range content ticks when a partial alias sync gave this staged download
+    /// non-uniform layer/subrange ticks; empty means the whole snapshot holds `tick`.
+    boost::container::small_vector<WritebackRanges::TickedRange, 2> content_tick_ranges{};
 
     Image& GetImage(Common::SlotVector<Image>& images) const {
         return retired_image ? *retired_image : images[object_id];

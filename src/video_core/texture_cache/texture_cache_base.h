@@ -301,6 +301,16 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     /// What a CPU write of [cpu_addr, +size) does to an image over it.
     void MarkImageWritten(ImageId image_id, Image& image, DAddr cpu_addr, size_t size);
 
+    /// Records that a GPU buffer write or DMA copy overwrote [cpu_addr, +size) over `image` at
+    /// texture tick `overwrite_tick`.
+    void NoteImageBufferOverwrite(ImageBase& image, DAddr cpu_addr, size_t size,
+                                  u64 overwrite_tick);
+
+    /// Retires buffer overwrites strictly older than `src`'s per-range content ticks across
+    /// `src`'s guest range, updates `dst`'s per-range content ticks from `dst_base_tick`, and
+    /// propagates `src`'s remaining buffer overwrites to `dst`.
+    void SyncAliasBufferOverwrites(ImageBase& dst, const ImageBase& src, u64 dst_base_tick);
+
     /// SparseTiles images: binds and uploads the parts written since the last upload.
     void RefreshSparseTiles(Image& image);
 
@@ -452,6 +462,10 @@ public:
         return frame_tick;
     }
 
+    [[nodiscard]] u64 ModificationTick() const noexcept {
+        return modification_tick.load(std::memory_order_acquire);
+    }
+
     [[nodiscard]] u64 SamplingChangeSerial() const noexcept {
         return g_sampling_change_serial.load(std::memory_order_relaxed);
     }
@@ -594,6 +608,13 @@ public:
     /// the destination ranges that took buffer cache GPU writes, which guest memory lacks.
     void WriteDmaCopy(GPUVAddr src_addr, GPUVAddr dest_addr, size_t size,
                       std::span<const std::pair<DAddr, size_t>> gpu_written_dest);
+
+    /// Records that GPU buffer bytes landed in guest memory over [cpu_addr, +size), so stale
+    /// overlapping GpuModified images do not overwrite them or force spurious readback flushes.
+    /// When `max_image_tick` is set, images (and waiting overlap write-backs) modified after that
+    /// tick are newer than the buffer download and are left untouched.
+    void NoteBufferOverwrite(DAddr cpu_addr, size_t size,
+                             std::optional<u64> max_image_tick = std::nullopt);
 
     /// After a DMA fill or copy of [gpu_addr, +size), which the buffer cache's buffer has or will
     /// take from guest memory: a dispatch needs nothing from the images it covers.
@@ -1182,6 +1203,8 @@ private:
         WritebackRanges::TickedRanges keep_ticks{};
         /// Modification tick of the written-back image's contents.
         u64 tick{};
+        /// Per-range content ticks when a partial alias sync left subranges older than `tick`.
+        boost::container::small_vector<WritebackRanges::TickedRange, 2> content_tick_ranges{};
         /// The image's address space: gpu_addr is in it, whichever channel is bound on landing.
         size_t address_space{};
         bool gob_view{};
@@ -1204,7 +1227,12 @@ private:
     void CancelAsyncOverlapDownloads(DAddr cpu_addr, u64 size);
     /// The guest wrote [cpu_addr, cpu_addr + size): waiting write-backs keep those bytes (they
     /// are newer) and still land the rest; one written all over is cancelled.
-    void KeepGuestWrite(DAddr cpu_addr, u64 size);
+    void KeepGuestWrite(DAddr cpu_addr, u64 size,
+                        std::optional<u64> max_download_tick = std::nullopt);
+    /// Preserves [cpu_addr, cpu_addr + size) on already-staged (or retired) pending downloads whose
+    /// contents are no newer than `max_download_tick`, independently of the live image's ranges.
+    void KeepPendingDownloadOverwrites(DAddr cpu_addr, size_t size,
+                                       std::optional<u64> max_download_tick);
     void CancelAsyncOverlapDownloadsGpu(size_t as_id, GPUVAddr gpu_addr, u64 size);
     u64 async_overlap_cancels{};
     u64 join_writebacks{};
@@ -1420,8 +1448,14 @@ private:
                                     size_t size) { ArmReadTraps(cpu_addr, size); });
     }
 
+    u64 AdvanceModificationTick() noexcept {
+        const u64 next = modification_tick.load(std::memory_order_relaxed) + 1;
+        modification_tick.store(next, std::memory_order_release);
+        return next;
+    }
+
     ReadTrapTracker read_trapped_ranges;
-    u64 modification_tick = 0;
+    std::atomic<u64> modification_tick{0};
     u64 frame_tick = 0;
 
     struct KeptViewRange {

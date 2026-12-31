@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -58,6 +59,38 @@ public:
     void ForEachRange(Func&& func) const {
         for (const auto& [key, value] : container) {
             func(key, value);
+        }
+    }
+
+    /// Calls func(start, end, value) for every non-null range overlapping [address, address + size).
+    template <typename Func>
+    void ForEachInRange(KeyTBase address, u64 size, Func&& func) const {
+        if (size == 0) {
+            return;
+        }
+        const KeyT begin = static_cast<KeyT>(address);
+        if (begin < 0) {
+            return;
+        }
+        const KeyT max_key = (std::numeric_limits<KeyT>::max)();
+        const KeyT end = size <= static_cast<u64>(max_key - begin)
+                             ? begin + static_cast<KeyT>(size)
+                             : max_key;
+        if (end <= begin) {
+            return;
+        }
+        auto it = GetFirstElementBeforeOrOn(begin);
+        while (it != container.end() && it->first < end) {
+            const auto next = std::next(it);
+            if (it->second != null_value) {
+                const KeyT seg_begin = (std::max)(it->first, begin);
+                const KeyT seg_end = next != container.end() ? (std::min)(next->first, end) : end;
+                if (seg_begin < seg_end) {
+                    func(static_cast<KeyTBase>(seg_begin), static_cast<KeyTBase>(seg_end),
+                         it->second);
+                }
+            }
+            it = next;
         }
     }
 

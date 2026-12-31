@@ -345,6 +345,7 @@ void BufferCache<P>::WriteMemory(DAddr device_addr, u64 size, bool keep_page_gpu
     if (!already_claimed && IsRegionGpuModified(device_addr, size)) {
         ClearReplacedDownload(device_addr, size);
         gpu_modified_ranges.Subtract(device_addr, size);
+        ClearGpuWriteTextureTicks(device_addr, size);
     }
     // The tracker marks whole pages CPU-modified, which drops their GPU-modified state: GPU-written
     // bytes elsewhere on these pages would never be downloaded, and the page's next upload would
@@ -595,6 +596,7 @@ void BufferCache<P>::DownloadRangesMemory(std::span<const std::pair<DAddr, u64>>
                             });
                         ClearReplacedDownload(device_addr_out, range_size);
                         gpu_modified_ranges.Subtract(device_addr_out, range_size);
+                        ClearGpuWriteTextureTicks(device_addr_out, range_size);
                     });
             });
         }
@@ -861,7 +863,9 @@ void BufferCache<P>::RecordReadDownload(std::span<const std::pair<DAddr, u64>> r
         download.first_extra_copy = first_extra_copy;
         for (const Copy& entry : copies) {
             download.AddCopyRange(entry.begin, entry.copy.size, entry.speculative);
+            SnapshotProducerTextureTicks(download.texture_ticks, entry.begin, entry.copy.size);
         }
+        NormalizeProducerTextureTicks(download.texture_ticks);
         if (check) {
             download.min_addr = (std::min)(download.min_addr, check->read_begin);
             download.max_end = (std::max)(download.max_end, check->read_end);
@@ -1118,16 +1122,19 @@ BufferCache<P>::PrepareUnlentDownloadRanges(std::span<const std::pair<DAddr, u64
         for (const Copy& entry : copies) {
             Buffer& buffer = slot_buffers[entry.buffer_id];
             buffer.MarkUsage(entry.copy.src_offset, entry.copy.size);
+            const DAddr copy_addr = buffer.CpuAddr() + entry.copy.src_offset;
             download.copies.push_back(BufferCopy{
-                .src_offset = buffer.CpuAddr() + entry.copy.src_offset,
+                .src_offset = copy_addr,
                 .dst_offset = entry.copy.dst_offset,
                 .size = entry.copy.size,
             });
+            SnapshotProducerTextureTicks(download.texture_ticks, copy_addr, entry.copy.size);
             out.copies.push_back(Nx2UnlentReadCopy<Handle>{
                 .src = buffer.Handle(),
                 .region = entry.copy,
             });
         }
+        NormalizeProducerTextureTicks(download.texture_ticks);
         out.total_size_bytes = total_size_bytes;
         out.pending = std::make_shared<Nx2PendingReadTick<Async_Buffer>>();
         download.pending = out.pending;
@@ -1609,7 +1616,8 @@ void BufferCache<P>::ForgetEarlyLanded(DAddr device_addr, u64 size) {
 }
 
 template <class P>
-void BufferCache<P>::WriteReadDownloads(u64 tick, VideoCore::AsyncReadback::Landing landed_by) {
+void BufferCache<P>::WriteReadDownloads(u64 tick, VideoCore::AsyncReadback::Landing landed_by,
+                                        LandedBufferRanges* landed_ranges) {
     if (!ReadChecks()) {
         size_t completed = 0;
         while (completed < read_downloads.size() &&
@@ -1686,7 +1694,7 @@ void BufferCache<P>::WriteReadDownloads(u64 tick, VideoCore::AsyncReadback::Land
             download.write_ranges.ForEachInRange(
                 copy_addr, copy.size, [&](DAddr start, DAddr end) {
                     WriteDownloadedMemory(cpu_written, start, data + (start - copy_addr),
-                                          end - start);
+                                          end - start, landed_ranges, download.texture_ticks);
                 });
         }
         // EDEN_NX2_READ_CHECK: what early downloads brought, for the reads they serve.
@@ -1717,11 +1725,13 @@ void BufferCache<P>::WriteReadDownloads(u64 tick, VideoCore::AsyncReadback::Land
         }
         download.clean_ranges.ForEach([&](DAddr start, DAddr end) {
             gpu_modified_ranges.Subtract(start, end - start);
+            ClearGpuWriteTextureTicks(start, end - start);
             read_download_ranges.Subtract(start, end - start);
         });
         if (download.speculative_clean_ranges) {
             download.speculative_clean_ranges->ForEach([&](DAddr start, DAddr end) {
                 gpu_modified_ranges.Subtract(start, end - start);
+                ClearGpuWriteTextureTicks(start, end - start);
             });
         }
         // As a synchronous download leaves them: pages without GPU-modified bytes left are
@@ -1759,7 +1769,7 @@ void BufferCache<P>::WriteReadDownloads(u64 tick, VideoCore::AsyncReadback::Land
 }
 
 template <class P>
-void BufferCache<P>::WriteCompletedReadDownloads() {
+void BufferCache<P>::WriteCompletedReadDownloads(LandedBufferRanges* landed_ranges) {
     if (read_downloads.empty() || !ResolvePendingReadDownload(read_downloads.front()) ||
         !runtime.IsFree(read_downloads.front().tick)) {
         return;
@@ -1772,7 +1782,7 @@ void BufferCache<P>::WriteCompletedReadDownloads() {
         }
         max_free_tick = read_downloads[i].tick;
     }
-    WriteReadDownloads(max_free_tick);
+    WriteReadDownloads(max_free_tick, VideoCore::AsyncReadback::Landing::Completed, landed_ranges);
 }
 
 template <class P>
@@ -2064,9 +2074,11 @@ bool BufferCache<P>::DMACopy(
     gpu_modified_ranges.ForEachInRange(*cpu_src_address, amount, mirror);
     // This subtraction in this order is important for overlapping copies.
     gpu_modified_ranges.Subtract(*cpu_dest_address, amount);
+    ClearGpuWriteTextureTicks(*cpu_dest_address, amount);
     const bool has_new_downloads = tmp_intervals.size() != 0;
     for (const auto& pair : tmp_intervals) {
         gpu_modified_ranges.Add(pair.first, pair.second);
+        NoteGpuWriteTextureTick(pair.first, pair.second);
         NoteReadBackWrite(pair.first, pair.second);
     }
     // The copy rewrites all of the destination, not only the bytes that came from GPU-written
@@ -2124,6 +2136,7 @@ bool BufferCache<P>::DMAClear(GPUVAddr dst_address, u64 amount, u32 value) {
     for (const auto& [device_address, run_size] : device_runs) {
         ClearDownload(device_address, run_size);
         gpu_modified_ranges.Subtract(device_address, run_size);
+        ClearGpuWriteTextureTicks(device_address, run_size);
         NoteUniformWrite(device_address, run_size);
     }
     // Before any clear: finding a run's buffer can delete another run's.
@@ -2188,6 +2201,7 @@ std::pair<typename P::Buffer*, u32> BufferCache<P>::ObtainCPUBuffer(
     case ObtainBufferOperation::DiscardWrite: {
         ClearDownload(device_addr, size);
         gpu_modified_ranges.Subtract(device_addr, size);
+        ClearGpuWriteTextureTicks(device_addr, size);
         break;
     }
     default:
@@ -2966,6 +2980,7 @@ void BufferCache<P>::CommitAsyncFlushesHigh() {
     auto download_staging = runtime.DownloadStagingBuffer(total_size_bytes, true);
     boost::container::small_vector<BufferCopy, 4> normalized_copies;
     Common::RangeSet<DAddr> download_ranges;
+    ProducerTextureTicks download_ticks;
     runtime.PreCopyBarrier();
     for (auto& [copy, buffer_id] : downloads) {
         copy.dst_offset += download_staging.offset;
@@ -2991,13 +3006,16 @@ void BufferCache<P>::CommitAsyncFlushesHigh() {
             Nx2DownloadTrace::Copied(orig_device_addr, copy.size);
         }
         download_ranges.Add(orig_device_addr, copy.size);
+        SnapshotProducerTextureTicks(download_ticks, orig_device_addr, copy.size);
         buffer.MarkUsage(copy.src_offset, copy.size);
         runtime.CopyBuffer(download_staging.buffer, buffer, copies, false);
         normalized_copies.push_back(second_copy);
     }
     runtime.PostCopyBarrier();
+    NormalizeProducerTextureTicks(download_ticks);
     pending_downloads.emplace_back(std::move(normalized_copies));
     pending_download_ranges.emplace_back(std::move(download_ranges));
+    pending_download_ticks.emplace_back(std::move(download_ticks));
     async_buffers.emplace_back(download_staging);
 }
 
@@ -3007,8 +3025,8 @@ void BufferCache<P>::CommitAsyncFlushes() {
 }
 
 template <class P>
-void BufferCache<P>::PopAsyncFlushes() {
-    PopAsyncBuffers();
+void BufferCache<P>::PopAsyncFlushes(LandedBufferRanges* landed_ranges) {
+    PopAsyncBuffers(landed_ranges);
 }
 
 template <class P>
@@ -3018,6 +3036,7 @@ void BufferCache<P>::ClaimCpuWrites(const Ranges& ranges) {
         if (IsRegionGpuModified(device_addr, size)) {
             ClearReplacedDownload(device_addr, size);
             gpu_modified_ranges.Subtract(device_addr, size);
+            ClearGpuWriteTextureTicks(device_addr, size);
         }
     }
 }
@@ -3034,13 +3053,51 @@ Common::RangeSet<DAddr> BufferCache<P>::PendingCpuWriteRanges() {
 
 template <class P>
 void BufferCache<P>::WriteDownloadedMemory(const Common::RangeSet<DAddr>& cpu_written,
-                                           DAddr device_addr, const u8* data, u64 size) {
+                                           DAddr device_addr, const u8* data, u64 size,
+                                           LandedBufferRanges* landed_ranges,
+                                           std::span<const ProducerTextureTick> producer_ticks) {
     // EDEN_NX2_READ_CHECK: newer GPU bytes than an early download brought before.
     if (!early_landed.empty()) {
         ForgetEarlyLanded(device_addr, size);
     }
+    const auto record_landed = [&](DAddr start, DAddr end) {
+        if (landed_ranges == nullptr || start >= end) {
+            return;
+        }
+        if (producer_ticks.empty()) {
+            landed_ranges->push_back(
+                LandedBufferRange{start, static_cast<size_t>(end - start), std::nullopt});
+            return;
+        }
+        DAddr cursor = start;
+        for (const ProducerTextureTick& entry : producer_ticks) {
+            if (entry.end <= cursor) {
+                continue;
+            }
+            if (entry.begin >= end) {
+                break;
+            }
+            if (entry.begin > cursor) {
+                landed_ranges->push_back(LandedBufferRange{
+                    cursor, static_cast<size_t>(entry.begin - cursor), std::nullopt});
+                cursor = entry.begin;
+            }
+            const DAddr seg_end = (std::min)(entry.end, end);
+            landed_ranges->push_back(
+                LandedBufferRange{cursor, static_cast<size_t>(seg_end - cursor), entry.tick});
+            cursor = seg_end;
+            if (cursor >= end) {
+                break;
+            }
+        }
+        if (cursor < end) {
+            landed_ranges->push_back(
+                LandedBufferRange{cursor, static_cast<size_t>(end - cursor), std::nullopt});
+        }
+    };
     if (!cpu_written.Intersects(device_addr, size)) {
         device_memory.WriteBlockUnsafe(device_addr, data, size);
+        record_landed(device_addr, device_addr + size);
         return;
     }
     Common::RangeSet<DAddr> parts;
@@ -3050,14 +3107,15 @@ void BufferCache<P>::WriteDownloadedMemory(const Common::RangeSet<DAddr>& cpu_wr
     });
     parts.ForEach([&](DAddr start, DAddr end) {
         device_memory.WriteBlockUnsafe(start, data + (start - device_addr), end - start);
+        record_landed(start, end);
     });
 }
 
 template <class P>
-void BufferCache<P>::PopAsyncBuffers() {
+void BufferCache<P>::PopAsyncBuffers(LandedBufferRanges* landed_ranges) {
     // The host GPU is past this fence: the read downloads taken before its copies are complete,
     // and go to guest memory first. Those taken after took their bytes out of its copies.
-    WriteCompletedReadDownloads();
+    WriteCompletedReadDownloads(landed_ranges);
     if (async_buffers.empty()) {
         return;
     }
@@ -3067,6 +3125,7 @@ void BufferCache<P>::PopAsyncBuffers() {
     }
     auto& downloads = pending_downloads.front();
     auto& ranges = pending_download_ranges.front();
+    const auto& download_ticks = pending_download_ticks.front();
     auto& async_buffer = async_buffers.front();
     u8* base = async_buffer->mapped_span.data();
     const size_t base_offset = async_buffer->offset;
@@ -3088,14 +3147,16 @@ void BufferCache<P>::PopAsyncBuffers() {
         // memory (CPU writes) or than the GPU's copy (GPU writes, still to be downloaded).
         ranges.ForEachInRange(device_addr, copy.size, [&](DAddr start, DAddr end) {
             WriteDownloadedMemory(cpu_written, start, &read_mapped_memory[start - device_addr],
-                                  end - start);
+                                  end - start, landed_ranges, download_ticks);
             gpu_modified_ranges.Subtract(start, end - start);
+            ClearGpuWriteTextureTicks(start, end - start);
         });
     }
     async_buffers_death_ring.emplace_back(*async_buffer);
     async_buffers.pop_front();
     pending_downloads.pop_front();
     pending_download_ranges.pop_front();
+    pending_download_ticks.pop_front();
 }
 
 template <class P>
@@ -4899,6 +4960,7 @@ void BufferCache<P>::MarkWrittenBuffer(BufferId buffer_id, DAddr device_addr, u3
     NoteUniformWrite(gpu_page_begin, gpu_page_end - gpu_page_begin);
     MarkVertexBuffersStale(device_addr, size);
     gpu_modified_ranges.Add(device_addr, size);
+    NoteGpuWriteTextureTick(device_addr, size);
     const bool ampere = Tegra::g_nx2_ampere.load(std::memory_order_relaxed);
     if (ampere) {
         // Before QueueFenceDownload arms read traps: guest reads skip the buffer cache's lock on
@@ -5970,6 +6032,7 @@ void BufferCache<P>::InlineMemoryFromGuest(DAddr dest_address, size_t copy_size,
     }
     if (!already_claimed) {
         gpu_modified_ranges.Subtract(dest_address, copy_size);
+        ClearGpuWriteTextureTicks(dest_address, copy_size);
     }
     MarkVertexBuffersStale(dest_address, copy_size);
 
@@ -6007,6 +6070,7 @@ void BufferCache<P>::InlineMemoryImplementation(DAddr dest_address, size_t copy_
     memory_tracker.NoteTrackedWrite(dest_address, copy_size);
     ClearDownload(dest_address, copy_size);
     gpu_modified_ranges.Subtract(dest_address, copy_size);
+    ClearGpuWriteTextureTicks(dest_address, copy_size);
     MarkVertexBuffersStale(dest_address, copy_size);
 
     BufferId buffer_id = FindBuffer(dest_address, static_cast<u32>(copy_size), false);
@@ -6059,6 +6123,7 @@ void BufferCache<P>::DownloadBuffersMemory(std::span<const BufferId> buffer_ids)
                 });
                 ClearReplacedDownload(device_addr_out, range_size);
                 gpu_modified_ranges.Subtract(device_addr_out, range_size);
+                ClearGpuWriteTextureTicks(device_addr_out, range_size);
             });
     }
     if (total_size_bytes == 0) {
@@ -6118,6 +6183,7 @@ void BufferCache<P>::DownloadBufferMemory(Buffer& buffer, DAddr device_addr, u64
             gpu_modified_ranges.ForEachInRange(device_addr_out, range_size, add_download);
             ClearReplacedDownload(device_addr_out, range_size);
             gpu_modified_ranges.Subtract(device_addr_out, range_size);
+            ClearGpuWriteTextureTicks(device_addr_out, range_size);
         });
     if (total_size_bytes == 0) {
         return;

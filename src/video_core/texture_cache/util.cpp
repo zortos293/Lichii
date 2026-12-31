@@ -516,9 +516,58 @@ template <u32 GOB_EXTENT>
     return num_slices;
 }
 
+/// Writes `src[0..size)` into guest memory at `gpu_addr`, never touching any device byte in the
+/// sorted, disjoint `keep` ranges (avoids torn writes against concurrent guest CPU readers).
+void WriteBlockSkippingKeep(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const u8* src,
+                            size_t size, std::span<const std::pair<DAddr, DAddr>> keep) {
+    if (size == 0) {
+        return;
+    }
+    if (keep.empty()) {
+        gpu_memory.WriteBlockUnsafe(gpu_addr, src, size);
+        return;
+    }
+    const auto write_segment = [&](GPUVAddr seg_gpu, DAddr seg_cpu, const u8* seg_src,
+                                   size_t seg_size) {
+        DAddr cursor = seg_cpu;
+        const DAddr seg_end = seg_size <= (~DAddr{0} - seg_cpu) ? seg_cpu + seg_size : ~DAddr{0};
+        for (const auto& [keep_begin, keep_end] : keep) {
+            if (keep_begin >= keep_end || keep_end <= cursor) {
+                continue;
+            }
+            if (keep_begin >= seg_end) {
+                break;
+            }
+            if (keep_begin > cursor) {
+                const size_t len = static_cast<size_t>(keep_begin - cursor);
+                const size_t off = static_cast<size_t>(cursor - seg_cpu);
+                gpu_memory.WriteBlockUnsafe(seg_gpu + off, seg_src + off, len);
+            }
+            cursor = (std::max)(cursor, (std::min)(keep_end, seg_end));
+        }
+        if (cursor < seg_end) {
+            const size_t len = static_cast<size_t>(seg_end - cursor);
+            const size_t off = static_cast<size_t>(cursor - seg_cpu);
+            gpu_memory.WriteBlockUnsafe(seg_gpu + off, seg_src + off, len);
+        }
+    };
+    if (gpu_memory.IsContinuousRange(gpu_addr, size)) {
+        if (const auto seg_cpu = gpu_memory.GpuToCpuAddress(gpu_addr)) {
+            write_segment(gpu_addr, *seg_cpu, src, size);
+        }
+        return;
+    }
+    for (const auto& [seg_gpu, seg_size] : gpu_memory.GetSubmappedRange(gpu_addr, size)) {
+        if (const auto seg_cpu = gpu_memory.GpuToCpuAddress(seg_gpu)) {
+            write_segment(seg_gpu, *seg_cpu, src + (seg_gpu - gpu_addr), seg_size);
+        }
+    }
+}
+
 void SwizzlePitchLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr,
                              const ImageInfo& info, const BufferImageCopy& copy,
-                             std::span<const u8> memory) {
+                             std::span<const u8> memory,
+                             std::span<const std::pair<DAddr, DAddr>> keep) {
     ASSERT(copy.image_offset.z == 0);
     ASSERT(copy.image_extent.depth == 1);
     ASSERT(copy.image_subresource.base_level == 0);
@@ -533,8 +582,8 @@ void SwizzlePitchLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr
         const u32 host_offset_y = line * info.pitch;
         const u32 guest_offset_y = (copy.image_offset.y + line) * info.pitch;
         const u32 guest_offset = guest_offset_x + guest_offset_y;
-        gpu_memory.WriteBlockUnsafe(gpu_addr + guest_offset, memory.data() + host_offset_y,
-                                    row_length);
+        WriteBlockSkippingKeep(gpu_memory, gpu_addr + guest_offset, memory.data() + host_offset_y,
+                               row_length, keep);
     }
 }
 
@@ -542,7 +591,8 @@ void SwizzleBlockLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr
                              const ImageInfo& info, const BufferImageCopy& copy,
                              std::span<const u8> input, const LevelInfo& level_info,
                              const LevelArray& sizes, size_t layer_stride, u8* direct,
-                             Common::ScratchBuffer<u8>& tmp_buffer) {
+                             Common::ScratchBuffer<u8>& tmp_buffer,
+                             std::span<const std::pair<DAddr, DAddr>> keep) {
     const Extent3D size = info.size;
     const Extent2D tile_size = level_info.tile_size;
     const u32 bytes_per_block = BytesPerBlock(info.format);
@@ -568,10 +618,27 @@ void SwizzleBlockLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr
 
     for (s32 layer = 0; layer < info.resources.layers; ++layer) {
         const std::span<const u8> src = input.subspan(host_offset);
-        u8* dst = direct ? direct + guest_offset
-                         : gpu_memory.GetSpan(gpu_addr + guest_offset, subresource_size);
+        u8* dst = !keep.empty()
+                      ? nullptr
+                      : (direct ? direct + guest_offset
+                                : gpu_memory.GetSpan(gpu_addr + guest_offset, subresource_size));
         const bool copied = dst == nullptr;
         if (copied) {
+            if (!keep.empty() &&
+                gpu_memory.IsContinuousRange(gpu_addr + guest_offset, subresource_size)) {
+                if (const auto seg_cpu = gpu_memory.GpuToCpuAddress(gpu_addr + guest_offset)) {
+                    const DAddr seg_end =
+                        subresource_size <= (~DAddr{0} - *seg_cpu) ? *seg_cpu + subresource_size
+                                                                   : ~DAddr{0};
+                    if (std::ranges::any_of(keep, [&](const auto& range) {
+                            return range.first <= *seg_cpu && seg_end <= range.second;
+                        })) {
+                        host_offset += host_bytes_per_layer;
+                        guest_offset += layer_stride;
+                        continue;
+                    }
+                }
+            }
             tmp_buffer.resize_destructive(subresource_size);
             dst = tmp_buffer.data();
             gpu_memory.ReadBlockUnsafe(gpu_addr + guest_offset, dst, subresource_size);
@@ -580,7 +647,8 @@ void SwizzleBlockLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr
                        num_tiles.height, num_tiles.depth, block.height, block.depth, 1,
                        info.native_tiling);
         if (copied) {
-            gpu_memory.WriteBlockUnsafe(gpu_addr + guest_offset, dst, subresource_size);
+            WriteBlockSkippingKeep(gpu_memory, gpu_addr + guest_offset, dst, subresource_size,
+                                   keep);
         }
 
         host_offset += host_bytes_per_layer;
@@ -2224,7 +2292,8 @@ boost::container::small_vector<SwizzleParameters, 16> FullUploadSwizzles(const I
 
 void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
                   std::span<const BufferImageCopy> copies, std::span<const u8> memory,
-                  Common::ScratchBuffer<u8>& tmp_buffer) {
+                  Common::ScratchBuffer<u8>& tmp_buffer,
+                  std::span<const std::pair<DAddr, DAddr>> keep) {
     const bool is_pitch_linear = info.type == ImageType::Linear;
     const u32 levels = info.num_samples > 1
                            ? 1
@@ -2233,7 +2302,7 @@ void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const Ima
     if (is_pitch_linear) {
         for (const BufferImageCopy& copy : copies) {
             if (IsHostMipLevel(copy.image_subresource.base_level, levels)) {
-                SwizzlePitchLinearImage(gpu_memory, gpu_addr, info, copy, memory);
+                SwizzlePitchLinearImage(gpu_memory, gpu_addr, info, copy, memory, keep);
             }
         }
         return;
@@ -2249,12 +2318,16 @@ void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const Ima
                                                level_info.tile_size.height, info.tile_width_spacing);
     const size_t mapped_size = static_cast<size_t>(info.resources.layers - 1) * layer_stride +
                                layer_size;
-    u8* const direct = gpu_memory.GetSpan(gpu_addr, mapped_size);
+    u8* const direct = keep.empty() ? gpu_memory.GetSpan(gpu_addr, mapped_size) : nullptr;
     if (direct == nullptr) {
         size_t scratch_size = tmp_buffer.capacity();
         for (const BufferImageCopy& copy : copies) {
             const s32 level = copy.image_subresource.base_level;
             if (!IsHostMipLevel(level, levels) || sizes[level] <= scratch_size) {
+                continue;
+            }
+            if (!keep.empty()) {
+                scratch_size = sizes[level];
                 continue;
             }
             GPUVAddr layer_addr = gpu_addr + CalculateLevelBytes(sizes, level);
@@ -2273,7 +2346,7 @@ void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const Ima
         // Leave guest bytes alone for tail levels the host did not download.
         if (IsHostMipLevel(copy.image_subresource.base_level, levels)) {
             SwizzleBlockLinearImage(gpu_memory, gpu_addr, info, copy, memory, level_info, sizes,
-                                    layer_stride, direct, tmp_buffer);
+                                    layer_stride, direct, tmp_buffer, keep);
         }
     }
 }

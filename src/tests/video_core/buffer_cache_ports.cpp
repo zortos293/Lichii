@@ -4237,6 +4237,192 @@ TEST_CASE("Index bindings follow the guest restart marker even when the buffer s
     CHECK(std::ranges::equal(bytes, std::span{uploaded}.first(bytes.size())));
 }
 
+TEST_CASE("PopAsyncFlushes reports the device ranges it landed in guest memory", "[buffer_ports]") {
+    Fixture f;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    std::ranges::fill(Access::Get(*f.cache, id).bytes, u8{0x77});
+    Access::MarkWritten(*f.cache, id, 0x20400, 0x800);
+    f.cache->CommitAsyncFlushes();
+    f.runtime.Finish();
+
+    CHECK(f.cache->HasPendingDownloadMatching(
+        1, [](DAddr addr, size_t size) { return addr < 0x20800 && addr + size > 0x20400; }));
+    CHECK_FALSE(f.cache->HasPendingDownloadMatching(
+        1, [](DAddr addr, size_t size) { return addr < 0x31000 && addr + size > 0x30000; }));
+
+    Cache::LandedBufferRanges landed;
+    f.cache->PopAsyncFlushes(&landed);
+    REQUIRE(landed.size() == 1);
+    CHECK(landed.front() == Cache::LandedBufferRange{0x20400, 0x800, std::nullopt});
+    CHECK(f.bytes[0x10400] == 0x77);
+}
+
+TEST_CASE("Pending download matching sees read downloads the GPU hasn't finished",
+          "[buffer_ports][buffer_overwrite]") {
+    Fixture f;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    Access::MarkWritten(*f.cache, id, 0x20400, 0x800);
+    f.cache->DownloadMemoryForRead(0x20400, 0x800);
+    REQUIRE_FALSE(f.runtime.IsFree(f.runtime.submitted_tick));
+
+    CHECK(f.cache->HasPendingDownloadMatching(
+        0, [](DAddr addr, size_t size) { return addr < 0x20c00 && addr + size > 0x20400; }));
+    CHECK_FALSE(f.cache->HasPendingDownloadMatching(
+        0, [](DAddr addr, size_t size) { return addr < 0x31000 && addr + size > 0x30000; }));
+}
+
+TEST_CASE("PopAsyncFlushes reports only bytes actually written past pending CPU writes",
+          "[buffer_ports][buffer_overwrite]") {
+    SECTION("Full pending CPU write skips landing and reports nothing") {
+        Fixture f;
+        const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+        std::ranges::fill(Access::Get(*f.cache, id).bytes, u8{0x77});
+        Access::MarkWritten(*f.cache, id, 0x20400, 0x800);
+        f.cache->CommitAsyncFlushes();
+        f.runtime.Finish();
+
+        std::memset(f.bytes + 0x10400, 0xEE, 0x800);
+        f.cache->SetPendingCpuWrites([](const std::function<void(DAddr, size_t)>& callback) {
+            callback(0x20400, 0x800);
+        });
+
+        Cache::LandedBufferRanges landed;
+        f.cache->PopAsyncFlushes(&landed);
+        CHECK(landed.empty());
+        CHECK(std::ranges::all_of(std::span{f.bytes + 0x10400, 0x800},
+                                  [](u8 byte) { return byte == 0xEE; }));
+    }
+
+    SECTION("Partial pending CPU write reports only the written subranges") {
+        Fixture f;
+        const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+        std::ranges::fill(Access::Get(*f.cache, id).bytes, u8{0x77});
+        Access::MarkWritten(*f.cache, id, 0x20400, 0x800);
+        f.cache->CommitAsyncFlushes();
+        f.runtime.Finish();
+
+        std::memset(f.bytes + 0x10600, 0xEE, 0x200);
+        f.cache->SetPendingCpuWrites([](const std::function<void(DAddr, size_t)>& callback) {
+            callback(0x20600, 0x200);
+        });
+
+        Cache::LandedBufferRanges landed;
+        f.cache->PopAsyncFlushes(&landed);
+        REQUIRE(landed.size() == 2);
+        CHECK(landed[0] == Cache::LandedBufferRange{0x20400, 0x200, std::nullopt});
+        CHECK(landed[1] == Cache::LandedBufferRange{0x20800, 0x400, std::nullopt});
+        CHECK(f.bytes[0x10400] == 0x77);
+        CHECK(std::ranges::all_of(std::span{f.bytes + 0x10600, 0x200},
+                                  [](u8 byte) { return byte == 0xEE; }));
+        CHECK(f.bytes[0x10800] == 0x77);
+    }
+
+    SECTION("Completed read download skips pending CPU writes in its landed report") {
+        Fixture f;
+        u64 texture_tick = 5;
+        f.cache->SetTextureTickSource([&] { return texture_tick; });
+        const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+        std::ranges::fill(Access::Get(*f.cache, id).bytes, u8{0x66});
+        Access::MarkWritten(*f.cache, id, 0x20400, 0x800);
+        f.cache->DownloadMemoryForRead(0x20400, 0x800);
+        f.runtime.Complete(f.runtime.submitted_tick);
+
+        std::memset(f.bytes + 0x10600, 0xEE, 0x200);
+        f.cache->SetPendingCpuWrites([](const std::function<void(DAddr, size_t)>& callback) {
+            callback(0x20600, 0x200);
+        });
+
+        Cache::LandedBufferRanges landed;
+        f.cache->PopAsyncFlushes(&landed);
+        REQUIRE(landed.size() == 2);
+        CHECK(landed[0] == Cache::LandedBufferRange{0x20400, 0x200, u64{5}});
+        CHECK(landed[1] == Cache::LandedBufferRange{0x20800, 0x400, u64{5}});
+        CHECK(f.bytes[0x10400] == 0x66);
+        CHECK(std::ranges::all_of(std::span{f.bytes + 0x10600, 0x200},
+                                  [](u8 byte) { return byte == 0xEE; }));
+        CHECK(f.bytes[0x10800] == 0x66);
+    }
+}
+
+TEST_CASE("PopAsyncFlushes tags landed ranges with their producer texture tick",
+          "[buffer_ports][buffer_overwrite]") {
+    SECTION("Buffer write before newer image write keeps the earlier producer tick at commit") {
+        Fixture f;
+        u64 texture_tick = 5;
+        f.cache->SetTextureTickSource([&] { return texture_tick; });
+        const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+        std::ranges::fill(Access::Get(*f.cache, id).bytes, u8{0x5A});
+        Access::MarkWritten(*f.cache, id, 0x20400, 0x800);
+
+        // An overlapping image is modified before the same fence commits.
+        texture_tick = 6;
+        f.cache->CommitAsyncFlushes();
+        f.runtime.Finish();
+
+        Cache::LandedBufferRanges landed;
+        f.cache->PopAsyncFlushes(&landed);
+        REQUIRE(landed.size() == 1);
+        CHECK(landed.front() == Cache::LandedBufferRange{0x20400, 0x800, u64{5}});
+    }
+
+    SECTION("Control: buffer write after image write carries the newer producer tick") {
+        Fixture f;
+        u64 texture_tick = 5;
+        f.cache->SetTextureTickSource([&] { return texture_tick; });
+        const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+        std::ranges::fill(Access::Get(*f.cache, id).bytes, u8{0x5A});
+
+        texture_tick = 6;
+        Access::MarkWritten(*f.cache, id, 0x20400, 0x800);
+        f.cache->CommitAsyncFlushes();
+        f.runtime.Finish();
+
+        Cache::LandedBufferRanges landed;
+        f.cache->PopAsyncFlushes(&landed);
+        REQUIRE(landed.size() == 1);
+        CHECK(landed.front() == Cache::LandedBufferRange{0x20400, 0x800, u64{6}});
+    }
+
+    SECTION("Mixed buffer writes split around a texture write before one fence keep distinct ticks") {
+        Fixture f;
+        u64 texture_tick = 5;
+        f.cache->SetTextureTickSource([&] { return texture_tick; });
+        const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+        std::ranges::fill(Access::Get(*f.cache, id).bytes, u8{0x5A});
+        Access::MarkWritten(*f.cache, id, 0x20000, 0x1000);
+
+        texture_tick = 6;
+        Access::MarkWritten(*f.cache, id, 0x20800, 0x800);
+        f.cache->CommitAsyncFlushes();
+        f.runtime.Finish();
+
+        Cache::LandedBufferRanges landed;
+        f.cache->PopAsyncFlushes(&landed);
+        REQUIRE(landed.size() == 2);
+        CHECK(landed[0] == Cache::LandedBufferRange{0x20000, 0x800, u64{5}});
+        CHECK(landed[1] == Cache::LandedBufferRange{0x20800, 0x800, u64{6}});
+    }
+
+    SECTION("Completed read downloads keep producer tick across later texture writes") {
+        Fixture f;
+        u64 texture_tick = 5;
+        f.cache->SetTextureTickSource([&] { return texture_tick; });
+        const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+        std::ranges::fill(Access::Get(*f.cache, id).bytes, u8{0x33});
+        Access::MarkWritten(*f.cache, id, 0x20400, 0x800);
+        f.cache->DownloadMemoryForRead(0x20400, 0x800);
+
+        // Texture tick advances before the fence pops this completed read download.
+        texture_tick = 6;
+        f.runtime.Complete(f.runtime.submitted_tick);
+
+        Cache::LandedBufferRanges landed;
+        f.cache->PopAsyncFlushes(&landed);
+        REQUIRE(landed.size() == 1);
+        CHECK(landed.front() == Cache::LandedBufferRange{0x20400, 0x800, u64{5}});
+    }
+}
+
 TEST_CASE("Every posted draw marks the buffers it keeps from an earlier one as used",
           "[buffer_ports]") {
     BasicFixture<UsageRuntime, UsageCache> f;

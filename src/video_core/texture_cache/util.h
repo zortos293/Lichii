@@ -196,7 +196,8 @@ void MarkSubresourcesWrittenWhole(const ImageBase& dst, const ImageBase& src,
 
 void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
                   std::span<const BufferImageCopy> copies, std::span<const u8> memory,
-                  Common::ScratchBuffer<u8>& tmp_buffer);
+                  Common::ScratchBuffer<u8>& tmp_buffer,
+                  std::span<const std::pair<DAddr, DAddr>> keep = {});
 
 [[nodiscard]] bool IsBlockLinearSizeCompatible(const ImageInfo& new_info,
                                                const ImageInfo& overlap_info, u32 new_level,

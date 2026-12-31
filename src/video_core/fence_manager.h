@@ -15,9 +15,12 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <queue>
+#include <boost/container/small_vector.hpp>
 
 #include "common/common_types.h"
 #include "common/logging.h"
@@ -118,9 +121,9 @@ private:
         }
         auto [should_flush, committed_flushes] = CommitCacheFlushes();
         if (Nx2Profile::Enabled()) {
-            NoteFenceDecision(delay_fence, committed_flushes);
+            NoteFenceDecision(delay_fence, committed_flushes.committed);
         }
-        if (!delay_fence && committed_flushes == 0 && SkipEmptyFence()) {
+        if (!delay_fence && committed_flushes.committed == 0 && SkipEmptyFence()) {
             Nx2Profile::Scope skipped_scope{Nx2Profile::Zone::FenceSkipped};
             func();
             rasterizer.InvalidateGPUCache();
@@ -130,7 +133,7 @@ private:
         should_flush |= query_cache.HasUncommittedFlushes();
         query_cache.CommitAsyncFlushes();
         if constexpr (can_async_check) {
-            if (!should_flush && committed_flushes == 0 && !forced_wait) {
+            if (!should_flush && committed_flushes.committed == 0 && !forced_wait) {
                 OperationList inline_ops;
                 VideoCommon::GpuSplit::FencedHold inline_hold;
                 bool inline_ok = false;
@@ -520,7 +523,7 @@ private:
             TFence fence;
             OperationList operations;
             VideoCommon::GpuSplit::FencedHold hold;
-            u8 flushes;
+            PendingFlush flushes;
         };
         std::vector<Released> batch;
         batch.reserve(MaxBatch);
@@ -571,8 +574,8 @@ private:
             size_t texture_pops = 0;
             size_t buffer_pops = 0;
             for (const Released& released : batch) {
-                texture_pops += (released.flushes & TextureFlushes) != 0 ? 1 : 0;
-                buffer_pops += (released.flushes & BufferFlushes) != 0 ? 1 : 0;
+                texture_pops += (released.flushes.committed & TextureFlushes) != 0 ? 1 : 0;
+                buffer_pops += (released.flushes.committed & BufferFlushes) != 0 ? 1 : 0;
             }
             VideoCore::AsyncReadback::t_finished_reads_only = true;
             if (texture_pops != 0) {
@@ -582,10 +585,16 @@ private:
                 }
             }
             if (buffer_pops != 0) {
-                std::scoped_lock lock{buffer_cache.mutex};
-                for (size_t i = 0; i < buffer_pops; ++i) {
-                    buffer_cache.PopAsyncFlushes();
-                }
+                PopAndNotifyBufferFlushes(
+                    buffer_pops,
+                    [this, &batch](boost::container::small_vector<LandedBufferEntry, 8>& landed) {
+                        for (const Released& released : batch) {
+                            if ((released.flushes.committed & BufferFlushes) == 0) {
+                                continue;
+                            }
+                            PopBufferFlush(landed, released.flushes.texture_tick);
+                        }
+                    });
             }
             VideoCore::AsyncReadback::t_finished_reads_only = false;
             // Queries and operations keep their per-fence order.
@@ -635,22 +644,130 @@ private:
     static constexpr u8 BufferFlushes = 2;
     static constexpr size_t MaxSpareOperationLists = 32;
 
-    /// committed: what CommitAsyncFlushes returned for this fence.
-    void PopAsyncFlushes(u8 committed) {
-        if (committed & TextureFlushes) {
+    struct LandedBufferEntry {
+        DAddr addr{};
+        size_t size{};
+        std::optional<u64> texture_tick;
+    };
+    struct PendingFlush {
+        u8 committed{};                  ///< TextureFlushes, BufferFlushes
+        std::optional<u64> texture_tick; ///< TextureCache modification tick at commit time
+    };
+
+    void PopBufferFlush(boost::container::small_vector<LandedBufferEntry, 8>& landed_buffers,
+                        std::optional<u64> fallback_texture_tick) {
+        if constexpr (requires {
+                          typename TBufferCache::LandedBufferRanges;
+                          buffer_cache.PopAsyncFlushes(
+                              static_cast<typename TBufferCache::LandedBufferRanges*>(nullptr));
+                      }) {
+            typename TBufferCache::LandedBufferRanges fence_landed;
+            buffer_cache.PopAsyncFlushes(&fence_landed);
+            for (const auto& entry : fence_landed) {
+                landed_buffers.push_back({entry.addr, entry.size,
+                                          entry.texture_tick ? entry.texture_tick
+                                                             : fallback_texture_tick});
+            }
+        } else {
+            buffer_cache.PopAsyncFlushes();
+        }
+    }
+
+    bool HasPendingBufferTextureOverlap(size_t buffer_pops) {
+        if constexpr (requires {
+                          texture_cache.page_filter.Any(DAddr{}, size_t{});
+                          buffer_cache.HasPendingDownloadMatching(
+                              size_t{}, [](DAddr, size_t) { return false; });
+                      }) {
+            return buffer_cache.HasPendingDownloadMatching(
+                buffer_pops, [this](DAddr addr, size_t size) {
+                    return texture_cache.page_filter.Any(addr, size);
+                });
+        } else {
+            return false;
+        }
+    }
+
+    void NotifyTextureCacheBufferOverwritesLocked(
+        const boost::container::small_vector<LandedBufferEntry, 8>& landed_buffers) {
+        if constexpr (requires {
+                          texture_cache.page_filter.Any(DAddr{}, size_t{});
+                          texture_cache.NoteBufferOverwrite(DAddr{}, size_t{},
+                                                            std::optional<u64>{});
+                      }) {
+            for (const LandedBufferEntry& entry : landed_buffers) {
+                if (texture_cache.page_filter.Any(entry.addr, entry.size)) {
+                    texture_cache.NoteBufferOverwrite(entry.addr, entry.size, entry.texture_tick);
+                }
+            }
+        }
+    }
+
+    void NotifyTextureCacheBufferOverwrites(
+        const boost::container::small_vector<LandedBufferEntry, 8>& landed_buffers) {
+        if constexpr (requires {
+                          texture_cache.page_filter.Any(DAddr{}, size_t{});
+                          texture_cache.NoteBufferOverwrite(DAddr{}, size_t{},
+                                                            std::optional<u64>{});
+                      }) {
+            const bool any_hit =
+                std::ranges::any_of(landed_buffers, [this](const LandedBufferEntry& entry) {
+                    return texture_cache.page_filter.Any(entry.addr, entry.size);
+                });
+            if (!any_hit) {
+                return;
+            }
+            std::scoped_lock lock{texture_cache.mutex};
+            NotifyTextureCacheBufferOverwritesLocked(landed_buffers);
+        }
+    }
+
+    template <typename PopFn>
+    void PopAndNotifyBufferFlushes(size_t buffer_pops, PopFn&& pop_fn) {
+        boost::container::small_vector<LandedBufferEntry, 8> landed_buffers;
+        bool notified = false;
+        {
+            std::unique_lock buffer_lock{buffer_cache.mutex};
+            std::unique_lock texture_lock{texture_cache.mutex, std::defer_lock};
+            if (HasPendingBufferTextureOverlap(buffer_pops)) {
+                if (!texture_lock.try_lock()) {
+                    // Acquire both locks simultaneously (same deadlock-free pattern as ShouldWait
+                    // and RasterizerVulkan) so buffer landing and texture notification are atomic
+                    // against concurrent texture writebacks without introducing a nested lock order.
+                    buffer_lock.unlock();
+                    std::lock(buffer_lock, texture_lock);
+                }
+            }
+            pop_fn(landed_buffers);
+            if (texture_lock.owns_lock()) {
+                NotifyTextureCacheBufferOverwritesLocked(landed_buffers);
+                notified = true;
+            }
+        }
+        if (!notified) {
+            NotifyTextureCacheBufferOverwrites(landed_buffers);
+        }
+    }
+
+    /// committed: what CommitCacheFlushes returned for this fence.
+    void PopAsyncFlushes(PendingFlush pending) {
+        if (pending.committed & TextureFlushes) {
             std::scoped_lock lock{texture_cache.mutex};
             texture_cache.PopAsyncFlushes();
         }
-        if (committed & BufferFlushes) {
-            std::scoped_lock lock{buffer_cache.mutex};
-            buffer_cache.PopAsyncFlushes();
+        if (pending.committed & BufferFlushes) {
+            PopAndNotifyBufferFlushes(
+                1, [this, tick = pending.texture_tick](
+                       boost::container::small_vector<LandedBufferEntry, 8>& landed) {
+                    PopBufferFlush(landed, tick);
+                });
         }
         query_cache.PopAsyncFlushes();
     }
 
     struct CacheFlushes {
-        bool should_flush;  ///< Downloads to wait for: the fence must reach the host GPU
-        u8 committed;       ///< TextureFlushes, BufferFlushes: the caches that committed downloads
+        bool should_flush;     ///< Downloads to wait for: the fence must reach the host GPU
+        PendingFlush committed; ///< Caches that committed downloads and commit-time texture tick
     };
 
     /// Commits the texture and buffer caches' downloads for a new fence (the query cache's are
@@ -666,7 +783,10 @@ private:
             flushes.should_flush = texture_cache.HasUncommittedFlushes();
             if (texture_cache.HasAsyncFlushWork()) {
                 texture_cache.CommitAsyncFlushes();
-                flushes.committed |= TextureFlushes;
+                flushes.committed.committed |= TextureFlushes;
+            }
+            if constexpr (requires { texture_cache.ModificationTick(); }) {
+                flushes.committed.texture_tick = texture_cache.ModificationTick();
             }
         }
         if (!skip_buffer_half) {
@@ -674,7 +794,7 @@ private:
             if (buffer_cache.HasUncommittedFlushes()) {
                 buffer_cache.CommitAsyncFlushes();
                 flushes.should_flush = true;
-                flushes.committed |= BufferFlushes;
+                flushes.committed.committed |= BufferFlushes;
             }
         }
         return flushes;
@@ -764,7 +884,7 @@ private:
     /// Lists the fencing thread ran, kept with their capacity for the next fences (a list grew
     /// from 64 operations at most fences: ~30 a fence at Ocarina of Time's water, in bursts).
     std::vector<OperationList> spare_operations; ///< Guarded by uncommitted_guard
-    std::deque<u8> pending_flushes; ///< Per fence: the caches that committed downloads
+    std::deque<PendingFlush> pending_flushes; ///< Per fence: caches that committed downloads + tick
     u32 skipped_fences{}; ///< Empty fences skipped since the last one made (GPU thread only)
 
     std::mutex guard;

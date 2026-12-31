@@ -229,10 +229,26 @@ struct TestRuntime {
     }
     // TransitionImageLayout and CanUploadMSAA are the pool's, above.
     std::optional<std::vector<VideoCommon::ImageCopy>> image_copies;
+    bool copy_image_bytes{};
     void CopyImage(auto& dst, auto& src, std::span<const VideoCommon::ImageCopy> copies) {
         REQUIRE(image_copies.has_value());
         CHECK((dst.flags & VideoCommon::ImageFlagBits::Rescaled) ==
               (src.flags & VideoCommon::ImageFlagBits::Rescaled));
+        if (copy_image_bytes && !src.gpu_bytes.empty()) {
+            if (dst.gpu_bytes.size() == src.gpu_bytes.size()) {
+                dst.gpu_bytes = src.gpu_bytes;
+            } else if (copies.size() == 1 && dst.info.resources.layers > 1) {
+                const size_t layer_bytes =
+                    dst.gpu_bytes.size() / static_cast<size_t>(dst.info.resources.layers);
+                const size_t dst_layer = static_cast<size_t>(copies.front().dst_subresource.base_layer);
+                if (src.gpu_bytes.size() == layer_bytes &&
+                    (dst_layer + 1) * layer_bytes <= dst.gpu_bytes.size()) {
+                    std::ranges::copy(src.gpu_bytes,
+                                      dst.gpu_bytes.begin() +
+                                          static_cast<std::ptrdiff_t>(dst_layer * layer_bytes));
+                }
+            }
+        }
         image_copies->insert(image_copies->end(), copies.begin(), copies.end());
     }
     struct MsaaCopy {
@@ -700,6 +716,10 @@ struct TextureCacheTestAccess {
     template <class C>
     static void PollWritebacks(C& cache) {
         cache.FinishAsyncOverlapDownloads(false);
+    }
+    template <class C>
+    static bool GobViewBytesReady(C& cache, DAddr addr, size_t size, bool native_piece) {
+        return cache.GobViewBytesReady(addr, size, native_piece);
     }
     template <class C>
     static ImageId CallDmaImageId(C& cache, const Tegra::DMA::ImageOperand& operand,
@@ -6405,4 +6425,975 @@ TEST_CASE("Only colour images of one format share a multisampled target's sample
     REQUIRE(read);
     CHECK(f.runtime.msaa_copies->empty());
     CHECK(Access::Image(cache, read).aliased_images.empty());
+}
+
+TEST_CASE("Buffer overwrites preserve newer bytes under a partially overlapped GPU-modified image",
+          "[video_core][texture_cache][buffer_overwrite]") {
+    Fixture f;
+    f.runtime.immediate_downloads = true;
+    f.runtime.separate_downloads = true;
+    f.runtime.allow_finish = true;
+    auto& cache = *f.cache;
+
+    VideoCommon::ImageInfo info{};
+    info.type = VideoCommon::ImageType::e3D;
+    info.format = VideoCore::Surface::PixelFormat::R8_UNORM;
+    info.size = {750, 5, 5};
+    info.resources = {1, 1};
+    info.block = {0, 0, 2};
+    info.num_samples = 1;
+    info.native_tiling = false;
+
+    constexpr GPUVAddr image_gpu = 0x100A00;
+    constexpr DAddr image_cpu = 0x10A00;
+    constexpr GPUVAddr slot_gpu = 0x100E00;
+    constexpr DAddr slot_cpu = 0x10E00;
+    constexpr size_t slot_size = 0x8000;
+    const auto id = Access::Insert(cache, info, image_gpu, image_cpu);
+    REQUIRE(Access::Image(cache, id).guest_size_bytes == 0xC000);
+
+    Access::WriteGpu(cache, id,
+                     std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0xFF));
+    Access::Arm(cache, 0x10000);
+    Access::Arm(cache, 0x11000);
+    REQUIRE_FALSE(Access::WouldArm(cache, 0x10000));
+    REQUIRE_FALSE(Access::WouldArm(cache, 0x11000));
+
+    const bool via_dma_copy = GENERATE(true, false);
+    CAPTURE(via_dma_copy);
+    if (via_dma_copy) {
+        const std::array<std::pair<DAddr, size_t>, 1> gpu_written{{{slot_cpu, slot_size}}};
+        cache.WriteDmaCopy(0x100000, slot_gpu, slot_size, gpu_written);
+    } else {
+        cache.NoteBufferOverwrite(slot_cpu, slot_size);
+    }
+
+    // Newer buffer bytes landed in guest memory over the interior of the 3D image.
+    std::memset(f.bytes + (slot_cpu - 0x10000), 0x5A, slot_size);
+
+    CHECK(VideoCommon::True(Access::Image(cache, id).flags &
+                            VideoCommon::ImageFlagBits::GpuModified));
+    CHECK(VideoCommon::False(Access::Image(cache, id).flags &
+                             VideoCommon::ImageFlagBits::CpuModified));
+
+    // A CPU read on an interior page completely covered by the buffer overwrite skips the stale
+    // 3D image cleanly without setting forced_flushed.
+    CHECK_FALSE(cache.GetFlushArea(0x11000, sizeof(u32)).has_value());
+    CHECK_FALSE(Access::Info(cache, id).forced_flushed);
+    CHECK(Access::WouldArm(cache, 0x11000));
+
+    // A CPU read on the shared boundary page (0x10000..0x11000) consumes the page's read trap, so
+    // the non-overwritten prefix [0x10A00, 0x10E00) must still flush while keeping the 32 KiB slot
+    // untouched.
+    const auto boundary_area = cache.GetFlushArea(slot_cpu, sizeof(u32));
+    REQUIRE(boundary_area.has_value());
+    CHECK_FALSE(boundary_area->preemtive);
+    cache.DownloadMemory(boundary_area->start_address,
+                         boundary_area->end_address - boundary_area->start_address);
+    CHECK(f.bytes[image_cpu - 0x10000] == 0xFF);
+    const std::span<const u8> slot_bytes(f.bytes + (slot_cpu - 0x10000), slot_size);
+    CHECK(std::ranges::all_of(slot_bytes, [](u8 value) { return value == 0x5A; }));
+
+    // A later GPU write to the 3D image clears the buffer overwrite record and rearms traps.
+    Access::WriteGpu(cache, id,
+                     std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x33));
+    const auto refreshed_area = cache.GetFlushArea(0x11000, sizeof(u32));
+    REQUIRE(refreshed_area.has_value());
+    CHECK_FALSE(refreshed_area->preemtive);
+    cache.DownloadMemory(refreshed_area->start_address,
+                         refreshed_area->end_address - refreshed_area->start_address);
+    CHECK(f.bytes[slot_cpu - 0x10000] == 0x33);
+}
+
+TEST_CASE("Full buffer overwrite clears GpuModified and protects queued async image flushes",
+          "[video_core][texture_cache][buffer_overwrite]") {
+    Fixture f;
+    auto& cache = *f.cache;
+
+    constexpr GPUVAddr image_gpu = 0x100000;
+    constexpr DAddr image_cpu = 0x10000;
+    const auto id = Access::Insert(cache, MakeInfo(), image_gpu, image_cpu);
+    const size_t image_size = static_cast<size_t>(Access::Image(cache, id).guest_size_bytes);
+    REQUIRE(image_size == 0x4000);
+
+    Access::WriteGpu(cache, id,
+                     std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0xEE));
+    Access::QueueDownload(cache, id);
+    cache.CommitAsyncFlushes();
+
+    // Newer buffer bytes land over the whole image before the queued async image download pops.
+    std::memset(f.bytes, 0x42, image_size);
+    cache.NoteBufferOverwrite(image_cpu, image_size);
+
+    CHECK(VideoCommon::False(Access::Image(cache, id).flags &
+                             VideoCommon::ImageFlagBits::GpuModified));
+    CHECK(VideoCommon::False(Access::Image(cache, id).flags &
+                             VideoCommon::ImageFlagBits::CpuModified));
+    CHECK_FALSE(cache.GetFlushArea(image_cpu, sizeof(u32)).has_value());
+
+    f.runtime.completed_tick = 1;
+    cache.PopAsyncFlushes();
+    const std::span<const u8> landed(f.bytes, image_size);
+    CHECK(std::ranges::all_of(landed, [](u8 value) { return value == 0x42; }));
+}
+
+TEST_CASE("A read of an image that is GPU and CPU modified rearms its trap on the next GPU write",
+          "[video_core][texture_cache][buffer_overwrite]") {
+    Fixture f;
+    auto& cache = *f.cache;
+    const auto id = Access::Insert(cache, MakeInfo(), 0x100000, 0x10000);
+    Access::Image(cache, id).flags |= VideoCommon::ImageFlagBits::Tracked;
+    const std::vector<u8> pixels(Access::Image(cache, id).unswizzled_size_bytes, 0x11);
+    Access::WriteGpu(cache, id, pixels);
+    REQUIRE_FALSE(Access::WouldArm(cache, 0x10000));
+
+    Access::Image(cache, id).flags |= VideoCommon::ImageFlagBits::CpuModified;
+    CHECK(cache.GetFlushArea(0x10000, sizeof(u32)).has_value());
+    CHECK(Access::Info(cache, id).forced_flushed);
+    REQUIRE(Access::WouldArm(cache, 0x10000));
+
+    Access::WriteGpu(cache, id, pixels);
+    CHECK_FALSE(Access::WouldArm(cache, 0x10000));
+}
+
+TEST_CASE("Stale fence buffer overwrite ignores newer images and RT fast path clears exclusions",
+          "[video_core][texture_cache][buffer_overwrite]") {
+    Fixture f;
+    f.runtime.immediate_downloads = true;
+    f.runtime.separate_downloads = true;
+    f.runtime.allow_finish = true;
+    auto& cache = *f.cache;
+
+    constexpr GPUVAddr image_gpu = 0x100000;
+    constexpr DAddr image_cpu = 0x10000;
+    auto info = MakeInfo();
+    info.native_tiling = true;
+    const auto id = Access::Insert(cache, info, image_gpu, image_cpu);
+    const size_t image_size = static_cast<size_t>(Access::Image(cache, id).guest_size_bytes);
+    REQUIRE(image_size == 0x4000);
+
+    // An older fence's buffer overwrite must not suppress an image modified after the fence commit.
+    Access::WriteGpu(cache, id,
+                     std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x11));
+    const u64 fence_commit_tick = cache.ModificationTick();
+    Access::WriteGpu(cache, id,
+                     std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x22));
+    std::memset(f.bytes, 0x5A, image_size);
+    cache.NoteBufferOverwrite(image_cpu, image_size, fence_commit_tick);
+
+    CHECK(VideoCommon::True(Access::Image(cache, id).flags &
+                            VideoCommon::ImageFlagBits::GpuModified));
+    CHECK(Access::Image(cache, id).gpu_buffer_overwritten_ranges.empty());
+
+    // Bind as a render target satisfying the UpdateRenderTargets fast-path conditions, apply a
+    // partial buffer overwrite on the first page, and redraw without dirtying render target regs.
+    auto& regs = Access::Regs(cache);
+    regs.rt_control.count.Assign(1);
+    regs.rt_control.target0.Assign(0);
+    regs.rt[0].address_low = static_cast<u32>(image_gpu);
+    regs.rt[0].format = Tegra::RenderTargetFormat::A8B8G8R8_UNORM;
+    regs.rt[0].width = 64;
+    regs.rt[0].height = 64;
+    regs.rt[0].depth.Assign(1);
+    regs.surface_clip.width.Assign(64);
+    regs.surface_clip.height.Assign(64);
+    Access::Draw(cache);
+    REQUIRE(Access::Image(cache, id).first_written_frame != 0);
+
+    cache.NoteBufferOverwrite(image_cpu, 0x1000);
+    REQUIRE_FALSE(Access::Image(cache, id).gpu_buffer_overwritten_ranges.empty());
+    CHECK_FALSE(cache.GetFlushArea(image_cpu, sizeof(u32)).has_value());
+
+    // A subsequent draw through the non-dirty render-target path must retire the old exclusion.
+    Access::Image(cache, id).gpu_bytes.assign(Access::Image(cache, id).unswizzled_size_bytes, 0x77);
+    cache.UpdateRenderTargets(false);
+    CHECK(Access::Image(cache, id).gpu_buffer_overwritten_ranges.empty());
+
+    const auto area = cache.GetFlushArea(image_cpu, sizeof(u32));
+    REQUIRE(area.has_value());
+    cache.DownloadMemory(area->start_address, area->end_address - area->start_address);
+    CHECK(f.bytes[0] == 0x77);
+}
+
+TEST_CASE("Producer order beats fence-commit order for buffer and image writes before one fence",
+          "[video_core][texture_cache][buffer_overwrite]") {
+    constexpr GPUVAddr image_gpu = 0x100000;
+    constexpr DAddr image_cpu = 0x10000;
+
+    SECTION("Buffer write then image write before the same fence keeps the newer image") {
+        Fixture f;
+        f.runtime.immediate_downloads = true;
+        f.runtime.separate_downloads = true;
+        f.runtime.allow_finish = true;
+        auto& cache = *f.cache;
+
+        const auto id = Access::Insert(cache, MakeInfo(), image_gpu, image_cpu);
+        const size_t image_size = static_cast<size_t>(Access::Image(cache, id).guest_size_bytes);
+        REQUIRE(image_size == 0x4000);
+
+        // Buffer write is recorded first at texture tick 0, then the image is written at tick 1
+        // before the same fence commits.
+        const u64 buffer_producer_tick = cache.ModificationTick();
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x22));
+        REQUIRE(cache.ModificationTick() > buffer_producer_tick);
+
+        // The fence pops and lands the older buffer bytes, notifying with the producer tick.
+        std::memset(f.bytes, 0x5A, image_size);
+        cache.NoteBufferOverwrite(image_cpu, image_size, buffer_producer_tick);
+
+        CHECK(VideoCommon::True(Access::Image(cache, id).flags &
+                                VideoCommon::ImageFlagBits::GpuModified));
+        CHECK(Access::Image(cache, id).gpu_buffer_overwritten_ranges.empty());
+
+        const auto area = cache.GetFlushArea(image_cpu, sizeof(u32));
+        REQUIRE(area.has_value());
+        cache.DownloadMemory(area->start_address, area->end_address - area->start_address);
+        CHECK(std::ranges::all_of(std::span{f.bytes, image_size},
+                                  [](u8 byte) { return byte == 0x22; }));
+    }
+
+    SECTION("Control: image write then buffer write before the same fence keeps the newer buffer") {
+        Fixture f;
+        f.runtime.immediate_downloads = true;
+        f.runtime.separate_downloads = true;
+        f.runtime.allow_finish = true;
+        auto& cache = *f.cache;
+
+        const auto id = Access::Insert(cache, MakeInfo(), image_gpu, image_cpu);
+        const size_t image_size = static_cast<size_t>(Access::Image(cache, id).guest_size_bytes);
+        REQUIRE(image_size == 0x4000);
+
+        // Image write happens first at tick 1, then the buffer write records producer tick 1
+        // before the same fence commits.
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x22));
+        const u64 buffer_producer_tick = cache.ModificationTick();
+
+        std::memset(f.bytes, 0x5A, image_size);
+        cache.NoteBufferOverwrite(image_cpu, image_size, buffer_producer_tick);
+
+        CHECK(VideoCommon::False(Access::Image(cache, id).flags &
+                                 VideoCommon::ImageFlagBits::GpuModified));
+        CHECK_FALSE(cache.GetFlushArea(image_cpu, sizeof(u32)).has_value());
+        CHECK(std::ranges::all_of(std::span{f.bytes, image_size},
+                                  [](u8 byte) { return byte == 0x5A; }));
+    }
+}
+
+TEST_CASE("Alias sync retires older buffer overwrites and keeps newer ones",
+          "[video_core][texture_cache][buffer_overwrite]") {
+    constexpr GPUVAddr image_gpu = 0x100000;
+    constexpr DAddr image_cpu = 0x10000;
+
+    SECTION("Newer alias write copied after buffer overwrite retires the overwrite range") {
+        Fixture f;
+        f.runtime.immediate_downloads = true;
+        f.runtime.separate_downloads = true;
+        f.runtime.allow_finish = true;
+        f.runtime.image_copies.emplace();
+        f.runtime.copy_image_bytes = true;
+        auto& cache = *f.cache;
+
+        const auto image_a = Access::Insert(cache, MakeInfo(), image_gpu, image_cpu);
+        auto alias_info = MakeInfo();
+        alias_info.format = VideoCore::Surface::PixelFormat::R32_UINT;
+        const auto alias_b = Access::Insert(cache, alias_info, image_gpu, image_cpu);
+        REQUIRE(VideoCommon::AddImageAlias(Access::Image(cache, image_a),
+                                           Access::Image(cache, alias_b), image_a, alias_b));
+
+        const size_t image_size =
+            static_cast<size_t>(Access::Image(cache, image_a).guest_size_bytes);
+        REQUIRE(image_size == 0x4000);
+
+        // Image A is GPU-modified, then a partial buffer overwrite lands on its first page.
+        Access::WriteGpu(cache, image_a,
+                         std::vector<u8>(Access::Image(cache, image_a).unswizzled_size_bytes, 0x11));
+        std::memset(f.bytes, 0x5A, 0x1000);
+        cache.NoteBufferOverwrite(image_cpu, 0x1000);
+        REQUIRE_FALSE(cache.GetFlushArea(image_cpu, sizeof(u32)).has_value());
+
+        // A later GPU write to compatible alias B supersedes the buffer overwrite.
+        Access::WriteGpu(cache, alias_b,
+                         std::vector<u8>(Access::Image(cache, alias_b).unswizzled_size_bytes, 0xBB));
+        // Sync B into A (as sampling A does), then flush A alone to verify A's overwrite retired.
+        Access::PrepareRead(cache, image_a);
+        CHECK(Access::Image(cache, image_a).gpu_buffer_overwritten_ranges.empty());
+
+        const auto area = cache.GetFlushArea(image_cpu, sizeof(u32));
+        REQUIRE(area.has_value());
+        // Download A directly (preventing B from masking a stale keep range on A).
+        Access::Image(cache, alias_b).flags &= ~VideoCommon::ImageFlagBits::GpuModified;
+        cache.DownloadMemory(area->start_address, area->end_address - area->start_address);
+        CHECK(std::ranges::all_of(std::span{f.bytes, 0x1000},
+                                  [](u8 byte) { return byte == 0xBB; }));
+    }
+
+    SECTION("Control: buffer overwrite newer than alias write survives alias sync") {
+        Fixture f;
+        f.runtime.immediate_downloads = true;
+        f.runtime.separate_downloads = true;
+        f.runtime.allow_finish = true;
+        f.runtime.image_copies.emplace();
+        f.runtime.copy_image_bytes = true;
+        auto& cache = *f.cache;
+
+        const auto image_a = Access::Insert(cache, MakeInfo(), image_gpu, image_cpu);
+        auto alias_info = MakeInfo();
+        alias_info.format = VideoCore::Surface::PixelFormat::R32_UINT;
+        const auto alias_b = Access::Insert(cache, alias_info, image_gpu, image_cpu);
+        REQUIRE(VideoCommon::AddImageAlias(Access::Image(cache, image_a),
+                                           Access::Image(cache, alias_b), image_a, alias_b));
+
+        // Image A is written at tick 1, alias B is written at tick 2, then a newer buffer
+        // overwrite lands on the first page at tick 2 (after B).
+        Access::WriteGpu(cache, image_a,
+                         std::vector<u8>(Access::Image(cache, image_a).unswizzled_size_bytes, 0x11));
+        Access::WriteGpu(cache, alias_b,
+                         std::vector<u8>(Access::Image(cache, alias_b).unswizzled_size_bytes, 0xBB));
+        std::memset(f.bytes, 0x5A, 0x1000);
+        cache.NoteBufferOverwrite(image_cpu, 0x1000);
+
+        // Syncing older alias B into A must NOT drop the newer buffer overwrite range.
+        Access::PrepareRead(cache, image_a);
+        CHECK_FALSE(Access::Image(cache, image_a).gpu_buffer_overwritten_ranges.empty());
+        CHECK_FALSE(cache.GetFlushArea(image_cpu, sizeof(u32)).has_value());
+
+        const auto tail_area = cache.GetFlushArea(image_cpu + 0x1000, sizeof(u32));
+        REQUIRE(tail_area.has_value());
+        cache.DownloadMemory(tail_area->start_address,
+                             tail_area->end_address - tail_area->start_address);
+        CHECK(std::ranges::all_of(std::span{f.bytes, 0x1000},
+                                  [](u8 byte) { return byte == 0x5A; }));
+        CHECK(f.bytes[0x1000] == 0xBB);
+    }
+
+    SECTION("Partial alias sync retires only its own layer and keeps unrelated layer overwrites") {
+        Fixture f;
+        f.runtime.immediate_downloads = true;
+        f.runtime.separate_downloads = true;
+        f.runtime.allow_finish = true;
+        f.runtime.image_copies.emplace();
+        f.runtime.copy_image_bytes = true;
+        auto& cache = *f.cache;
+
+        auto array_info = MakeInfo();
+        array_info.resources.layers = 2;
+        array_info.layer_stride = VideoCommon::CalculateLayerStride(array_info);
+        array_info.maybe_unaligned_layer_stride = VideoCommon::CalculateLayerSize(array_info);
+        const auto array_image = Access::Insert(cache, array_info, image_gpu, image_cpu);
+        const size_t layer_stride = static_cast<size_t>(array_info.layer_stride);
+        REQUIRE(layer_stride == 0x4000);
+        const auto layer1_alias =
+            Access::Insert(cache, MakeInfo(), image_gpu + layer_stride, image_cpu + layer_stride);
+        REQUIRE(VideoCommon::AddImageAlias(Access::Image(cache, array_image),
+                                           Access::Image(cache, layer1_alias), array_image,
+                                           layer1_alias));
+
+        // Array is written at tick 1, buffer overwrites layer 0 page 0 at tick 1, then layer 1
+        // alias is written at tick 2.
+        Access::WriteGpu(
+            cache, array_image,
+            std::vector<u8>(Access::Image(cache, array_image).unswizzled_size_bytes, 0x11));
+        std::memset(f.bytes, 0x5A, 0x1000);
+        cache.NoteBufferOverwrite(image_cpu, 0x1000);
+
+        Access::WriteGpu(
+            cache, layer1_alias,
+            std::vector<u8>(Access::Image(cache, layer1_alias).unswizzled_size_bytes, 0xCC));
+        Access::PrepareRead(cache, array_image);
+
+        // Layer 0's buffer overwrite was untouched by layer 1's alias and must survive.
+        CHECK_FALSE(cache.GetFlushArea(image_cpu, sizeof(u32)).has_value());
+        const auto layer1_area = cache.GetFlushArea(image_cpu + layer_stride, sizeof(u32));
+        REQUIRE(layer1_area.has_value());
+        cache.DownloadMemory(layer1_area->start_address,
+                             layer1_area->end_address - layer1_area->start_address);
+        CHECK(std::ranges::all_of(std::span{f.bytes, 0x1000},
+                                  [](u8 byte) { return byte == 0x5A; }));
+        CHECK(f.bytes[layer_stride] == 0xCC);
+    }
+
+    SECTION("Late buffer landing after partial alias sync still protects the untouched layer") {
+        Fixture f;
+        f.runtime.immediate_downloads = true;
+        f.runtime.separate_downloads = true;
+        f.runtime.allow_finish = true;
+        f.runtime.image_copies.emplace();
+        f.runtime.copy_image_bytes = true;
+        auto& cache = *f.cache;
+
+        auto array_info = MakeInfo();
+        array_info.resources.layers = 2;
+        array_info.layer_stride = VideoCommon::CalculateLayerStride(array_info);
+        array_info.maybe_unaligned_layer_stride = VideoCommon::CalculateLayerSize(array_info);
+        const auto array_image = Access::Insert(cache, array_info, image_gpu, image_cpu);
+        const size_t layer_stride = static_cast<size_t>(array_info.layer_stride);
+        REQUIRE(layer_stride == 0x4000);
+        const auto layer1_alias =
+            Access::Insert(cache, MakeInfo(), image_gpu + layer_stride, image_cpu + layer_stride);
+        REQUIRE(VideoCommon::AddImageAlias(Access::Image(cache, array_image),
+                                           Access::Image(cache, layer1_alias), array_image,
+                                           layer1_alias));
+
+        // Array is written at tick 1, buffer write on layer 0 records tick 1, layer 1 alias is
+        // written at tick 2 and synced into the array BEFORE the layer 0 buffer lands.
+        Access::WriteGpu(
+            cache, array_image,
+            std::vector<u8>(Access::Image(cache, array_image).unswizzled_size_bytes, 0x11));
+        const u64 tick = cache.ModificationTick();
+
+        Access::WriteGpu(
+            cache, layer1_alias,
+            std::vector<u8>(Access::Image(cache, layer1_alias).unswizzled_size_bytes, 0xCC));
+        Access::PrepareRead(cache, array_image);
+
+        std::memset(f.bytes, 0x5A, 0x1000);
+        cache.NoteBufferOverwrite(image_cpu, 0x1000, tick);
+
+        // Layer 0 still held tick-1 contents, so the late tick-1 landing protects it while
+        // flushing layer 1 still writes layer 1's newer tick-2 contents.
+        CHECK_FALSE(cache.GetFlushArea(image_cpu, sizeof(u32)).has_value());
+        const auto layer1_area = cache.GetFlushArea(image_cpu + layer_stride, sizeof(u32));
+        REQUIRE(layer1_area.has_value());
+        cache.DownloadMemory(layer1_area->start_address,
+                             layer1_area->end_address - layer1_area->start_address);
+        CHECK(std::ranges::all_of(std::span{f.bytes, 0x1000},
+                                  [](u8 byte) { return byte == 0x5A; }));
+        CHECK(f.bytes[layer_stride] == 0xCC);
+    }
+
+    SECTION("Control: late buffer landing across both layers protects layer 0 but not newer layer 1") {
+        Fixture f;
+        f.runtime.immediate_downloads = true;
+        f.runtime.separate_downloads = true;
+        f.runtime.allow_finish = true;
+        f.runtime.image_copies.emplace();
+        f.runtime.copy_image_bytes = true;
+        auto& cache = *f.cache;
+
+        auto array_info = MakeInfo();
+        array_info.resources.layers = 2;
+        array_info.layer_stride = VideoCommon::CalculateLayerStride(array_info);
+        array_info.maybe_unaligned_layer_stride = VideoCommon::CalculateLayerSize(array_info);
+        const auto array_image = Access::Insert(cache, array_info, image_gpu, image_cpu);
+        const size_t layer_stride = static_cast<size_t>(array_info.layer_stride);
+        REQUIRE(layer_stride == 0x4000);
+        const auto layer1_alias =
+            Access::Insert(cache, MakeInfo(), image_gpu + layer_stride, image_cpu + layer_stride);
+        REQUIRE(VideoCommon::AddImageAlias(Access::Image(cache, array_image),
+                                           Access::Image(cache, layer1_alias), array_image,
+                                           layer1_alias));
+
+        Access::WriteGpu(
+            cache, array_image,
+            std::vector<u8>(Access::Image(cache, array_image).unswizzled_size_bytes, 0x11));
+        const u64 tick = cache.ModificationTick();
+
+        Access::WriteGpu(
+            cache, layer1_alias,
+            std::vector<u8>(Access::Image(cache, layer1_alias).unswizzled_size_bytes, 0xCC));
+        Access::PrepareRead(cache, array_image);
+
+        // A late tick-1 buffer landing spanning both layers covers layer 0 (tick 1) without
+        // suppressing layer 1 (tick 2).
+        std::memset(f.bytes, 0x5A, 2 * layer_stride);
+        cache.NoteBufferOverwrite(image_cpu, 2 * layer_stride, tick);
+
+        CHECK(VideoCommon::True(Access::Image(cache, array_image).flags &
+                                VideoCommon::ImageFlagBits::GpuModified));
+        CHECK_FALSE(cache.GetFlushArea(image_cpu, sizeof(u32)).has_value());
+        const auto layer1_area = cache.GetFlushArea(image_cpu + layer_stride, sizeof(u32));
+        REQUIRE(layer1_area.has_value());
+        // Download array_image directly (preventing layer1_alias from masking a missed layer 1).
+        Access::Image(cache, layer1_alias).flags &= ~VideoCommon::ImageFlagBits::GpuModified;
+        cache.DownloadMemory(layer1_area->start_address,
+                             layer1_area->end_address - layer1_area->start_address);
+        CHECK(std::ranges::all_of(std::span{f.bytes, layer_stride},
+                                  [](u8 byte) { return byte == 0x5A; }));
+        CHECK(std::ranges::all_of(std::span{f.bytes + layer_stride, layer_stride},
+                                  [](u8 byte) { return byte == 0xCC; }));
+    }
+
+    SECTION("Buffer overwrite on an already-flushed array survives a later partial alias sync") {
+        Fixture f;
+        f.runtime.immediate_downloads = true;
+        f.runtime.separate_downloads = true;
+        f.runtime.allow_finish = true;
+        f.runtime.image_copies.emplace();
+        f.runtime.copy_image_bytes = true;
+        auto& cache = *f.cache;
+
+        auto array_info = MakeInfo();
+        array_info.resources.layers = 2;
+        array_info.layer_stride = VideoCommon::CalculateLayerStride(array_info);
+        array_info.maybe_unaligned_layer_stride = VideoCommon::CalculateLayerSize(array_info);
+        const auto array_image = Access::Insert(cache, array_info, image_gpu, image_cpu);
+        const size_t layer_stride = static_cast<size_t>(array_info.layer_stride);
+        REQUIRE(layer_stride == 0x4000);
+        const auto layer1_alias =
+            Access::Insert(cache, MakeInfo(), image_gpu + layer_stride, image_cpu + layer_stride);
+        REQUIRE(VideoCommon::AddImageAlias(Access::Image(cache, array_image),
+                                           Access::Image(cache, layer1_alias), array_image,
+                                           layer1_alias));
+
+        // Write array at tick 1, then flush it so GpuModified is cleared while its pixels stay 0x11.
+        Access::WriteGpu(
+            cache, array_image,
+            std::vector<u8>(Access::Image(cache, array_image).unswizzled_size_bytes, 0x11));
+        cache.DownloadMemory(image_cpu, 2 * layer_stride);
+        REQUIRE_FALSE(VideoCommon::True(Access::Image(cache, array_image).flags &
+                                        VideoCommon::ImageFlagBits::GpuModified));
+
+        // Buffer overwrites layer 0 page 0 while array_image is clean, then layer 1 alias syncs
+        // back in and makes array_image GpuModified again.
+        std::memset(f.bytes, 0x5A, 0x1000);
+        cache.NoteBufferOverwrite(image_cpu, 0x1000);
+
+        Access::WriteGpu(
+            cache, layer1_alias,
+            std::vector<u8>(Access::Image(cache, layer1_alias).unswizzled_size_bytes, 0xCC));
+        Access::PrepareRead(cache, array_image);
+        REQUIRE(VideoCommon::True(Access::Image(cache, array_image).flags &
+                                  VideoCommon::ImageFlagBits::GpuModified));
+
+        CHECK_FALSE(cache.GetFlushArea(image_cpu, sizeof(u32)).has_value());
+        const auto layer1_area = cache.GetFlushArea(image_cpu + layer_stride, sizeof(u32));
+        REQUIRE(layer1_area.has_value());
+        Access::Image(cache, layer1_alias).flags &= ~VideoCommon::ImageFlagBits::GpuModified;
+        cache.DownloadMemory(layer1_area->start_address,
+                             layer1_area->end_address - layer1_area->start_address);
+        CHECK(std::ranges::all_of(std::span{f.bytes, 0x1000},
+                                  [](u8 byte) { return byte == 0x5A; }));
+        CHECK(std::ranges::all_of(std::span{f.bytes + layer_stride, layer_stride},
+                                  [](u8 byte) { return byte == 0xCC; }));
+    }
+
+    SECTION("Non-dirty render-target redraw clears per-range content ticks") {
+        Fixture f;
+        f.runtime.immediate_downloads = true;
+        f.runtime.separate_downloads = true;
+        f.runtime.allow_finish = true;
+        f.runtime.image_copies.emplace();
+        f.runtime.copy_image_bytes = true;
+        auto& cache = *f.cache;
+
+        auto array_info = MakeInfo();
+        array_info.native_tiling = true;
+        array_info.resources.layers = 2;
+        array_info.layer_stride = VideoCommon::CalculateLayerStride(array_info);
+        array_info.maybe_unaligned_layer_stride = VideoCommon::CalculateLayerSize(array_info);
+        const auto array_image = Access::Insert(cache, array_info, image_gpu, image_cpu);
+        const size_t layer_stride = static_cast<size_t>(array_info.layer_stride);
+        REQUIRE(layer_stride == 0x4000);
+        auto layer1_info = MakeInfo();
+        layer1_info.native_tiling = true;
+        const auto layer1_alias = Access::Insert(cache, layer1_info, image_gpu + layer_stride,
+                                                 image_cpu + layer_stride);
+        REQUIRE(VideoCommon::AddImageAlias(Access::Image(cache, array_image),
+                                           Access::Image(cache, layer1_alias), array_image,
+                                           layer1_alias));
+
+        auto& regs = Access::Regs(cache);
+        regs.rt_control.count.Assign(1);
+        regs.rt_control.target0.Assign(0);
+        regs.rt[0].address_low = static_cast<u32>(image_gpu);
+        regs.rt[0].format = Tegra::RenderTargetFormat::A8B8G8R8_UNORM;
+        regs.rt[0].width = 64;
+        regs.rt[0].height = 64;
+        regs.rt[0].depth.Assign(2);
+        regs.rt[0].array_pitch = static_cast<u32>(layer_stride / 4);
+        regs.rt[0].tile_mode.dim_control.Assign(
+            Tegra::Engines::Maxwell3D::Regs::TileMode::DimensionControl::DefineArraySize);
+        regs.surface_clip.width.Assign(64);
+        regs.surface_clip.height.Assign(64);
+        Access::Image(cache, array_image)
+            .gpu_bytes.assign(Access::Image(cache, array_image).unswizzled_size_bytes, 0x11);
+        Access::Image(cache, array_image).flags &= ~VideoCommon::ImageFlagBits::CpuModified;
+        Access::Draw(cache);
+        REQUIRE(Access::Image(cache, array_image).first_written_frame != 0);
+        const u64 tick = cache.ModificationTick();
+
+        // Populate per-range content ticks via partial alias sync, then remove the alias so only
+        // those per-range ticks keep the UpdateRenderTargets fast path from running.
+        Access::WriteGpu(
+            cache, layer1_alias,
+            std::vector<u8>(Access::Image(cache, layer1_alias).unswizzled_size_bytes, 0xCC));
+        Access::PrepareRead(cache, array_image);
+        Access::Delete(cache, layer1_alias);
+
+        REQUIRE_FALSE(Access::TargetsDirty(cache));
+        REQUIRE(Access::Image(cache, array_image).aliased_images.empty());
+        REQUIRE(Access::Image(cache, array_image).overlapping_images.empty());
+        REQUIRE(Access::Image(cache, array_image).gpu_buffer_overwritten_ranges.empty());
+
+        Access::Image(cache, array_image)
+            .gpu_bytes.assign(Access::Image(cache, array_image).unswizzled_size_bytes, 0x77);
+        cache.UpdateRenderTargets(false);
+
+        std::memset(f.bytes, 0x5A, 0x1000);
+        cache.NoteBufferOverwrite(image_cpu, 0x1000, tick);
+        CHECK(Access::Image(cache, array_image).gpu_buffer_overwritten_ranges.empty());
+        const auto area = cache.GetFlushArea(image_cpu, sizeof(u32));
+        REQUIRE(area.has_value());
+        cache.DownloadMemory(area->start_address, area->end_address - area->start_address);
+        CHECK(std::ranges::all_of(std::span{f.bytes, 0x1000},
+                                  [](u8 byte) { return byte == 0x77; }));
+    }
+
+    SECTION("Waiting overlap write-back after partial alias sync respects per-range ticks") {
+        const u64 program_id = Settings::GetCurrentProgramID();
+        const bool ampere = Tegra::g_nx2_ampere.load();
+        SCOPE_EXIT {
+            Settings::SetCurrentProgramID(program_id);
+            Tegra::g_nx2_ampere = ampere;
+        };
+        Settings::SetCurrentProgramID(
+            VideoCommon::WritebackSwitches::DuskbloodsNetworkTestProgramId);
+        Tegra::g_nx2_ampere = true;
+
+        Fixture f;
+        f.runtime.separate_downloads = true;
+        f.runtime.image_copies.emplace();
+        f.runtime.copy_image_bytes = true;
+        auto& cache = *f.cache;
+
+        auto array_info = MakeInfo();
+        array_info.resources.layers = 2;
+        array_info.layer_stride = VideoCommon::CalculateLayerStride(array_info);
+        array_info.maybe_unaligned_layer_stride = VideoCommon::CalculateLayerSize(array_info);
+        const auto array_image = Access::Insert(cache, array_info, image_gpu, image_cpu);
+        const size_t layer_stride = static_cast<size_t>(array_info.layer_stride);
+        REQUIRE(layer_stride == 0x4000);
+        const auto layer1_alias =
+            Access::Insert(cache, MakeInfo(), image_gpu + layer_stride, image_cpu + layer_stride);
+        REQUIRE(VideoCommon::AddImageAlias(Access::Image(cache, array_image),
+                                           Access::Image(cache, layer1_alias), array_image,
+                                           layer1_alias));
+
+        Access::WriteGpu(
+            cache, array_image,
+            std::vector<u8>(Access::Image(cache, array_image).unswizzled_size_bytes, 0x11));
+        const u64 tick = cache.ModificationTick();
+
+        Access::WriteGpu(
+            cache, layer1_alias,
+            std::vector<u8>(Access::Image(cache, layer1_alias).unswizzled_size_bytes, 0xCC));
+        Access::PrepareRead(cache, array_image);
+
+        // Queue an async overlap write-back carrying content_tick_ranges (layer 0 at tick 1,
+        // layer 1 at tick 2), then land a late tick-1 buffer overwrite spanning both layers.
+        const auto made = Access::Insert(cache, MakeInfo(), image_gpu, image_cpu);
+        Access::WriteBackOverlap(cache, made, array_image);
+        REQUIRE(Access::WaitingWritebacks(cache) == 1);
+
+        std::memset(f.bytes, 0x5A, 2 * layer_stride);
+        cache.NoteBufferOverwrite(image_cpu, 2 * layer_stride, tick);
+
+        f.runtime.completed_tick = f.runtime.current_tick;
+        Access::PollWritebacks(cache);
+        CHECK(std::ranges::all_of(std::span{f.bytes, layer_stride},
+                                  [](u8 byte) { return byte == 0x5A; }));
+        CHECK(std::ranges::all_of(std::span{f.bytes + layer_stride, layer_stride},
+                                  [](u8 byte) { return byte == 0xCC; }));
+    }
+
+    SECTION("Native piece GOB readback keeps partial layer buffer overwrites") {
+        Fixture f;
+        f.runtime.separate_downloads = true;
+        auto& cache = *f.cache;
+
+        auto array_info = MakeInfo();
+        array_info.native_tiling = true;
+        array_info.resources.layers = 2;
+        array_info.layer_stride = VideoCommon::CalculateLayerStride(array_info);
+        array_info.maybe_unaligned_layer_stride = VideoCommon::CalculateLayerSize(array_info);
+        const auto array_image = Access::Insert(cache, array_info, image_gpu, image_cpu);
+        const size_t layer_stride = static_cast<size_t>(array_info.layer_stride);
+        REQUIRE(layer_stride == 0x4000);
+
+        // GobViewBytesReady slices a single layer of size layer_stride when native_piece is true.
+        Access::WriteGpu(cache, array_image, std::vector<u8>(layer_stride, 0x11));
+        std::memset(f.bytes, 0x5A, 0x1000);
+        cache.NoteBufferOverwrite(image_cpu, 0x1000);
+
+        CHECK_FALSE(Access::GobViewBytesReady(cache, image_cpu, layer_stride, true));
+        REQUIRE(Access::WaitingWritebacks(cache) == 1);
+        f.runtime.completed_tick = f.runtime.current_tick;
+        Access::PollWritebacks(cache);
+        CHECK(std::ranges::all_of(std::span{f.bytes, 0x1000},
+                                  [](u8 byte) { return byte == 0x5A; }));
+        CHECK(std::ranges::all_of(std::span{f.bytes + 0x1000, layer_stride - 0x1000},
+                                  [](u8 byte) { return byte == 0x11; }));
+    }
+}
+
+TEST_CASE("Staged async image snapshots keep tick-bounded buffer overwrites across newer writes",
+          "[video_core][texture_cache][buffer_overwrite]") {
+    constexpr GPUVAddr image_gpu = 0x100000;
+    constexpr DAddr image_cpu = 0x10000;
+
+    SECTION("T1 staged download, T2 buffer overwrite, T3 GPU write: T1 pop keeps T2 bytes") {
+        const bool via_dma_copy = GENERATE(false, true);
+        CAPTURE(via_dma_copy);
+
+        Fixture f;
+        f.runtime.immediate_downloads = true;
+        f.runtime.separate_downloads = true;
+        f.runtime.allow_finish = true;
+        auto& cache = *f.cache;
+
+        const auto id = Access::Insert(cache, MakeInfo(), image_gpu, image_cpu);
+        const size_t image_size = static_cast<size_t>(Access::Image(cache, id).guest_size_bytes);
+        REQUIRE(image_size == 0x4000);
+
+        // T1: GPU writes image and commits an async download snapshot.
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x11));
+        Access::QueueDownload(cache, id);
+        cache.CommitAsyncFlushes();
+
+        // T2: Newer buffer/DMA bytes land over the first page of the image.
+        std::memset(f.bytes, 0x5A, 0x1000);
+        if (via_dma_copy) {
+            const std::array<std::pair<DAddr, size_t>, 1> gpu_written{{{image_cpu, 0x1000}}};
+            cache.WriteDmaCopy(0x108000, image_gpu, 0x1000, gpu_written);
+        } else {
+            cache.NoteBufferOverwrite(image_cpu, 0x1000);
+        }
+
+        // T3: A newer GPU write clears the live image's exclusions and rearms read traps.
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x33));
+        CHECK(Access::Image(cache, id).gpu_buffer_overwritten_ranges.empty());
+
+        // Popping the older T1 snapshot must not overwrite T2's landed buffer bytes with 0x11.
+        f.runtime.completed_tick = 1;
+        cache.PopAsyncFlushes();
+        CHECK(std::ranges::all_of(std::span{f.bytes, 0x1000},
+                                  [](u8 byte) { return byte == 0x5A; }));
+        CHECK(std::ranges::all_of(std::span{f.bytes + 0x1000, image_size - 0x1000},
+                                  [](u8 byte) { return byte == 0x11; }));
+
+        // T3 remains authoritative and flushes across the entire image on the next CPU read.
+        CHECK(VideoCommon::True(Access::Image(cache, id).flags &
+                                VideoCommon::ImageFlagBits::GpuModified));
+        const auto area = cache.GetFlushArea(image_cpu, sizeof(u32));
+        REQUIRE(area.has_value());
+        cache.DownloadMemory(area->start_address, area->end_address - area->start_address);
+        CHECK(std::ranges::all_of(std::span{f.bytes, image_size},
+                                  [](u8 byte) { return byte == 0x33; }));
+    }
+
+    SECTION("Control: older buffer overwrite protects T1 snapshot but not newer T3 snapshot") {
+        Fixture f;
+        f.runtime.separate_downloads = true;
+        auto& cache = *f.cache;
+
+        const auto id = Access::Insert(cache, MakeInfo(), image_gpu, image_cpu);
+        const size_t image_size = static_cast<size_t>(Access::Image(cache, id).guest_size_bytes);
+        REQUIRE(image_size == 0x4000);
+
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x11));
+        const u64 t1_tick = cache.ModificationTick();
+        Access::QueueDownload(cache, id);
+        cache.CommitAsyncFlushes();
+
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x33));
+        Access::QueueDownload(cache, id);
+        cache.CommitAsyncFlushes();
+
+        // Buffer overwrite produced at t1_tick lands late: newer than T1, older than T3.
+        std::memset(f.bytes, 0x5A, 0x1000);
+        cache.NoteBufferOverwrite(image_cpu, 0x1000, t1_tick);
+
+        f.runtime.completed_tick = 1;
+        cache.PopAsyncFlushes();
+        CHECK(std::ranges::all_of(std::span{f.bytes, 0x1000},
+                                  [](u8 byte) { return byte == 0x5A; }));
+        CHECK(std::ranges::all_of(std::span{f.bytes + 0x1000, image_size - 0x1000},
+                                  [](u8 byte) { return byte == 0x11; }));
+
+        f.runtime.completed_tick = 2;
+        cache.PopAsyncFlushes();
+        CHECK(std::ranges::all_of(std::span{f.bytes, image_size},
+                                  [](u8 byte) { return byte == 0x33; }));
+    }
+
+    SECTION("Buffer overwrite recorded before commit survives a later GPU write before pop") {
+        Fixture f;
+        f.runtime.separate_downloads = true;
+        auto& cache = *f.cache;
+
+        const auto id = Access::Insert(cache, MakeInfo(), image_gpu, image_cpu);
+        const size_t image_size = static_cast<size_t>(Access::Image(cache, id).guest_size_bytes);
+        REQUIRE(image_size == 0x4000);
+
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x11));
+        Access::QueueDownload(cache, id);
+        std::memset(f.bytes, 0x5A, 0x1000);
+        cache.NoteBufferOverwrite(image_cpu, 0x1000);
+        cache.CommitAsyncFlushes();
+
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x33));
+        CHECK(Access::Image(cache, id).gpu_buffer_overwritten_ranges.empty());
+
+        f.runtime.completed_tick = 1;
+        cache.PopAsyncFlushes();
+        CHECK(std::ranges::all_of(std::span{f.bytes, 0x1000},
+                                  [](u8 byte) { return byte == 0x5A; }));
+        CHECK(std::ranges::all_of(std::span{f.bytes + 0x1000, image_size - 0x1000},
+                                  [](u8 byte) { return byte == 0x11; }));
+    }
+
+    SECTION("Retired committed or uncommitted download still preserves newer landed buffer bytes") {
+        const bool delete_before_commit = GENERATE(false, true);
+        CAPTURE(delete_before_commit);
+
+        Fixture f;
+        f.runtime.separate_downloads = true;
+        auto& cache = *f.cache;
+
+        const auto id = Access::Insert(cache, MakeInfo(), image_gpu, image_cpu);
+        const size_t image_size = static_cast<size_t>(Access::Image(cache, id).guest_size_bytes);
+        REQUIRE(image_size == 0x4000);
+
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x11));
+        Access::QueueDownload(cache, id);
+        if (delete_before_commit) {
+            Access::Delete(cache, id);
+            std::memset(f.bytes, 0x5A, 0x1000);
+            cache.NoteBufferOverwrite(image_cpu, 0x1000);
+            cache.CommitAsyncFlushes();
+        } else {
+            cache.CommitAsyncFlushes();
+            Access::Delete(cache, id);
+            std::memset(f.bytes, 0x5A, 0x1000);
+            cache.NoteBufferOverwrite(image_cpu, 0x1000);
+        }
+
+        f.runtime.completed_tick = 1;
+        cache.PopAsyncFlushes();
+        CHECK(std::ranges::all_of(std::span{f.bytes, 0x1000},
+                                  [](u8 byte) { return byte == 0x5A; }));
+        CHECK(std::ranges::all_of(std::span{f.bytes + 0x1000, image_size - 0x1000},
+                                  [](u8 byte) { return byte == 0x11; }));
+    }
+
+    SECTION("Staged download after partial alias sync preserves untouched layer on late landing") {
+        Fixture f;
+        f.runtime.separate_downloads = true;
+        f.runtime.image_copies.emplace();
+        f.runtime.copy_image_bytes = true;
+        auto& cache = *f.cache;
+
+        auto array_info = MakeInfo();
+        array_info.resources.layers = 2;
+        array_info.layer_stride = VideoCommon::CalculateLayerStride(array_info);
+        array_info.maybe_unaligned_layer_stride = VideoCommon::CalculateLayerSize(array_info);
+        const auto array_image = Access::Insert(cache, array_info, image_gpu, image_cpu);
+        const size_t layer_stride = static_cast<size_t>(array_info.layer_stride);
+        REQUIRE(layer_stride == 0x4000);
+        const auto layer1_alias =
+            Access::Insert(cache, MakeInfo(), image_gpu + layer_stride, image_cpu + layer_stride);
+        REQUIRE(VideoCommon::AddImageAlias(Access::Image(cache, array_image),
+                                           Access::Image(cache, layer1_alias), array_image,
+                                           layer1_alias));
+
+        Access::WriteGpu(
+            cache, array_image,
+            std::vector<u8>(Access::Image(cache, array_image).unswizzled_size_bytes, 0x11));
+        const u64 tick = cache.ModificationTick();
+
+        Access::WriteGpu(
+            cache, layer1_alias,
+            std::vector<u8>(Access::Image(cache, layer1_alias).unswizzled_size_bytes, 0xCC));
+        Access::PrepareRead(cache, array_image);
+
+        // Stage the partially-synced array, retire it, then land a late tick-1 buffer write across
+        // both layers: layer 0 (tick 1) must stay 0x5A while layer 1 (tick 2) lands 0xCC.
+        Access::QueueDownload(cache, array_image);
+        cache.CommitAsyncFlushes();
+        Access::Delete(cache, array_image);
+
+        std::memset(f.bytes, 0x5A, 2 * layer_stride);
+        cache.NoteBufferOverwrite(image_cpu, 2 * layer_stride, tick);
+
+        f.runtime.completed_tick = 1;
+        cache.PopAsyncFlushes();
+        CHECK(std::ranges::all_of(std::span{f.bytes, layer_stride},
+                                  [](u8 byte) { return byte == 0x5A; }));
+        CHECK(std::ranges::all_of(std::span{f.bytes + layer_stride, layer_stride},
+                                  [](u8 byte) { return byte == 0xCC; }));
+    }
+
+    SECTION("Queued uncommitted download after a CPU flush preserves newer overwrites") {
+        const bool via_dma_copy = GENERATE(false, true);
+        CAPTURE(via_dma_copy);
+
+        Fixture f;
+        f.runtime.immediate_downloads = true;
+        f.runtime.separate_downloads = true;
+        f.runtime.allow_finish = true;
+        auto& cache = *f.cache;
+
+        const auto id = Access::Insert(cache, MakeInfo(), image_gpu, image_cpu);
+        const size_t image_size = static_cast<size_t>(Access::Image(cache, id).guest_size_bytes);
+        REQUIRE(image_size == 0x4000);
+
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x11));
+        Access::QueueDownload(cache, id);
+        cache.DownloadMemory(image_cpu, image_size);
+        REQUIRE_FALSE(VideoCommon::True(Access::Image(cache, id).flags &
+                                        VideoCommon::ImageFlagBits::GpuModified));
+
+        std::memset(f.bytes, 0x5A, 0x1000);
+        if (via_dma_copy) {
+            const std::array<std::pair<DAddr, size_t>, 1> gpu_written{{{image_cpu, 0x1000}}};
+            cache.WriteDmaCopy(0x108000, image_gpu, 0x1000, gpu_written);
+        } else {
+            cache.NoteBufferOverwrite(image_cpu, 0x1000);
+        }
+
+        cache.CommitAsyncFlushes();
+        f.runtime.completed_tick = f.runtime.current_tick;
+        cache.PopAsyncFlushes();
+        CHECK(std::ranges::all_of(std::span{f.bytes, 0x1000},
+                                  [](u8 byte) { return byte == 0x5A; }));
+        CHECK(std::ranges::all_of(std::span{f.bytes + 0x1000, image_size - 0x1000},
+                                  [](u8 byte) { return byte == 0x11; }));
+    }
+
+    SECTION("Whole-image CPU-held DMA copy protects a queued uncommitted download") {
+        Fixture f;
+        f.runtime.separate_downloads = true;
+        auto& cache = *f.cache;
+
+        const auto id = Access::Insert(cache, MakeInfo(), image_gpu, image_cpu);
+        const size_t image_size = static_cast<size_t>(Access::Image(cache, id).guest_size_bytes);
+        REQUIRE(image_size == 0x4000);
+
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x11));
+        Access::QueueDownload(cache, id);
+
+        std::memset(f.bytes, 0x5A, image_size);
+        cache.WriteDmaCopy(0x108000, image_gpu, image_size, {});
+        CHECK(VideoCommon::True(Access::Image(cache, id).flags &
+                                VideoCommon::ImageFlagBits::CpuModified));
+        CHECK_FALSE(VideoCommon::True(Access::Image(cache, id).flags &
+                                      VideoCommon::ImageFlagBits::GpuModified));
+
+        cache.CommitAsyncFlushes();
+        f.runtime.completed_tick = 1;
+        cache.PopAsyncFlushes();
+        CHECK(std::ranges::all_of(std::span{f.bytes, image_size},
+                                  [](u8 byte) { return byte == 0x5A; }));
+    }
 }

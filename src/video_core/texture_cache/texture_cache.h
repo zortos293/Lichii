@@ -353,6 +353,7 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
         DownloadMap map;
         KeepRanges keep;
         WritebackRanges::TickedRanges keep_ticks;
+        boost::container::small_vector<WritebackRanges::TickedRange, 2> content_tick_ranges;
         size_t address_space;
     };
     std::vector<OverlapDownload> overlap_downloads;
@@ -642,6 +643,7 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
                     .map = std::move(*map),
                     .keep = keep,
                     .keep_ticks = keep_ticks,
+                    .content_tick_ranges = image.content_tick_ranges,
                     .address_space = image.address_space,
                 });
                 ++gc_download_deletes;
@@ -831,6 +833,7 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
                     .keep = download.keep,
                     .keep_ticks = download.keep_ticks,
                     .tick = download.tick,
+                    .content_tick_ranges = std::move(download.content_tick_ranges),
                     .address_space = download.address_space,
                 });
             }
@@ -928,6 +931,17 @@ bool TextureCache<P>::OverlapHasNewerData(ImageId image_id, const ImageBase& ima
             last_cover_lost |= range.lost;
         }
     }
+    if (!image.gpu_buffer_overwritten_ranges.empty()) {
+        for (const auto& range : image.gpu_buffer_overwritten_ranges) {
+            keep.emplace_back(range.begin, range.end);
+            if (keep_ticks != nullptr) {
+                const u64 keep_tick = range.tick < (std::numeric_limits<u64>::max)()
+                                          ? range.tick + 1
+                                          : range.tick;
+                WritebackRanges::NoteTick(*keep_ticks, range.begin, range.end, keep_tick);
+            }
+        }
+    }
     if (keep.empty()) {
         return false;
     }
@@ -965,22 +979,9 @@ void TextureCache<P>::SwizzleKeeping(Tegra::MemoryManager& memory, GPUVAddr gpu_
         SwizzleImage(memory, gpu_addr, info, copies, data, swizzle_data_buffer);
         return;
     }
-    size_t total = 0;
-    for (const auto& [begin, end] : keep) {
-        total += end - begin;
-    }
-    std::vector<u8> saved(total);
-    size_t offset = 0;
-    for (const auto& [begin, end] : keep) {
-        device_memory.ReadBlockUnsafe(begin, saved.data() + offset, end - begin);
-        offset += end - begin;
-    }
-    SwizzleImage(memory, gpu_addr, info, copies, data, swizzle_data_buffer);
-    offset = 0;
-    for (const auto& [begin, end] : keep) {
-        device_memory.WriteBlockUnsafe(begin, saved.data() + offset, end - begin);
-        offset += end - begin;
-    }
+    KeepRanges merged(keep.begin(), keep.end());
+    WritebackRanges::MergeRanges(merged);
+    SwizzleImage(memory, gpu_addr, info, copies, data, swizzle_data_buffer, merged);
 }
 
 template <class P>
@@ -1088,6 +1089,9 @@ bool TextureCache<P>::GobViewBytesReady(DAddr cpu_addr, size_t size, bool native
         layers->flags = image.flags & ~ImageFlagBits::CpuModified;
         layers->address_space = image.address_space;
         layers->modification_tick = image.modification_tick;
+        for (const auto& range : image.gpu_buffer_overwritten_ranges) {
+            layers->NoteGpuBufferOverwrite(range.begin, range.end, range.tick);
+        }
     }
     const ImageBase& source = layers ? *layers : static_cast<const ImageBase&>(image);
     constexpr size_t MaxGobReadbackBytes = 64_MiB;
@@ -1127,6 +1131,7 @@ bool TextureCache<P>::GobViewBytesReady(DAddr cpu_addr, size_t size, bool native
             .cancelled = false,
             .keep = std::move(keep),
             .tick = source.modification_tick,
+            .content_tick_ranges = image.content_tick_ranges,
             .address_space = source.address_space,
             .gob_view = true,
         });
@@ -1198,36 +1203,62 @@ bool TextureCache<P>::WritebackPendingOver(DAddr cpu_addr, u64 size) const {
 }
 
 template <class P>
-void TextureCache<P>::KeepGuestWrite(DAddr cpu_addr, u64 size) {
+void TextureCache<P>::KeepGuestWrite(DAddr cpu_addr, u64 size,
+                                     std::optional<u64> max_download_tick) {
     // A write-back's image is newer than what guest memory held, and the guest's write is newer
     // still: guest memory as the console has it is the image's bytes with the write over them.
     // Cancelling the whole write-back for a write to part of it left the rest stale.
     constexpr size_t MaxGuestKeeps = 32;
+    const u64 keep_tick =
+        max_download_tick
+            ? (*max_download_tick < (std::numeric_limits<u64>::max)() ? *max_download_tick + 1
+                                                                      : *max_download_tick)
+            : ModificationTick() + 1;
+    const DAddr write_end = size <= (~DAddr{0} - cpu_addr) ? cpu_addr + size : ~DAddr{0};
     for (auto& download : async_overlap_downloads) {
         const DAddr download_end = download.cpu_addr + download.size;
-        if (download.cancelled || download_end <= cpu_addr ||
-            cpu_addr + size <= download.cpu_addr) {
+        if (download.cancelled || download_end <= cpu_addr || write_end <= download.cpu_addr) {
             continue;
         }
-        const DAddr begin = (std::max)(cpu_addr, download.cpu_addr);
-        const DAddr end = (std::min)(cpu_addr + size, download_end);
-        // The guest's bytes are newer than every image's contents so far, and older than those
-        // of images modified from now on.
-        WritebackRanges::NoteTick(download.keep_ticks, begin, end, modification_tick + 1);
-        // Coalesce every overlapping or touching range (a write can bridge two), so the checks
-        // below see the distinct ranges.
         auto& keep = download.keep;
-        keep.emplace_back(begin, end);
-        std::ranges::sort(keep);
-        KeepRanges merged;
-        for (const auto& range : keep) {
-            if (!merged.empty() && range.first <= merged.back().second) {
-                merged.back().second = (std::max)(merged.back().second, range.second);
-            } else {
-                merged.push_back(range);
+        bool added = false;
+        const auto apply_range = [&](DAddr begin, DAddr end) {
+            if (begin >= end) {
+                return;
+            }
+            // The guest's bytes are newer than every image's contents up to `max_download_tick`
+            // (or so far), and older than those of images modified after.
+            WritebackRanges::NoteTick(download.keep_ticks, begin, end, keep_tick);
+            keep.emplace_back(begin, end);
+            added = true;
+        };
+        const DAddr clamped_begin = (std::max)(cpu_addr, download.cpu_addr);
+        const DAddr clamped_end = (std::min)(write_end, download_end);
+        if (!max_download_tick || download.content_tick_ranges.empty()) {
+            if (max_download_tick && download.tick > *max_download_tick) {
+                continue;
+            }
+            apply_range(clamped_begin, clamped_end);
+        } else {
+            for (const WritebackRanges::TickedRange& seg : download.content_tick_ranges) {
+                if (seg.end <= clamped_begin) {
+                    continue;
+                }
+                if (seg.begin >= clamped_end) {
+                    break;
+                }
+                if (seg.tick <= *max_download_tick) {
+                    apply_range((std::max)(clamped_begin, seg.begin),
+                                (std::min)(clamped_end, seg.end));
+                }
             }
         }
-        keep = std::move(merged);
+        if (!added) {
+            continue;
+        }
+        // Coalesce every overlapping or touching range (a write can bridge two), so the checks
+        // below see the distinct ranges.
+        WritebackRanges::MergeRanges(keep);
         const bool all_written = keep.size() == 1 && keep.front().first <= download.cpu_addr &&
                                  download_end <= keep.front().second;
         if (all_written || keep.size() > MaxGuestKeeps) {
@@ -1398,6 +1429,7 @@ void TextureCache<P>::WriteBackBadOverlaps(ImageId new_image_id) {
                         .keep = keep,
                         .keep_ticks = keep_ticks,
                         .tick = overlap.modification_tick,
+                        .content_tick_ranges = overlap.content_tick_ranges,
                         .address_space = overlap.address_space,
                     });
                     NoteOverlapWriteback(overlap);
@@ -1553,7 +1585,15 @@ template <class P>
 void TextureCache<P>::KeepNewerLanded(const ImageBase& image, u64 tick, KeepRanges& keep,
                                       std::span<const WritebackRanges::TickedRange> queued) {
     keep.clear();
+    if (!image.gpu_buffer_overwritten_ranges.empty()) {
+        for (const auto& range : image.gpu_buffer_overwritten_ranges) {
+            keep.emplace_back(range.begin, range.end);
+        }
+    }
     if (overlap_writeback_ranges.empty()) {
+        if (keep.size() > 1) {
+            WritebackRanges::MergeRanges(keep);
+        }
         return;
     }
     const auto waiting = [this, queued](const WritebackRange& range) {
@@ -3181,8 +3221,10 @@ void TextureCache<P>::PrepareRenderTargets(bool is_clear, u32 clear_layers, u32 
                 if ((image.flags & rt_fast_mask) == ImageFlagBits::GpuModified &&
                     !image.info.forced_flushed && image.aliased_images.empty() &&
                     image.overlapping_images.empty() && image.first_written_frame != 0 &&
-                    image.storage_written_levels == 0) [[likely]] {
-                    image.modification_tick = ++modification_tick;
+                    image.storage_written_levels == 0 &&
+                    image.gpu_buffer_overwritten_ranges.empty() &&
+                    image.content_tick_ranges.empty()) [[likely]] {
+                    image.modification_tick = AdvanceModificationTick();
                     if (image.last_lru_tick != frame_tick) [[unlikely]] {
                         image.last_lru_tick = frame_tick;
                         lru_cache.Touch(image.lru_index, frame_tick);
@@ -3599,12 +3641,18 @@ void TextureCache<P>::WriteDmaCopy(GPUVAddr src_addr, GPUVAddr dest_addr, size_t
                                         (image.cpu_addr < *dest || image.cpu_addr_end > dest_end);
         if (!takes_unheld && !keeps_gpu_contents) {
             MarkImageWritten(image_id, image, *dest, size);
+            if (one_span) {
+                NoteImageBufferOverwrite(image, *dest, size, ModificationTick());
+            }
         } else if (!one_span) {
             // The buffer lost what it had of the image: the next dispatch takes it from there again
             image.buffer_tick = 0;
+        } else {
+            NoteImageBufferOverwrite(image, *dest, size, ModificationTick());
         }
     });
     if (one_span) {
+        KeepPendingDownloadOverwrites(*dest, size, ModificationTick());
         NoteBufferReplaced(dest_addr, size);
     }
 }
@@ -3626,7 +3674,7 @@ void TextureCache<P>::NoteBufferReplaced(GPUVAddr gpu_addr, size_t size) {
         }
         ForEachImageInRegion(begin, end - begin, [&](ImageId, Image& image) {
             if (begin <= image.cpu_addr && image.cpu_addr_end <= end) {
-                image.buffer_tick = modification_tick;
+                image.buffer_tick = ModificationTick();
             }
         });
     }
@@ -3635,6 +3683,141 @@ void TextureCache<P>::NoteBufferReplaced(GPUVAddr gpu_addr, size_t size) {
 template <class P>
 void TextureCache<P>::ForgetBufferContents(DAddr device_addr, size_t size) {
     ForEachImageInRegion(device_addr, size, [](ImageId, Image& image) { image.buffer_tick = 0; });
+}
+
+template <class P>
+void TextureCache<P>::NoteImageBufferOverwrite(ImageBase& image, DAddr cpu_addr, size_t size,
+                                               u64 overwrite_tick) {
+    if (size == 0 ||
+        True(image.flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous)) ||
+        !HasGuestRange(image)) {
+        return;
+    }
+    const DAddr end = size <= (~DAddr{0} - cpu_addr) ? cpu_addr + size : ~DAddr{0};
+    if (image.NoteGpuBufferOverwrite(cpu_addr, end, overwrite_tick) &&
+        True(image.flags & ImageFlagBits::GpuModified)) {
+        image.flags &= ~ImageFlagBits::GpuModified;
+        ForgetReadTraps(image.cpu_addr, image.guest_size_bytes);
+    }
+}
+
+template <class P>
+void TextureCache<P>::SyncAliasBufferOverwrites(ImageBase& dst, const ImageBase& src,
+                                                u64 dst_base_tick) {
+    if (True(src.flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous)) ||
+        !HasGuestRange(src)) {
+        dst.SetContentTickRange(dst.cpu_addr, dst.cpu_addr_end, src.modification_tick,
+                                dst_base_tick);
+        return;
+    }
+    src.ForEachContentTickRange([&](DAddr seg_begin, DAddr seg_end, u64 seg_tick) {
+        dst.RetireGpuBufferOverwrites(seg_begin, seg_end, seg_tick);
+        dst.SetContentTickRange(seg_begin, seg_end, seg_tick, dst_base_tick);
+    });
+    for (const auto& range : src.gpu_buffer_overwritten_ranges) {
+        dst.NoteGpuBufferOverwrite(range.begin, range.end, range.tick);
+    }
+}
+
+template <class P>
+void TextureCache<P>::KeepPendingDownloadOverwrites(DAddr cpu_addr, size_t size,
+                                                    std::optional<u64> max_download_tick) {
+    if (size == 0 || (committed_downloads.empty() && uncommitted_downloads.empty())) {
+        return;
+    }
+    const DAddr overwrite_end = size <= (~DAddr{0} - cpu_addr) ? cpu_addr + size : ~DAddr{0};
+    const auto add_keep = [](PendingDownload& download, DAddr begin, DAddr end) {
+        if (begin >= end) {
+            return;
+        }
+        if (std::ranges::any_of(download.buffer_keep, [&](const auto& range) {
+                return range.first <= begin && end <= range.second;
+            })) {
+            return;
+        }
+        download.buffer_keep.emplace_back(begin, end);
+        WritebackRanges::MergeRanges(download.buffer_keep);
+    };
+    const auto protect_download =
+        [&](PendingDownload& download, u64 download_tick,
+            std::span<const WritebackRanges::TickedRange> content_ticks) {
+            if (!download.is_swizzle || download.refused) {
+                return;
+            }
+            if (!max_download_tick || content_ticks.empty()) {
+                if (max_download_tick && download_tick > *max_download_tick) {
+                    return;
+                }
+                const ImageBase& image = download.GetImage(slot_images);
+                ForEachWrittenRange(image, [&](DAddr img_begin, DAddr img_end) {
+                    if (img_end <= cpu_addr || overwrite_end <= img_begin) {
+                        return;
+                    }
+                    add_keep(download, (std::max)(cpu_addr, img_begin),
+                             (std::min)(overwrite_end, img_end));
+                });
+                return;
+            }
+            for (const WritebackRanges::TickedRange& seg : content_ticks) {
+                if (seg.end <= cpu_addr) {
+                    continue;
+                }
+                if (seg.begin >= overwrite_end) {
+                    break;
+                }
+                if (seg.tick <= *max_download_tick) {
+                    add_keep(download, (std::max)(cpu_addr, seg.begin),
+                             (std::min)(overwrite_end, seg.end));
+                }
+            }
+        };
+    for (PendingDownload& download : uncommitted_downloads) {
+        if (download.retired_image) {
+            protect_download(download, download.retired_image->modification_tick,
+                             download.retired_image->content_tick_ranges);
+        }
+    }
+    for (auto& batch : committed_downloads) {
+        for (PendingDownload& download : batch) {
+            if constexpr (IMPLEMENTS_ASYNC_DOWNLOADS) {
+                protect_download(download, download.tick, download.content_tick_ranges);
+            } else if (download.retired_image) {
+                protect_download(download, download.retired_image->modification_tick,
+                                 download.retired_image->content_tick_ranges);
+            }
+        }
+    }
+}
+
+template <class P>
+void TextureCache<P>::NoteBufferOverwrite(DAddr cpu_addr, size_t size,
+                                          std::optional<u64> max_image_tick) {
+    if (size == 0) {
+        return;
+    }
+    if (!async_overlap_downloads.empty()) {
+        KeepGuestWrite(cpu_addr, size, max_image_tick);
+    }
+    KeepPendingDownloadOverwrites(cpu_addr, size, max_image_tick);
+    ClearStale(cpu_addr, size);
+    const u64 overwrite_tick = max_image_tick.value_or(ModificationTick());
+    const DAddr overwrite_end = size <= (~DAddr{0} - cpu_addr) ? cpu_addr + size : ~DAddr{0};
+    ForEachImageInRegion(
+        cpu_addr, size,
+        [this, cpu_addr, size, overwrite_end, max_image_tick, overwrite_tick](ImageId,
+                                                                              Image& image) {
+            if (!max_image_tick) {
+                NoteImageBufferOverwrite(image, cpu_addr, size, overwrite_tick);
+                return;
+            }
+            image.ForEachRangeAtOrBeforeTick(
+                cpu_addr, overwrite_end, *max_image_tick,
+                [this, &image, overwrite_tick](DAddr seg_begin, DAddr seg_end) {
+                    NoteImageBufferOverwrite(image, seg_begin,
+                                             static_cast<size_t>(seg_end - seg_begin),
+                                             overwrite_tick);
+                });
+        });
 }
 
 template <class P>
@@ -3685,7 +3868,7 @@ bool TextureCache<P>::PrepareComputeStorageWrite(BufferType dst_buffer, u64 dst_
                     });
                 });
             if (subsumed_by_alias) {
-                image.buffer_tick = modification_tick;
+                image.buffer_tick = ModificationTick();
                 continue;
             }
             const bool has_newer_clean_alias =
@@ -3740,7 +3923,7 @@ bool TextureCache<P>::PrepareComputeStorageWrite(BufferType dst_buffer, u64 dst_
             if (runtime.CopyImageToBufferForCompute(image, dst_buffer, img_offset,
                                                     image.guest_size_bytes)) {
                 prepared.push_back(image_id);
-                image.buffer_tick = modification_tick;
+                image.buffer_tick = ModificationTick();
             }
         }
         return !prepared.empty();
@@ -3800,7 +3983,7 @@ void TextureCache<P>::SyncComputeStorageWrite(BufferType src_buffer, u64 src_off
                 });
             if (subsumed_by_alias) {
                 // Its alias's contents, which the buffer has, are what it will take.
-                image.buffer_tick = modification_tick;
+                image.buffer_tick = ModificationTick();
                 continue;
             }
             ScaleDown(image);
@@ -3818,7 +4001,7 @@ void TextureCache<P>::SyncComputeStorageWrite(BufferType src_buffer, u64 src_off
                 TrackImage(image, image_id);
             }
             MarkModification(image);
-            image.buffer_tick = modification_tick;
+            image.buffer_tick = ModificationTick();
         }
     }
 }
@@ -4020,6 +4203,14 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
         const bool is_sparse = True(image.flags & ImageFlagBits::Sparse);
         const bool overlaps_read =
             is_sparse || (image.cpu_addr < read_end && cpu_addr < image.cpu_addr_end);
+        // The core disarms read traps for [page_begin, page_end) and retains the returned area,
+        // so only skip the image when buffer overwrites cover its entire overlap with those pages.
+        if (!is_sparse && False(image.flags & ImageFlagBits::NonContiguous) &&
+            image.IsRangeGpuBufferOverwritten(
+                (std::max)(page_begin, static_cast<DAddr>(image.cpu_addr)),
+                (std::min)(page_end, static_cast<DAddr>(image.cpu_addr_end)))) {
+            return;
+        }
         // Sub-page sibling images on the same 4 KiB page lose their read trap when
         // DisarmReadTraps clears the page, so prepare and flush them alongside the read target.
         if (!overlaps_read && image.guest_size_bytes > Core::DEVICE_PAGESIZE) {
@@ -4726,6 +4917,14 @@ void TextureCache<P>::CommitAsyncFlushes() {
                 download_info.async_buffer_id = last_async_buffer_id;
                 // Staged below: the flush writes these contents, however the image changes.
                 download_info.tick = image.modification_tick;
+                download_info.content_tick_ranges.assign(image.content_tick_ranges.begin(),
+                                                         image.content_tick_ranges.end());
+                if (!image.gpu_buffer_overwritten_ranges.empty()) {
+                    for (const auto& range : image.gpu_buffer_overwritten_ranges) {
+                        download_info.buffer_keep.emplace_back(range.begin, range.end);
+                    }
+                    WritebackRanges::MergeRanges(download_info.buffer_keep);
+                }
             }
         }
 
@@ -4810,6 +5009,11 @@ void TextureCache<P>::PopAsyncFlushes() {
                 // committed can land before it pops, and the snapshot is older.
                 KeepRanges keep;
                 KeepNewerLanded(image, download_info.tick, keep);
+                if (!download_info.buffer_keep.empty()) {
+                    keep.insert(keep.end(), download_info.buffer_keep.begin(),
+                                download_info.buffer_keep.end());
+                    WritebackRanges::MergeRanges(keep);
+                }
                 if (WriteBackImage(image, copies, download_span, keep)) {
                     NoteFlushed(image, download_info.tick);
                     if (!download_info.retired_image &&
@@ -4878,7 +5082,14 @@ void TextureCache<P>::PopAsyncFlushes() {
             }
             ImageBase& image = download_info.GetImage(slot_images);
             const auto copies = FullDownloadCopies(image.info);
-            if (WriteBackImage(image, copies, download_span)) {
+            KeepRanges keep;
+            KeepNewerLanded(image, image.modification_tick, keep);
+            if (!download_info.buffer_keep.empty()) {
+                keep.insert(keep.end(), download_info.buffer_keep.begin(),
+                            download_info.buffer_keep.end());
+                WritebackRanges::MergeRanges(keep);
+            }
+            if (WriteBackImage(image, copies, download_span, keep)) {
                 NoteFlushed(image);
                 if (!download_info.retired_image &&
                     False(image.flags & ImageFlagBits::CpuModified)) {
@@ -5316,7 +5527,7 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
     const u64 previous_load_tick = image.load_tick;
     const u32 previous_storage_written_levels = image.storage_written_levels;
     image.flags &= ~ImageFlagBits::CpuModified;
-    image.load_tick = modification_tick;
+    image.load_tick = ModificationTick();
     image.storage_written_levels = 0;
     image.first_written_frame = 0;
 
@@ -5760,7 +5971,7 @@ void TextureCache<P>::RefreshSparseTiles(Image& image) {
         }
         image.dirty_ranges.clear();
         image.flags &= ~ImageFlagBits::CpuModified;
-        image.load_tick = modification_tick;
+        image.load_tick = ModificationTick();
         image.storage_written_levels = 0;
         image.first_written_frame = 0;
     }
@@ -7038,7 +7249,7 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
         }
     }
     const ImageId new_image_id = slot_images.insert(runtime, new_info, gpu_addr, cpu_addr);
-    slot_images[new_image_id].load_tick = modification_tick;
+    slot_images[new_image_id].load_tick = ModificationTick();
     if constexpr (requires(const Image& image) { image.OutOfMemory(); }) {
         if (slot_images[new_image_id].OutOfMemory()) {
             // Left out of the cache: lookups see no image (a null view) and make it again once
@@ -7266,6 +7477,8 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
                 continue;
             }
             CopyImage(new_image_id, aliased->id, aliased->copies);
+            const u64 previous_tick = new_image.modification_tick;
+            SyncAliasBufferOverwrites(new_image, overlap, previous_tick);
             SetModificationTick(slot_images, new_image, overlap.modification_tick);
             continue;
         }
@@ -7283,6 +7496,8 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
             } else {
                 runtime.CopyImage(new_image, overlap, copies);
             }
+            const u64 previous_tick = new_image.modification_tick;
+            SyncAliasBufferOverwrites(new_image, overlap, previous_tick);
             SetModificationTick(slot_images, new_image, overlap.modification_tick);
         }
         if (True(overlap.flags & ImageFlagBits::Tracked)) {
@@ -7292,6 +7507,7 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
         trace_delete_reason = "join";
         DeleteImage(copy_object.id);
     }
+    new_image.CollapseUniformContentTicks(new_image.modification_tick);
 
     RegisterImage(new_image_id);
     return new_image_id;
@@ -8711,11 +8927,14 @@ void TextureCache<P>::MarkModification(ImageBase& image) noexcept {
     DropRefusedLayers(image);
     image.cpu_replaced_layers.clear();
     image.cpu_replaced_ranges.clear();
-    if (!was_modified || image.info.forced_flushed) {
+    const bool had_buffer_overwrites = !image.gpu_buffer_overwritten_ranges.empty();
+    image.gpu_buffer_overwritten_ranges.clear();
+    image.content_tick_ranges.clear();
+    if (!was_modified || image.info.forced_flushed || had_buffer_overwrites) {
         ArmImageReadTraps(image);
     }
     image.storage_written_levels = 0;
-    SetModificationTick(slot_images, image, ++modification_tick);
+    SetModificationTick(slot_images, image, AdvanceModificationTick());
     const u64 current_program_id = Settings::GetCurrentProgramID();
     if ((!gains_coverage && image.overlapping_images.empty()) ||
         !UsesHintedMaxwellGob(current_program_id)) {
@@ -8796,6 +9015,7 @@ void TextureCache<P>::SynchronizeAliases(ImageId image_id) {
             alias_refused_scale |= ScaleDown(image) && image.RefusesScale();
         }
     }
+    const u64 previous_tick = image.modification_tick;
     SetModificationTick(slot_images, image, most_recent_tick);
     if (!any_replaced) {
         image.newest_alias_tick = most_recent_tick;
@@ -8813,14 +9033,16 @@ void TextureCache<P>::SynchronizeAliases(ImageId image_id) {
     });
     const auto& resolution = Settings::values.resolution_info;
     for (const AliasedImage* const aliased : aliased_images) {
+        Image& aliased_image = slot_images[aliased->id];
         if (!resolution.active || !any_rescaled) {
             CopyImage(image_id, aliased->id, aliased->copies);
+            SyncAliasBufferOverwrites(image, aliased_image, previous_tick);
             continue;
         }
-        Image& aliased_image = slot_images[aliased->id];
         if (!can_rescale) {
             ScaleDown(aliased_image);
             CopyImage(image_id, aliased->id, aliased->copies);
+            SyncAliasBufferOverwrites(image, aliased_image, previous_tick);
             continue;
         }
         ScaleUp(aliased_image);
@@ -8830,6 +9052,15 @@ void TextureCache<P>::SynchronizeAliases(ImageId image_id) {
             alias_refused_scale |= ScaleDown(image);
         }
         CopyImage(image_id, aliased->id, aliased->copies);
+        SyncAliasBufferOverwrites(image, aliased_image, previous_tick);
+    }
+    image.CollapseUniformContentTicks(most_recent_tick);
+    if (True(image.flags & ImageFlagBits::GpuModified) &&
+        False(image.flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous)) &&
+        HasGuestRange(image) &&
+        image.IsRangeGpuBufferOverwritten(image.cpu_addr, image.cpu_addr_end)) {
+        image.flags &= ~ImageFlagBits::GpuModified;
+        ForgetReadTraps(image.cpu_addr, image.guest_size_bytes);
     }
 }
 

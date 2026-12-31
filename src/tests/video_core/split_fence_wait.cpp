@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -22,6 +23,7 @@
 #include "tests/core/system_test_context.h"
 #include "video_core/fence_manager.h"
 #include "video_core/gpu.h"
+#include "video_core/page_filter.h"
 #include "video_core/renderer_null/null_rasterizer.h"
 
 // A named namespace, not an anonymous one: with the classes local to this file, GCC calls the
@@ -29,8 +31,36 @@
 // base's vtable and abort as it does for the renderers' managers.
 namespace SplitFenceWaitTest {
 
-struct Cache {
-    std::mutex mutex;
+struct TrackingMutex {
+    std::mutex inner;
+    std::atomic<std::thread::id> owner{};
+
+    void lock() {
+        inner.lock();
+        owner.store(std::this_thread::get_id(), std::memory_order_relaxed);
+    }
+
+    bool try_lock() {
+        if (!inner.try_lock()) {
+            return false;
+        }
+        owner.store(std::this_thread::get_id(), std::memory_order_relaxed);
+        return true;
+    }
+
+    void unlock() {
+        owner.store(std::thread::id{}, std::memory_order_relaxed);
+        inner.unlock();
+    }
+
+    [[nodiscard]] bool IsHeldByCurrentThread() const noexcept {
+        return owner.load(std::memory_order_relaxed) == std::this_thread::get_id();
+    }
+};
+
+template <typename Mutex = std::mutex>
+struct BasicCache {
+    Mutex mutex;
     bool HasUncommittedFlushes() const { return true; }
     bool HasAsyncFlushWork() const { return true; }
     bool ShouldWaitAsyncFlushes() const { return true; }
@@ -38,6 +68,7 @@ struct Cache {
     void CommitAsyncFlushes() {}
     void PopAsyncFlushes() {}
 };
+using Cache = BasicCache<>;
 
 struct Fence : VideoCommon::FenceBase {
     Fence(bool stubbed, u64 tick_) : FenceBase{stubbed}, tick{tick_} {}
@@ -119,6 +150,110 @@ protected:
         submission.wrong_owner |= std::this_thread::get_id() != submission.owner;
         submission.submitted = queued;
         ++submissions;
+        submission.cv.notify_all();
+    }
+
+private:
+    Submission& submission;
+};
+
+struct NotifyingTextureCache : BasicCache<TrackingMutex> {
+    struct Overwrite {
+        DAddr addr{};
+        size_t size{};
+        std::optional<u64> max_image_tick;
+        bool operator==(const Overwrite&) const = default;
+    };
+
+    VideoCommon::PageFilter page_filter;
+    TrackingMutex* buffer_mutex{};
+    std::atomic<u64> mod_tick{42};
+    bool buffer_lock_held{};
+    std::vector<Overwrite> overwrites;
+
+    u64 ModificationTick() const noexcept {
+        return mod_tick.load(std::memory_order_relaxed);
+    }
+
+    void NoteBufferOverwrite(DAddr addr, size_t size, std::optional<u64> max_image_tick) {
+        if (buffer_mutex != nullptr && buffer_mutex->IsHeldByCurrentThread()) {
+            buffer_lock_held = true;
+        }
+        overwrites.push_back({addr, size, max_image_tick});
+    }
+};
+
+struct ReportingBufferCache : BasicCache<TrackingMutex> {
+    struct LandedBufferRange {
+        DAddr addr{};
+        size_t size{};
+        std::optional<u64> texture_tick;
+    };
+    using LandedBufferRanges = boost::container::small_vector<LandedBufferRange, 8>;
+
+    std::vector<LandedBufferRange> next_landed;
+    std::atomic<u64>* bump_texture_tick{};
+    TrackingMutex* texture_mutex{};
+    bool texture_lock_held_during_pop{};
+
+    template <typename Predicate>
+    bool HasPendingDownloadMatching(size_t, Predicate&& predicate) const {
+        return std::ranges::any_of(next_landed, [&](const LandedBufferRange& range) {
+            return predicate(range.addr, range.size);
+        });
+    }
+
+    void PopAsyncFlushes(LandedBufferRanges* landed = nullptr) {
+        if (texture_mutex != nullptr && texture_mutex->IsHeldByCurrentThread()) {
+            texture_lock_held_during_pop = true;
+        }
+        if (bump_texture_tick != nullptr) {
+            bump_texture_tick->fetch_add(1, std::memory_order_relaxed);
+        }
+        if (landed != nullptr) {
+            for (const auto& range : next_landed) {
+                landed->push_back(range);
+            }
+        }
+        next_landed.clear();
+    }
+};
+
+struct NotifyTraits {
+    using FenceType = std::shared_ptr<Fence>;
+    using TextureCacheType = NotifyingTextureCache;
+    using BufferCacheType = ReportingBufferCache;
+    using QueryCacheType = Cache;
+    static constexpr bool HAS_ASYNC_CHECK = true;
+};
+
+class NotifyFenceManager final : public VideoCommon::FenceManager<NotifyTraits> {
+public:
+    NotifyFenceManager(VideoCore::RasterizerInterface& rasterizer_, Tegra::GPU& gpu_,
+                       NotifyingTextureCache& texture, ReportingBufferCache& buffer, Cache& query,
+                       Submission& submission_)
+        : VideoCommon::FenceManager<NotifyTraits>{rasterizer_, gpu_, texture, buffer, query},
+          submission{submission_} {}
+    ~NotifyFenceManager() override { StopFenceThread(); }
+    u64 queued{};
+
+protected:
+    std::shared_ptr<Fence> CreateFence(bool stubbed) override {
+        return std::make_shared<Fence>(stubbed, queued + 1);
+    }
+    void QueueFence(std::shared_ptr<Fence>& fence) override { queued = fence->tick; }
+    bool IsFenceSignaled(std::shared_ptr<Fence>& fence) const override {
+        std::scoped_lock lock{submission.mutex};
+        return submission.submitted >= fence->tick;
+    }
+    void WaitFence(std::shared_ptr<Fence>& fence) override {
+        std::unique_lock lock{submission.mutex};
+        submission.cv.wait_for(lock, std::chrono::seconds{2},
+                               [&] { return submission.submitted >= fence->tick; });
+    }
+    void SubmitDeferredWork() override {
+        std::scoped_lock lock{submission.mutex};
+        submission.submitted = queued;
         submission.cv.notify_all();
     }
 
@@ -407,4 +542,62 @@ TEST_CASE("Successful GPU sync requests complete in queue order",
     CHECK(gpu.WaitForSyncOperation(first));
     CHECK(gpu.WaitForSyncOperation(second));
     CHECK_FALSE(gpu.HasSyncRequestFailed());
+}
+
+TEST_CASE("Fence buffer flushes notify overlapping texture pages before fence callbacks",
+          "[video_core][split_fence_wait][buffer_overwrite]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    Tegra::GPU gpu{system, false, false};
+    Null::RasterizerNull rasterizer{gpu};
+    const auto previous = Settings::values.gpu_fence_behavior.GetValue();
+    SCOPE_EXIT { Settings::values.gpu_fence_behavior.SetValue(previous); };
+    Settings::values.gpu_fence_behavior.SetValue(Settings::GpuFenceBehavior::Accurate);
+
+    SECTION("Overlapping texture pages hold texture lock atomically across pop and notification") {
+        NotifyingTextureCache texture;
+        ReportingBufferCache buffer;
+        Cache query;
+        Submission submission;
+        texture.buffer_mutex = &buffer.mutex;
+        buffer.texture_mutex = &texture.mutex;
+        texture.page_filter.Mark(0x10000, 0x1000);
+        buffer.next_landed = {{0x10400, 0x800, std::nullopt},
+                              {0x10c00, 0x200, u64{41}},
+                              {0x20000, 0x1000, u64{41}}};
+        buffer.bump_texture_tick = &texture.mod_tick;
+
+        size_t overwrites_at_callback = 0;
+        {
+            NotifyFenceManager manager{rasterizer, gpu, texture, buffer, query, submission};
+            manager.SignalFence([&] { overwrites_at_callback = texture.overwrites.size(); });
+            manager.WaitPendingFences(true);
+        }
+        CHECK(overwrites_at_callback == 2);
+        CHECK(buffer.texture_lock_held_during_pop);
+        CHECK(texture.buffer_lock_held);
+        CHECK(texture.ModificationTick() > 42);
+        CHECK(texture.overwrites ==
+              std::vector<NotifyingTextureCache::Overwrite>{{0x10400, 0x800, u64{42}},
+                                                            {0x10c00, 0x200, u64{41}}});
+    }
+
+    SECTION("Non-overlapping buffer flushes do not contend on texture_cache.mutex") {
+        NotifyingTextureCache texture;
+        ReportingBufferCache buffer;
+        Cache query;
+        Submission submission;
+        texture.buffer_mutex = &buffer.mutex;
+        buffer.texture_mutex = &texture.mutex;
+        texture.page_filter.Mark(0x10000, 0x1000);
+        buffer.next_landed = {{0x20000, 0x1000, u64{41}}};
+
+        {
+            NotifyFenceManager manager{rasterizer, gpu, texture, buffer, query, submission};
+            manager.SignalFence([] {});
+            manager.WaitPendingFences(true);
+        }
+        CHECK_FALSE(buffer.texture_lock_held_during_pop);
+        CHECK(texture.overwrites.empty());
+    }
 }
