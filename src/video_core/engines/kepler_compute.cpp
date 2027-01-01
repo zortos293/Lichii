@@ -1427,9 +1427,6 @@ bool KeplerCompute::BypassOotBaseNetwork() {
             };
         } else {
             first_word = memory_manager.Read<u32>(program);
-            if (cached.program == program) {
-                cached.verdict_valid = false;
-            }
         }
     }
     static_assert([] {
@@ -1445,25 +1442,13 @@ bool KeplerCompute::BypassOotBaseNetwork() {
         first_word != 0x00017919U) [[likely]] {
         return false;
     }
-    const u64 inv_serial = g_code_invalidation_serial.load(std::memory_order_acquire);
-    const u64 uncache_gen = memory_manager.DeviceUncacheGeneration();
-    const u64 gpu_written_gen = Tegra::Nx2GpuWrittenGeneration();
-    if (cached.verdict_valid && uncache_gen != 0 && cached.program == program &&
-        cached.host_serial == host_serial && cached.inv_serial == inv_serial &&
-        cached.uncache_gen == uncache_gen && cached.gpu_written_gen == gpu_written_gen &&
-        cached.first_word == first_word) [[likely]] {
-        return cached.matched_key != 0 ? BypassOotNetwork(program_id, cached.matched_key) : false;
-    }
-    // Several output programs start with the same instruction; validate the full program bytes
-    // once and reuse the verdict only while the range remains write-protected, shader-tracked,
-    // GPU-unwritten, and un-invalidated.
-    u32 max_candidate_size = 0;
+    // Validate the full program bytes from guest memory on the rare first-word match so a
+    // concurrent CPU overwrite can never hit a stale cached verdict.
     u32 max_mapped_size = 0;
     for (const auto& candidate : BaseOutputPrograms) {
         if (candidate.first_word != first_word) {
             continue;
         }
-        max_candidate_size = (std::max)(max_candidate_size, candidate.size);
         if (candidate.size > max_mapped_size &&
             memory_manager.IsFullyMappedRange(program, candidate.size)) {
             max_mapped_size = candidate.size;
@@ -1490,33 +1475,44 @@ bool KeplerCompute::BypassOotBaseNetwork() {
             break;
         }
     }
-    if (cached.program == program && cached.host_serial == host_serial &&
-        max_mapped_size == max_candidate_size && rasterizer != nullptr) {
-        const auto device_addr = memory_manager.GpuToCpuAddress(program);
-        const bool safe_to_cache =
-            uncache_gen != 0 && device_addr &&
-            memory_manager.IsContinuousRange(program, max_candidate_size) &&
-            rasterizer->IsShaderRangeTracked(*device_addr, max_candidate_size) &&
-            memory_manager.IsDeviceRangeCached(*device_addr, max_candidate_size) &&
-            !Tegra::Nx2MayBeGpuWritten(*device_addr, max_candidate_size) &&
-            memory_manager.RemapHostSerial() == host_serial &&
-            g_code_invalidation_serial.load(std::memory_order_acquire) == inv_serial &&
-            memory_manager.DeviceUncacheGeneration() == uncache_gen &&
-            Tegra::Nx2GpuWrittenGeneration() == gpu_written_gen;
-        if (safe_to_cache) {
-            cached.inv_serial = inv_serial;
-            cached.uncache_gen = uncache_gen;
-            cached.gpu_written_gen = gpu_written_gen;
-            cached.device_addr = *device_addr;
-            cached.first_word = first_word;
-            cached.checked_size = max_candidate_size;
-            cached.matched_key = matched_key;
-            cached.verdict_valid = true;
-        } else {
-            cached.verdict_valid = false;
-        }
-    }
     return matched_key != 0 ? BypassOotNetwork(program_id, matched_key) : false;
+}
+
+bool KeplerCompute::BypassOotNetworkBack(u64 program_id, u64 native_key) {
+    using namespace VideoCommon::OotNetwork;
+    if (!BypassEnabled(program_id)) {
+        return false;
+    }
+    auto* const bypass = rasterizer->OotNetworkBypassBack();
+    if (!bypass) {
+        return false;
+    }
+    if (!bypass->output_replaced.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (native_key == PrepassProgramKey) {
+        if (bypass->output_pending.load(std::memory_order_acquire)) {
+            // A previous prepass was not followed by a replaced output pass; lend to GPURender
+            // so the canonical BypassOotNetwork logs and disables skipping cleanly.
+            return false;
+        }
+        bypass->output_pending.store(true, std::memory_order_release);
+        return true;
+    }
+    if (ShouldSkipUnusedDispatch(native_key, true,
+                                 bypass->output_pending.load(std::memory_order_acquire))) {
+        static bool logged = false;
+        if (!std::exchange(logged, true)) {
+            LOG_INFO(HW_GPU, "Skipping unused AA dispatch {:016x} after output replacement",
+                     native_key);
+        }
+        return true;
+    }
+    if (native_key == NetworkProgramKey) {
+        bypass->after_network.store(0, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
 }
 
 /// Replace a known output pass with a copy of the latest tonemapped image, using scaling for the

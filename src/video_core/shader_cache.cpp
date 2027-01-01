@@ -217,7 +217,6 @@ void ShaderCache::ClearAsyncTranslationCallbacks() {
 }
 
 void ShaderCache::InvalidateRegion(VAddr addr, size_t size) {
-    VideoCommon::OotNetwork::NoteCodeInvalidation();
     std::scoped_lock lock{invalidation_mutex};
     const std::array<std::pair<DAddr, size_t>, 1> ranges{{{addr, size}}};
     WaitForInvalidatedAsyncTranslations(ranges);
@@ -229,7 +228,6 @@ void ShaderCache::InvalidateRegions(std::span<const std::pair<DAddr, size_t>> se
     if (sequences.empty()) {
         return;
     }
-    VideoCommon::OotNetwork::NoteCodeInvalidation();
     std::scoped_lock lock{invalidation_mutex};
     WaitForInvalidatedAsyncTranslations(sequences);
     for (const auto& [addr, size] : sequences) {
@@ -239,7 +237,6 @@ void ShaderCache::InvalidateRegions(std::span<const std::pair<DAddr, size_t>> se
 }
 
 void ShaderCache::OnCacheInvalidation(VAddr addr, size_t size) {
-    VideoCommon::OotNetwork::NoteCodeInvalidation();
     std::scoped_lock lock{invalidation_mutex};
     const std::array<std::pair<DAddr, size_t>, 1> ranges{{{addr, size}}};
     WaitForInvalidatedAsyncTranslations(ranges);
@@ -637,7 +634,7 @@ bool ShaderCache::TrySkipKnownComputeShader(const ShaderInfo* shader) {
             })) {
         throw Shader::Ampere::TrapGuardError{};
     }
-    if (kepler_compute->BypassOotNetwork(program_id, key)) {
+    if (kepler_compute->BypassOotNetworkBack(program_id, key)) {
         throw FireEmblemUpscale::DispatchReplaced{};
     }
     return false;

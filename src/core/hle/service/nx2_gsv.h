@@ -5051,8 +5051,9 @@ public:
             Nx2NativeImageDirectory::Get().Remove(this);
         }
 #endif
-        if (m_syncpt_memory != nullptr) {
-            system.Host1x().GetSyncpointManager().SetGuestMirror({});
+        if (m_syncpt_mirror_id != 0) {
+            system.Host1x().GetSyncpointManager().RemoveGuestMirror(m_syncpt_mirror_id);
+            m_syncpt_mirror_id = 0;
         }
         if (m_syncpt_poll) {
             system.CoreTiming().UnscheduleEvent(m_syncpt_poll);
@@ -5229,7 +5230,11 @@ private:
             // the client's TryWaitNativeSync reads this page, and a client woken by an answered
             // wait (nx2:syncpt 201) before the next poll read the old value. Yoshi and the
             // Mysterious Book's movie player then aborted on purpose (2162-0001) a few minutes in.
-            system.Host1x().GetSyncpointManager().SetGuestMirror(
+            if (m_syncpt_mirror_id != 0) {
+                system.Host1x().GetSyncpointManager().RemoveGuestMirror(m_syncpt_mirror_id);
+                m_syncpt_mirror_id = 0;
+            }
+            m_syncpt_mirror_id = system.Host1x().GetSyncpointManager().AddGuestMirror(
                 [memory = m_syncpt_memory, values = m_syncpt_ro + SyncptValuesOffset,
                  count = std::min(m_syncpt_count, HostSyncpoints),
                  mirror = m_syncpt_mirror](u32 id, u32 value) {
@@ -6031,6 +6036,7 @@ private:
         std::array<std::atomic<u64>, SyncptDirtyWords> dirty_bits{};
     };
     std::shared_ptr<SyncptMirrorState> m_syncpt_mirror;
+    u64 m_syncpt_mirror_id{};
     std::array<u64, 0x40> m_syncpt_ro_bits{};
     u64 m_syncpt_ro_summary{};
     std::array<u32, HostSyncpoints> m_syncpt_polled_values{};

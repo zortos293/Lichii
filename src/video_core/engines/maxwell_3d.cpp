@@ -1461,26 +1461,20 @@ void Maxwell3D::ProcessQueryCondition() {
             break;
         }
         case Regs::RenderEnable::Mode::Conditional: {
-            memory_manager.ReadBlock(
-                condition_address, &cmp, sizeof(cmp),
-                VideoCommon::CacheType::BufferCache | VideoCommon::CacheType::QueryCache);
+            memory_manager.ReadBlock(condition_address, &cmp, sizeof(cmp));
             operands_read = true;
             execute_on = cmp.initial_sequence != 0U && cmp.initial_mode != 0U;
             break;
         }
         case Regs::RenderEnable::Mode::IfEqual: {
-            memory_manager.ReadBlock(
-                condition_address, &cmp, sizeof(cmp),
-                VideoCommon::CacheType::BufferCache | VideoCommon::CacheType::QueryCache);
+            memory_manager.ReadBlock(condition_address, &cmp, sizeof(cmp));
             operands_read = true;
             execute_on = cmp.initial_sequence == cmp.current_sequence &&
                          cmp.initial_mode == cmp.current_mode;
             break;
         }
         case Regs::RenderEnable::Mode::IfNotEqual: {
-            memory_manager.ReadBlock(
-                condition_address, &cmp, sizeof(cmp),
-                VideoCommon::CacheType::BufferCache | VideoCommon::CacheType::QueryCache);
+            memory_manager.ReadBlock(condition_address, &cmp, sizeof(cmp));
             operands_read = true;
             execute_on = cmp.initial_sequence != cmp.current_sequence ||
                          cmp.initial_mode != cmp.current_mode;

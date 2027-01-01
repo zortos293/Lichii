@@ -1316,7 +1316,7 @@ static void EmitFPRound(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, siz
                 : FPTwoOp<32>(code, ctx, inst, [&](Xbyak::Xmm result) { code.roundss(result, result, *round_imm | 8); });
             return;
         }
-        if (rounding_mode == FP::RoundingMode::ToNearest_TieAwayFromZero) {
+        if (rounding_mode == FP::RoundingMode::ToNearest_TieAwayFromZero && !ctx.FPCR().FZ()) {
             fsize == 64 ? EmitFPRoundTieAway<64>(code, ctx, inst)
                         : EmitFPRoundTieAway<32>(code, ctx, inst);
             return;

@@ -189,6 +189,7 @@ public:
 
     /// Mark region as modified from the host GPU
     void MarkRegionAsGpuModified(VAddr dirty_cpu_addr, u64 query_size) noexcept {
+        ++gpu_dirty_serial;
         if (FitsSingleWord(dirty_cpu_addr, query_size)) [[likely]] {
             const size_t page = dirty_cpu_addr >> HIGHER_PAGE_BITS;
             const Manager* const manager = page < NUM_HIGH_PAGES ? top_tier[page] : nullptr;
@@ -203,7 +204,6 @@ public:
                 }
             }
         }
-        ++gpu_dirty_serial;
         ever_synchronized_pages.Mark(dirty_cpu_addr, query_size);
         IteratePages<true>(dirty_cpu_addr, query_size, [](Manager* manager, u64 offset, size_t size) {
             manager->ChangeRegionState(Type::GPU, true, manager->cpu_addr + offset, size);

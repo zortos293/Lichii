@@ -280,6 +280,9 @@ public:
     /// dispatch of the game's network is skipped, or its output pass replaced by a copy of the
     /// tonemapped image.
     bool BypassOotNetwork(u64 program_id, u64 native_key);
+    /// Thread-safe GPUBack fast path for steady-state OoT pure-skip passes when temporal upscaling
+    /// is disabled; returns false without mutating state when GPURender must decide instead.
+    bool BypassOotNetworkBack(u64 program_id, u64 native_key);
     void TraceDlssContract(u64 native_key, bool warn_unvalidated = true);
 
     /// GPU thread split with macros on its front half (gpu_split.h, EDEN_NX2_SPLIT=2), called by
@@ -341,15 +344,7 @@ private:
     struct OotBypassCacheEntry {
         GPUVAddr program{};
         u64 host_serial{};
-        u64 inv_serial{};
-        u64 uncache_gen{};
-        u64 gpu_written_gen{};
         const u8* host_ptr{};
-        DAddr device_addr{};
-        u32 first_word{};
-        u32 checked_size{};
-        u64 matched_key{};
-        bool verdict_valid{};
     };
     std::array<OotBypassCacheEntry, 512> oot_bypass_cache{};
     std::vector<u64> oot_bypass_scratch{};

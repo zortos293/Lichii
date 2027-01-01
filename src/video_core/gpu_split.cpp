@@ -1024,16 +1024,17 @@ void ForEachDeviceRange(const Tegra::MemoryManager& memory, GPUVAddr address, u6
 std::optional<DAddr> GpuSplit::LookupFrontDeviceAddress(const Tegra::MemoryManager& memory,
                                                         GPUVAddr address) const {
     const GPUVAddr gpu_page = address & ~GPUVAddr{0xfff};
+    const size_t memory_id = memory.GetID();
     const u64 remap_serial = memory.RemapSerial();
     auto& entry = front_page_tlb[static_cast<size_t>(
         ((gpu_page >> 12) * 0x9E3779B97F4A7C15ULL) >> 58)];
-    if (entry.memory == &memory && entry.remap_serial == remap_serial &&
+    if (entry.memory_id == memory_id && entry.remap_serial == remap_serial &&
         entry.gpu_page == gpu_page) [[likely]] {
         return entry.device_page + (address & 0xfffULL);
     }
     const auto device = memory.GpuToCpuAddress(address);
     if (device) {
-        entry = {&memory, remap_serial, gpu_page, *device & ~DAddr{0xfff}};
+        entry = {memory_id, remap_serial, gpu_page, *device & ~DAddr{0xfff}};
     }
     return device;
 }

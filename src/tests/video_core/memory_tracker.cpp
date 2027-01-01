@@ -819,9 +819,11 @@ TEST_CASE("MemoryTracker: single-word fast paths and tracked write GPU clear", "
     REQUIRE(memory_track->IsRegionGpuModified(c + PAGE * 2, PAGE));
     REQUIRE_FALSE(memory_track->IsRegionGpuModified(c + PAGE * 3, PAGE));
 
-    // Re-marking an already GPU-modified single-word range must not bump GpuDirtySerial.
+    // Re-marking an already GPU-modified single-word range still advances GpuDirtySerial so
+    // handle snapshots taken over a GPU-dirty page invalidate on subsequent GPU writes.
     memory_track->MarkRegionAsGpuModified(c + PAGE, PAGE * 2);
-    REQUIRE(memory_track->GpuDirtySerial() == serial_after_first);
+    const u64 serial_after_second = memory_track->GpuDirtySerial();
+    REQUIRE(serial_after_second == serial_after_first + 1);
 
     // Tracked engine write clears Type::GPU on the overwritten pages without untracking them.
     const size_t update_calls = rasterizer.UpdateCalls();
@@ -832,7 +834,7 @@ TEST_CASE("MemoryTracker: single-word fast paths and tracked write GPU clear", "
     REQUIRE_FALSE(memory_track->IsRegionTrackedClean(c + PAGE, PAGE));
     REQUIRE_FALSE(memory_track->IsRegionGpuModified(c + PAGE, PAGE));
     REQUIRE(memory_track->IsRegionGpuModified(c + PAGE * 2, PAGE));
-    REQUIRE(memory_track->GpuDirtySerial() == serial_after_first + 1);
+    REQUIRE(memory_track->GpuDirtySerial() == serial_after_second + 1);
 
     // Cross-word boundary still behaves identically.
     REQUIRE(memory_track->IsRegionTrackedClean(c + WORD - PAGE, PAGE * 2));

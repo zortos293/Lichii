@@ -138,6 +138,7 @@ TEST_CASE("JIT: FRINTA edge cases preserve IEEE-754 bits and FPSR", "[jit][round
     constexpr u32 FpcrDN = 1u << 25;
     constexpr u32 FpcrFZ = 1u << 24;
     constexpr u32 Ioc = 0x01;
+    constexpr u32 Idc = 0x80;
 
     for (const u32 rmode : {0u, FpcrRoundUp, FpcrRoundDown, 0x00C0'0000u}) {
         // Single-precision edge cases: +/-0, +/-0.49999997, +/-0.5, +/-1.5, +/-(2^23-0.5), +/-2^23, +/-FLT_MAX, +/-Inf, subnormals.
@@ -208,8 +209,16 @@ TEST_CASE("JIT: FRINTA edge cases preserve IEEE-754 bits and FPSR", "[jit][round
     CHECK(Run(FrintaD, 0x7FF0'1234'5678'9ABCu, FpcrDN).value == 0x7FF8'0000'0000'0000ull);
     CHECK((Run(FrintaD, 0x7FF0'1234'5678'9ABCu, FpcrDN).fpsr & Ioc) == Ioc);
 
-    CHECK(Run(FrintaS, 0x8000'0001u, FpcrFZ).value == 0x8000'0000u);
-    CHECK(Run(FrintaD, 0x8000'0000'0000'0001ull, FpcrFZ).value == 0x8000'0000'0000'0000ull);
+    {
+        const Rounded r = Run(FrintaS, 0x8000'0001u, FpcrFZ);
+        CHECK(r.value == 0x8000'0000u);
+        CHECK((r.fpsr & Idc) == Idc);
+    }
+    {
+        const Rounded r = Run(FrintaD, 0x8000'0000'0000'0001ull, FpcrFZ);
+        CHECK(r.value == 0x8000'0000'0000'0000ull);
+        CHECK((r.fpsr & Idc) == Idc);
+    }
 }
 
 TEST_CASE("JIT: Vector FRINTA 4S and 2D match IEEE-754 bits and FPSR", "[jit][round_int]") {
@@ -218,6 +227,7 @@ TEST_CASE("JIT: Vector FRINTA 4S and 2D match IEEE-754 bits and FPSR", "[jit][ro
     constexpr u32 FpcrDN = 1u << 25;
     constexpr u32 FpcrFZ = 1u << 24;
     constexpr u32 Ioc = 0x01;
+    constexpr u32 Idc = 0x80;
 
     const auto run_vec = [](u32 instruction, A64::Vector input, u32 fpcr) {
         RoundEnv env;
@@ -295,7 +305,7 @@ TEST_CASE("JIT: Vector FRINTA 4S and 2D match IEEE-754 bits and FPSR", "[jit][ro
             Frinta4S, pack4s(0x7FC1'2345u, 0x7F81'2345u, 0x3F00'0000u, 0x8000'0001u),
             FpcrDN | FpcrFZ);
         CHECK(out == pack4s(0x7FC0'0000u, 0x7FC0'0000u, 0x3F80'0000u, 0x8000'0000u));
-        CHECK((fpsr & Ioc) == Ioc);
+        CHECK((fpsr & (Ioc | Idc)) == (Ioc | Idc));
     }
     {
         const auto [out, fpsr] =
@@ -307,7 +317,7 @@ TEST_CASE("JIT: Vector FRINTA 4S and 2D match IEEE-754 bits and FPSR", "[jit][ro
         const auto [out, fpsr] =
             run_vec(Frinta2D, {0x7FF8'1234'5678'9ABCu, 0x8000'0000'0000'0001ull}, FpcrDN | FpcrFZ);
         CHECK(out == A64::Vector{0x7FF8'0000'0000'0000ull, 0x8000'0000'0000'0000ull});
-        CHECK((fpsr & Ioc) == 0);
+        CHECK((fpsr & (Ioc | Idc)) == Idc);
     }
 }
 

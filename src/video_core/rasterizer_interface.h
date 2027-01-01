@@ -269,12 +269,6 @@ public:
         InnerInvalidation(sequences);
     }
 
-    /// Whether every page of [addr, addr + size) is tracked by the shader cache's page filter
-    /// (so any invalidation reaching those pages notifies the shader cache).
-    [[nodiscard]] virtual bool IsShaderRangeTracked(DAddr addr, u64 size) const {
-        return false;
-    }
-
     /// Notify rasterizer that any caches of the specified region are desync with guest
     virtual void OnCacheInvalidation(PAddr addr, u64 size) = 0;
 
@@ -378,6 +372,12 @@ public:
     /// State of the Ocarina of Time anti-aliasing network bypass (oot_network.h), or null when
     /// this backend cannot bypass it or NVIDIA DLSS replaces the same output pass.
     [[nodiscard]] virtual VideoCommon::OotNetwork::BypassState* OotNetworkBypass() {
+        return nullptr;
+    }
+
+    /// Thread-safe subset of OotNetworkBypass() callable from GPUBack without touching render-owned
+    /// frame counters: returns null whenever temporal upscaling may run so GPURender decides.
+    [[nodiscard]] virtual VideoCommon::OotNetwork::BypassState* OotNetworkBypassBack() {
         return nullptr;
     }
 

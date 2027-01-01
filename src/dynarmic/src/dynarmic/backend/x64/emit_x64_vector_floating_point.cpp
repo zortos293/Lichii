@@ -2032,7 +2032,8 @@ void EmitFPVectorRoundInt(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     const bool exact = inst->GetArg(2).GetU1();
 
     if constexpr (fsize != 16) {
-        if (code.HasHostFeature(HostFeature::SSE41) && !exact) {
+        if (code.HasHostFeature(HostFeature::SSE41) && !exact &&
+            (rounding != FP::RoundingMode::ToNearest_TieAwayFromZero || !ctx.FPCR().FZ())) {
             if (rounding != FP::RoundingMode::ToNearest_TieAwayFromZero) {
                 const auto round_imm = ConvertRoundingModeToX64Immediate(rounding);
                 EmitTwoOpVectorOperation<fsize, DefaultIndexer, 3>(code, ctx, inst, [&](const Xbyak::Xmm& result, const Xbyak::Xmm& xmm_a) {

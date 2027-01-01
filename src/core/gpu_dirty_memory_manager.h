@@ -58,7 +58,7 @@ public:
             pending.insert(pending.end(), front_buffer.begin(), front_buffer.end());
             for (const auto& slot : current) {
                 const TransformAddress t = slot.load(std::memory_order_seq_cst);
-                if (IsValid(t.address)) {
+                if (IsPopulated(t)) {
                     pending.push_back(t);
                 }
             }
@@ -78,12 +78,12 @@ public:
             std::scoped_lock lk(guard);
             front_buffer.swap(back_buffer);
             for (auto& slot : current) {
-                if (!IsValid(slot.load(std::memory_order_acquire).address)) {
+                if (!IsPopulated(slot.load(std::memory_order_acquire))) {
                     continue;
                 }
                 const TransformAddress t =
                     slot.exchange(default_transform, std::memory_order_acq_rel);
-                if (IsValid(t.address)) {
+                if (IsPopulated(t)) {
                     front_buffer.emplace_back(t);
                 }
             }
@@ -116,7 +116,7 @@ public:
     bool Overlaps(PAddr address, size_t size) {
         const PAddr end = address + size;
         const auto overlaps = [&](TransformAddress t) {
-            if (!IsValid(t.address)) {
+            if (!IsPopulated(t)) {
                 return false;
             }
             const PAddr begin = static_cast<PAddr>(t.address) << page_bits;
@@ -164,7 +164,7 @@ private:
     void EvictAndStore(std::atomic<TransformAddress>& slot, TransformAddress t) {
         std::scoped_lock lk(guard);
         const TransformAddress prev = slot.exchange(t, std::memory_order_seq_cst);
-        if (IsValid(prev.address)) {
+        if (IsPopulated(prev)) {
             back_buffer.emplace_back(prev);
         }
         CountCollect();
@@ -188,7 +188,7 @@ private:
                 }
                 continue;
             }
-            if (IsValid(original.address)) {
+            if (IsPopulated(original)) {
                 EvictAndStore(slot, t);
                 return;
             }
@@ -232,8 +232,8 @@ private:
     constexpr static size_t align_mask = align_size - 1;
     constexpr static TransformAddress default_transform = {.address = ~0U, .mask = 0U};
 
-    bool IsValid(PAddr address) {
-        return address < (1ULL << 39);
+    static constexpr bool IsPopulated(TransformAddress t) noexcept {
+        return t.address != default_transform.address && t.mask != 0;
     }
 
     template <typename T>

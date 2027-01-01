@@ -1714,9 +1714,9 @@ private:
     [[nodiscard]] static u64 SetTarget(const WriteSet& set, u64 granule);
     void NoteDeviceWriteAt(DAddr address, u64 size, u64 position);
     void NoteCoarseDeviceWriteAt(DAddr address, u64 size, u64 position);
-    /// Front-only single-page GPU->device TLB (64 entries, keyed by MemoryManager + RemapSerial).
+    /// Front-only single-page GPU->device TLB (64 entries, keyed by MemoryManager ID + RemapSerial).
     struct FrontPageTlbEntry {
-        const Tegra::MemoryManager* memory{};
+        size_t memory_id{~size_t{0}};
         u64 remap_serial{};
         GPUVAddr gpu_page{~GPUVAddr{0}};
         DAddr device_page{};
