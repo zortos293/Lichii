@@ -782,6 +782,18 @@ struct Values {
     SwitchableSetting<bool> hyrule_30fps{linkage, false, "hyrule_30fps", Category::RendererAdvanced,
                                          Specialization::Default, true, true};
 
+    // Fire Emblem: Fortune's Weave: write 60 into the game's target frame rate so gameplay runs
+    // at 60 fps with its normal speed, dropping to 30 while 60 can't be held
+    // (core/hle/service/nx2_gsv.h).
+    SwitchableSetting<bool> fe_60fps{linkage, false, "fe_60fps", Category::RendererAdvanced,
+                                     Specialization::Default, true, true};
+    // Fire Emblem: Fortune's Weave: pace frames between 30 and 120 fps. Below 30 fps the
+    // game slows down (core/hle/service/nx2_fe_dynamic.h). Raises the Switch 2 vsync rate
+    // to the effective top rate when needed. Takes precedence over fe_60fps.
+    SwitchableSetting<bool> fe_dynamic_fps{linkage, false, "fe_dynamic_fps",
+                                           Category::RendererAdvanced, Specialization::Default,
+                                           true, false};
+
     SwitchableSetting<bool> use_reactive_flushing{linkage,
 #ifdef __ANDROID__
                                                   false,
