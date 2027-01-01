@@ -731,7 +731,7 @@ private:
                 for (const auto& [gpu_address, range_size] : leftovers) {
                     // Only what still reached this memory: a later map of the range is kept.
                     if (const auto backing = OwnBackingOf(gpu_address, range_size)) {
-                        registry.MapAt(gpu_address, *backing, range_size);
+                        MapInGpuOnlyRegion(gpu_address, *backing, range_size);
                     }
                     // The first 32, then every 1000th.
                     if (++m_destroy_leftovers <= 32 || m_destroy_leftovers % 1000 == 0) {
@@ -1198,7 +1198,21 @@ private:
     // blocks read as zero and nothing draws.
     bool KeepsConstantsInGpuOnlyRegions() const {
         const auto* const process = system.ApplicationProcess();
-        return process != nullptr && process->GetProgramId() == 0x0400D1D02399A000ULL;
+        return process != nullptr &&
+               (process->GetProgramId() == 0x0400D1D02399A000ULL ||
+                // Street Fighter 6: with its regions backed as they are written, its bloom
+                // threshold reads zero in some runs, and matches turn black.
+                process->GetProgramId() == StreetFighter6ProgramId);
+    }
+
+    static constexpr u64 StreetFighter6ProgramId = 0x040078001CCF6000ULL;
+
+    // Street Fighter 6: every 216 map into a GPU-only region is applied, however the region is
+    // backed and whichever other region shows the same memory. Left out, its button icons and
+    // portraits read zero.
+    bool ForcesTileMaps() const {
+        const auto* const process = system.ApplicationProcess();
+        return process != nullptr && process->GetProgramId() == StreetFighter6ProgramId;
     }
 
     // Metroid Prime 4: Beyond NS2 creates its 3D SH irradiance volume pools via 214 without
@@ -1522,7 +1536,6 @@ private:
     //   when it uploads it, which makes the game's pages behind it resident on the host, while
     //   unwritten blocks read as zero for free (title 1: ~1 GB less resident at 150 s).
     void ApplyGpuOnlyRequest(u64 region, const SparseMapRequest& request) {
-        auto& registry = Nvidia::Devices::Nx2GpuMemoryRegistry::Get();
         const u64 gpu_address = request.gpu_address;
         const u64 size = request.size;
         if (request.memory_handle == 0) {
@@ -1532,13 +1545,14 @@ private:
         }
         ++m_tile_maps;
         const bool is_lazy_gpu_only = m_sparse_regions.contains(region);
-        if (is_lazy_gpu_only &&
+        const bool force = ForcesTileMaps();
+        if (is_lazy_gpu_only && !force &&
             (!MapsTilesInGpuOnlyRegions() || request.cacheable == 0 ||
              request.kind != request.fallback_kind || size > Tegra::Nx2SparseTileSize)) {
             ++m_tile_kept;
             return;
         }
-        if (!is_lazy_gpu_only && m_shared_regions.contains(region)) {
+        if (!is_lazy_gpu_only && !force && m_shared_regions.contains(region)) {
             m_shared_memory[{request.memory_handle, request.offset}] = region;
             ++m_tile_kept;
             return;
@@ -1549,7 +1563,7 @@ private:
                         gpu_address, size, request.memory_handle, request.offset);
             return;
         }
-        if (!is_lazy_gpu_only) {
+        if (!is_lazy_gpu_only && !force) {
             if (const auto other =
                     RegionSharing(request.memory_handle, request.offset, size, region)) {
                 ++m_tile_kept;
@@ -1569,7 +1583,7 @@ private:
             }
         }
         DropGpuOnlyTiles(gpu_address, size, false);
-        registry.MapAt(gpu_address, memory->second.address + request.offset, size);
+        MapInGpuOnlyRegion(gpu_address, memory->second.address + request.offset, size);
         m_gpu_only_tiles[gpu_address] = {size, region, request.memory_handle, request.offset};
         if (!is_lazy_gpu_only) {
             m_gpu_only_memory[{request.memory_handle, request.offset}] = {request.offset + size,
@@ -1577,6 +1591,18 @@ private:
             m_gpu_only_tile_max = (std::max)(m_gpu_only_tile_max, size);
         }
         m_gpu_only_tile_bytes += size;
+    }
+
+    // Points a part of a GPU-only region at the game's memory, or back at the region's own. Street
+    // Fighter 6 does both a dozen times a second, at ever new offsets and sizes: kept for as long
+    // as the memory lives, their device ranges filled the 64 GiB SMMU space in about an hour.
+    void MapInGpuOnlyRegion(u64 gpu_address, u64 cpu_address, u64 size) {
+        auto& registry = Nvidia::Devices::Nx2GpuMemoryRegistry::Get();
+        if (ForcesTileMaps()) {
+            registry.MapTile(gpu_address, cpu_address, size);
+        } else {
+            registry.MapAt(gpu_address, cpu_address, size);
+        }
     }
 
     // Another GPU-only region whose tiles hold any of [offset, +size) of the memory, if one does.
@@ -1615,9 +1641,11 @@ private:
     }
 
     // Forgets the game's tiles in [gpu_address, +size) of GPU-only regions; with `restore` (an
-    // unmap) those ranges show the region's own memory again, or nothing where it has none.
+    // unmap) those ranges show the region's own memory again, or nothing where it has none. What
+    // a tile has outside the range stays mapped, as a tile of its own.
     void DropGpuOnlyTiles(u64 gpu_address, u64 size, bool restore) {
         auto& registry = Nvidia::Devices::Nx2GpuMemoryRegistry::Get();
+        const u64 gpu_end = gpu_address + size;
         auto it = m_gpu_only_tiles.upper_bound(gpu_address);
         if (it != m_gpu_only_tiles.begin()) {
             const auto previous = std::prev(it);
@@ -1625,24 +1653,43 @@ private:
                 it = previous;
             }
         }
-        while (it != m_gpu_only_tiles.end() && it->first < gpu_address + size) {
-            const auto& [tile_address, tile] = *it;
+        while (it != m_gpu_only_tiles.end() && it->first < gpu_end) {
+            const auto [tile_address, tile] = *it;
+            const u64 tile_end = tile_address + tile.size;
+            const u64 begin = (std::max)(tile_address, gpu_address);
+            const u64 end = (std::min)(tile_end, gpu_end);
             if (restore) {
-                if (const auto backing = OwnBackingOf(tile_address, tile.size)) {
-                    registry.MapAt(tile_address, *backing, tile.size);
+                if (const auto backing = OwnBackingOf(begin, end - begin)) {
+                    MapInGpuOnlyRegion(begin, *backing, end - begin);
                 } else {
-                    registry.Unmap(tile_address, tile.size);
+                    registry.Unmap(begin, end - begin);
                 }
             }
-            if (const auto owner = m_gpu_only_memory.find({tile.memory_handle, tile.offset});
-                owner != m_gpu_only_memory.end() && owner->second.second == tile.region) {
+            const auto owner = m_gpu_only_memory.find({tile.memory_handle, tile.offset});
+            const bool owned =
+                owner != m_gpu_only_memory.end() && owner->second.second == tile.region;
+            if (owned) {
                 if (m_shared_regions.contains(tile.region)) {
                     m_shared_memory[owner->first] = tile.region;
                 }
                 m_gpu_only_memory.erase(owner);
             }
-            m_gpu_only_tile_bytes -= tile.size;
+            m_gpu_only_tile_bytes -= end - begin;
             it = m_gpu_only_tiles.erase(it);
+            const auto keep = [&](u64 part, u64 part_end) {
+                if (part == part_end) {
+                    return;
+                }
+                const u64 offset = tile.offset + (part - tile_address);
+                m_gpu_only_tiles[part] = {part_end - part, tile.region, tile.memory_handle, offset};
+                if (owned) {
+                    // Another tile of the region can show the same memory, and more of it.
+                    auto& memory = m_gpu_only_memory[{tile.memory_handle, offset}];
+                    memory = {(std::max)(memory.first, offset + (part_end - part)), tile.region};
+                }
+            };
+            keep(tile_address, begin);
+            keep(end, tile_end);
         }
     }
 
@@ -4013,6 +4060,7 @@ private:
             m_clock.Reset();
             m_stream_start.reset();
             m_last_decoded_pts.reset();
+            m_ready->fed.store(false, std::memory_order_relaxed);
         }
         if (!m_worker.joinable()) {
             m_worker = std::thread{[this] { DecodeLoop(); }};
@@ -4025,7 +4073,8 @@ private:
         if (m_event == nullptr) {
             m_event = m_context.CreateEvent(fmt::format("{}:Ready", GetServiceName()));
             // The client attaches it auto-clearing, so one signal is consumed by the first wait:
-            // while the input queue has room, re-signal every 4 ms; a spurious wake only makes it
+            // while the input queue has room, re-signal every 4 ms (every 16 ms until the client
+            // first submits input, see Nx2VideoReadyState::Tick); a spurious wake only makes it
             // check again.
             {
                 std::scoped_lock lk{m_ready->mutex};
@@ -4035,7 +4084,7 @@ private:
                 "nx2:vdec ready",
                 [ready = m_ready, &kernel = system.Kernel()](
                     s64, std::chrono::nanoseconds) -> std::optional<std::chrono::nanoseconds> {
-                    ready->Signal(kernel);
+                    ready->Tick(kernel);
                     return std::nullopt;
                 });
             constexpr std::chrono::nanoseconds ReadyInterval{std::chrono::milliseconds{4}};
@@ -4204,6 +4253,7 @@ private:
             m_stream_ended = false;
             m_end_queued |= end;
             m_ready->room.store(!m_end_queued && m_inputs.HasRoom(), std::memory_order_relaxed);
+            m_ready->fed.store(true, std::memory_order_relaxed);
             if (Nx2VideoTraceEnabled()) {
                 LOG_INFO(Service,
                          "nx2:vdec trace submit syncpoint={} input={} bytes={} pts={} eos={} queued={}",
@@ -4241,6 +4291,7 @@ private:
             m_stream_start.reset();
             m_last_decoded_pts.reset();
             m_ready->room.store(true, std::memory_order_relaxed);
+            m_ready->fed.store(false, std::memory_order_relaxed);
             // Only Stop: Bananza flushes (8) after its movies end and treats every completed
             // fence as a frame to acquire.
             if (ctx.GetCommand() == 207) {

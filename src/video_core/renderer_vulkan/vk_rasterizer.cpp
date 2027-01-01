@@ -94,7 +94,6 @@
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
 #include "video_core/shader_cache.h"
-#include "video_core/shader_handle_program.h"
 #include "video_core/texture_cache/attachmentless_render_area.h"
 #include "video_core/texture_cache/clear_targets.h"
 #include "video_core/texture_cache/texture_cache_base.h"
@@ -1472,6 +1471,8 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
     std::unique_lock buffer_lock{buffer_cache.mutex, std::defer_lock};
     std::unique_lock texture_lock{texture_cache.mutex, std::defer_lock};
     std::lock(buffer_lock, texture_lock);
+    // Before anything of the draw is resolved: it can submit.
+    SyncHandlePages(*pipeline);
     // What the next draw's TakeReusableDraw compares with, read once the caches are locked: a
     // break from here on, this draw's own resolve included, ends the delta chain.
     const u64 draw_serial = FastDraw::Serial();
@@ -2268,6 +2269,14 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
     };
     if (buffer_cache_runtime.Nx2Slots().HasOwed() && constant_buffers_owe()) {
         return lend(Reason::ListOwed);
+    }
+    // The back computes the handles itself: tables the GPU wrote are downloaded in a lend first.
+    const bool handles_stale = pipeline->HasHandlePrograms() && [&] {
+        std::scoped_lock lock{buffer_cache.mutex};
+        return HandlePagesStale(*pipeline);
+    }();
+    if (handles_stale) {
+        return lend(Reason::HandleTables);
     }
     // Ocarina of Time's No Sharpening bypass: the back's next dispatches read the tracked target.
     if (program_id == 0x0400486024DEC000ULL && VideoCommon::OotNetwork::BypassEnabled(program_id)) {
@@ -3744,8 +3753,6 @@ struct RasterizerVulkan::UnlentDispatch {
     std::optional<u32> publish_collision_index;
     boost::container::small_vector<VideoCommon::Nx2UnlentListCopy<VkBuffer>, 4> list_copies;
     ComputeStorageWrites written_storage_buffers;
-    /// BufferCache::TakeStrayWrites
-    boost::container::small_vector<std::pair<DAddr, size_t>, 1> stray_writes;
     std::optional<VideoCommon::Nx2UnlentReadDownload<VkBuffer, StagingBufferRef>> early_download;
     u64 position{};
 
@@ -3934,9 +3941,6 @@ bool RasterizerVulkan::TryUnlendDispatch() {
                     pipeline->ConfigureBack(*kepler_compute, *gpu_memory, buffer_cache,
                                             dispatch.half, UnlendCapture());
                     CollectComputeStorageWrites(dispatch.written_storage_buffers);
-                    buffer_cache.TakeStrayWrites([&dispatch](DAddr device_addr, size_t size) {
-                        dispatch.stray_writes.emplace_back(device_addr, size);
-                    });
                     if (indirect_address) {
                         const auto [buffer, offset] =
                             VideoCommon::ObtainIndirectBuffer(buffer_cache, *indirect_address);
@@ -4000,9 +4004,6 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
     FlushWork(true);
     buffer_cache_runtime.Arena().PlayWriteWait(dispatch.half.commands.TakeWriteWait());
     std::scoped_lock lock{texture_cache.mutex};
-    for (const auto& [device_addr, size] : dispatch.stray_writes) {
-        texture_cache.ForgetBufferContents(device_addr, size);
-    }
     auto& slots = buffer_cache_runtime.Nx2Slots();
     if (dispatch.list_slot && !slots.Held(*dispatch.list_slot)) {
         split.NoteUnlentSlotUnheld();
@@ -4192,9 +4193,6 @@ void RasterizerVulkan::DispatchCompute() {
     }
     ComputeStorageWrites written_storage_buffers;
     CollectComputeStorageWrites(written_storage_buffers);
-    buffer_cache.TakeStrayWrites([this](DAddr device_addr, size_t size) {
-        texture_cache.ForgetBufferContents(device_addr, size);
-    });
     SCOPE_EXIT {
         if (!frame_dump.Capturing()) {
             return;
@@ -5718,6 +5716,25 @@ void RasterizerVulkan::UnmapMemory(DAddr addr, u64 size) {
     pipeline_cache.OnCacheInvalidation(addr, size);
 }
 
+bool RasterizerVulkan::DropMemory(DAddr addr, u64 size, VideoCommon::CacheType which) {
+    RENDER_LEND_RESULT(DropMemory(addr, size, which))
+    if (which == VideoCommon::CacheType::All) {
+        {
+            std::scoped_lock lock{texture_cache.mutex};
+            if (texture_cache.HoldsContentsIn(addr, size)) {
+                return false;
+            }
+        }
+        UnmapMemory(addr, size);
+    }
+    std::scoped_lock lock{buffer_cache.mutex};
+    if (which != VideoCommon::CacheType::All) {
+        buffer_cache.WriteMemory(addr, size, false);
+    }
+    buffer_cache.ForgetRange(addr, size);
+    return true;
+}
+
 void RasterizerVulkan::ModifyGPUMemory(size_t as_id, GPUVAddr addr, u64 size) {
     RENDER_LEND(ModifyGPUMemory(as_id, addr, size))
     texture_cache.UnmapGPUMemory(gpu, as_id, addr, size);
@@ -6757,11 +6774,142 @@ void RasterizerVulkan::OnBackFrameBoundary() {
     oot_back_actor_captured = false;
 }
 
+bool RasterizerVulkan::HandlePagesStale(const GraphicsPipeline& pipeline) {
+    if (handle_pages.empty() || gpu_memory == nullptr ||
+        handle_syncs_in_frame >= MaxHandleSyncsPerFrame ||
+        (buffer_cache.GpuDirtySerial() == handle_pages_clean_serial &&
+         gpu_memory->GetID() == handle_pages_memory_id &&
+         gpu_memory->MapSerial() == handle_pages_map_serial)) {
+        return false;
+    }
+    constexpr u64 page_size = u64{1} << VideoCommon::HandleReadPages::PageBits;
+    for (const Shader::Info& info : pipeline.StageInfos()) {
+        if (info.handle_programs.empty()) {
+            continue;
+        }
+        const auto stage = [](const HandlePage& entry) { return entry.page.stage; };
+        for (const HandlePage& entry : std::ranges::equal_range(handle_pages, &info, {}, stage)) {
+            const auto device_addr = gpu_memory->GpuToCpuAddress(entry.page.address, page_size);
+            if (device_addr && buffer_cache.IsRegionGpuModified(*device_addr, page_size)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::vector<std::pair<DAddr, u64>> RasterizerVulkan::StaleHandleRanges(u64 first_frame) {
+    constexpr u64 page_size = u64{1} << VideoCommon::HandleReadPages::PageBits;
+    std::vector<DAddr> pages;
+    for (const HandlePage& entry : handle_pages) {
+        if (entry.last_frame < first_frame) {
+            continue;
+        }
+        if (const auto address = gpu_memory->GpuToCpuAddress(entry.page.address, page_size)) {
+            pages.push_back(*address);
+        }
+    }
+    std::ranges::sort(pages);
+    const auto repeated = std::ranges::unique(pages);
+    pages.erase(repeated.begin(), repeated.end());
+    std::vector<std::pair<DAddr, u64>> ranges;
+    for (const DAddr address : pages) {
+        if (!buffer_cache.IsRegionGpuModified(address, page_size)) {
+            continue;
+        }
+        if (!ranges.empty() && ranges.back().first + ranges.back().second == address) {
+            ranges.back().second += page_size;
+        } else {
+            ranges.emplace_back(address, page_size);
+        }
+    }
+    return ranges;
+}
+
+void RasterizerVulkan::SyncHandlePages(const GraphicsPipeline& pipeline) {
+    if (!HandlePagesStale(pipeline)) {
+        return;
+    }
+    const auto begin = std::chrono::steady_clock::now();
+    // Before the pages are translated: one mapped elsewhere meanwhile is looked at again.
+    handle_pages_memory_id = gpu_memory->GetID();
+    handle_pages_map_serial = gpu_memory->MapSerial();
+    // Together: each download on its own waits for the host GPU to go idle.
+    buffer_cache.DownloadMemory(StaleHandleRanges(0));
+    // Not looked at again before the GPU writes more or the guest maps memory, even if part of them
+    // had nothing to download.
+    handle_pages_clean_serial = buffer_cache.GpuDirtySerial();
+    handle_sync_us += static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                           std::chrono::steady_clock::now() - begin)
+                                           .count());
+    ++handle_syncs;
+    if (++handle_syncs_in_frame == MaxHandleSyncsPerFrame) {
+        ++handle_capped_frames;
+    }
+}
+
+void RasterizerVulkan::UpdateHandlePages() {
+    const std::vector<VideoCommon::HandleReadPages::Page> pages =
+        VideoCommon::HandleReadPages::Take();
+    std::vector<std::pair<DAddr, u64>> ranges;
+    {
+        std::scoped_lock lock{buffer_cache.mutex};
+        handle_syncs_in_frame = 0;
+        if ((pages.empty() && handle_pages.empty()) || gpu_memory == nullptr) {
+            return;
+        }
+        // Tables can alternate between frames, and cached handles aren't read again.
+        constexpr u64 kept_frames = 60;
+        ++handle_page_frame;
+        std::vector<HandlePage> merged;
+        merged.reserve(handle_pages.size() + pages.size());
+        auto old = handle_pages.begin();
+        for (const auto& page : pages) {
+            for (; old != handle_pages.end() && old->page < page; ++old) {
+                merged.push_back(*old);
+            }
+            if (old != handle_pages.end() && old->page == page) {
+                ++old;
+            }
+            merged.push_back({page, handle_page_frame});
+        }
+        merged.insert(merged.end(), old, handle_pages.end());
+        std::erase_if(merged, [this](const HandlePage& entry) {
+            return entry.last_frame + kept_frames < handle_page_frame;
+        });
+        handle_pages = std::move(merged);
+        handle_pages_clean_serial = 0;
+        ranges = StaleHandleRanges(handle_page_frame);
+        ++handle_sync_frames;
+        handle_frame_downloads += ranges.empty() ? 0 : 1;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - handle_last_log >= std::chrono::seconds{10}) {
+            handle_last_log = now;
+            LOG_DEBUG(HW_GPU,
+                      "Handle tables: {} pages kept; over {} frames {} refreshes before draws, {} "
+                      "us each, {} at the end of a frame, {} frames at the limit",
+                      handle_pages.size(), handle_sync_frames, handle_syncs,
+                      handle_sync_us / (std::max<u64>)(handle_syncs, 1), handle_frame_downloads,
+                      handle_capped_frames);
+            handle_syncs = handle_sync_us = handle_sync_frames = 0;
+            handle_frame_downloads = handle_capped_frames = 0;
+        }
+    }
+    if (ranges.empty()) {
+        return;
+    }
+    VideoCommon::GpuSplit::Get().LendRender([this, &ranges] {
+        std::scoped_lock lock{buffer_cache.mutex};
+        buffer_cache.DownloadMemory(ranges);
+    });
+}
+
 void RasterizerVulkan::TickFrameBackFull() {
     OnBackFrameBoundary();
     VideoCommon::GpuSplit::CheckParked(VideoCommon::GpuSplit::Unparked::FrameTick);
     buffer_cache_runtime.Nx2Slots().LandDone(
         std::bind_front(&RasterizerVulkan::Nx2LandOwedWord, this));
+    UpdateHandlePages();
     if (VideoCore::Nx2Debug::HasRequests()) {
         if (auto capture = VideoCore::Nx2Debug::TakeCapture()) {
             frame_dump.Arm(std::move(*capture));
@@ -6805,6 +6953,7 @@ void RasterizerVulkan::TickFrameBackLight() {
     OnBackFrameBoundary();
     buffer_cache_runtime.Nx2Slots().LandDone(
         std::bind_front(&RasterizerVulkan::Nx2LandOwedWord, this));
+    UpdateHandlePages();
     bool need_full = VideoCore::Nx2Debug::HasRequests();
     if (!need_full) {
         std::scoped_lock lock{buffer_cache.mutex};
@@ -7256,12 +7405,6 @@ AccelerateDMA::AccelerateDMA(BufferCache& buffer_cache_, TextureCache& texture_c
                              Scheduler& scheduler_)
     : buffer_cache{buffer_cache_}, texture_cache{texture_cache_}, scheduler{scheduler_} {}
 
-void AccelerateDMA::ApplyStrayWrites() {
-    buffer_cache.TakeStrayWrites([this](DAddr device_addr, size_t size) {
-        texture_cache.ForgetBufferContents(device_addr, size);
-    });
-}
-
 bool AccelerateDMA::BufferClear(GPUVAddr src_address, u64 amount, u32 value) {
     RENDER_LEND_RESULT(BufferClear(src_address, amount, value))
     // The host fills whole words only, and a buffer's size is a 32-bit count of bytes
@@ -7276,7 +7419,6 @@ bool AccelerateDMA::BufferClear(GPUVAddr src_address, u64 amount, u32 value) {
         }
         buffer_cache.Nx2CollectListCopies(false);
     }
-    ApplyStrayWrites();
     // The buffers have the words now, or take them from the caller's guest write.
     texture_cache.NoteBufferReplaced(src_address, amount * sizeof(u32));
     return fills;
@@ -7310,7 +7452,6 @@ bool AccelerateDMA::BufferCopy(GPUVAddr src_address, GPUVAddr dest_address, u64 
     // (pitch linear data textures such as Kirby Air Riders' vertex lighting) would keep their old
     // contents, and stale pages would skip the upload of images made there later.
     if (copied) {
-        ApplyStrayWrites();
         texture_cache.WriteDmaCopy(src_address, dest_address, amount, gpu_written);
     }
     return copied;
@@ -7319,17 +7460,23 @@ bool AccelerateDMA::BufferCopy(GPUVAddr src_address, GPUVAddr dest_address, u64 
 template <bool IS_IMAGE_UPLOAD>
 bool AccelerateDMA::DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
                                        const Tegra::DMA::BufferOperand& buffer_operand,
-                                       const Tegra::DMA::ImageOperand& image_operand) {
-    RENDER_LEND_RESULT(DmaBufferImageCopy<IS_IMAGE_UPLOAD>(copy_info, buffer_operand, image_operand))
+                                       const Tegra::DMA::ImageOperand& image_operand,
+                                       Common::ScratchBuffer<u8>* lines) {
+    RENDER_LEND_RESULT(
+        DmaBufferImageCopy<IS_IMAGE_UPLOAD>(copy_info, buffer_operand, image_operand, lines))
     std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
     const auto image_id =
         texture_cache.DmaImageId(image_operand, copy_info, buffer_operand, IS_IMAGE_UPLOAD);
     if (image_id == VideoCommon::NULL_IMAGE_ID) {
         return false;
     }
-    const u64 size = u64{buffer_operand.pitch} * buffer_operand.height;
+    u64 size = u64{buffer_operand.pitch} * buffer_operand.height;
     if (size == 0 || size > (std::numeric_limits<u32>::max)()) {
         return false;
+    }
+    if constexpr (!IS_IMAGE_UPLOAD) {
+        // To the end of the last row: other memory can follow it.
+        size -= buffer_operand.pitch - u64{image_operand.bytes_per_pixel} * copy_info.length_x;
     }
     const u32 buffer_size = static_cast<u32>(size);
     const auto prepare_image = [&] {
@@ -7354,13 +7501,28 @@ bool AccelerateDMA::DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
                 buffer_operand.address % 4 != 0 || image->OutOfMemory() ||
                 level >= image->HostMipLevels() ||
                 copy.image_extent.height > copy.buffer_image_height ||
-                u64{copy.buffer_row_length} * copy.image_extent.height * 4 > size ||
+                (u64{copy.buffer_row_length} * (copy.image_extent.height - 1) +
+                 copy.image_extent.width) * 4 > size ||
                 u64{static_cast<u32>(copy.image_offset.x)} + copy.image_extent.width >
                     (std::max)(image->info.size.width >> level, 1U) ||
                 u64{static_cast<u32>(copy.image_offset.y)} + copy.image_extent.height >
                     (std::max)(image->info.size.height >> level, 1U)) {
                 return false;
             }
+        }
+    }
+    std::optional<bool> stencil_low_override;
+    if (image_operand.remap == Tegra::DMA::RemapKind::RotateRight1) {
+        stencil_low_override = true;
+    } else if (image_operand.remap == Tegra::DMA::RemapKind::RotateLeft1) {
+        stencil_low_override = false;
+    }
+    if constexpr (!IS_IMAGE_UPLOAD) {
+        if (lines != nullptr) {
+            const auto& [image, copy] = download;
+            texture_cache.ReadImage(*image, std::span{&copy, 1}, buffer_size, stencil_low_override,
+                                    *lines);
+            return true;
         }
     }
     static constexpr auto sync_info = VideoCommon::ObtainBufferSynchronize::FullSynchronize;
@@ -7400,12 +7562,6 @@ bool AccelerateDMA::DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
         if (offset % BytesPerBlock(image->info.format)) {
             return false;
         }
-        std::optional<bool> stencil_low_override;
-        if (image_operand.remap == Tegra::DMA::RemapKind::RotateRight1) {
-            stencil_low_override = true;
-        } else if (image_operand.remap == Tegra::DMA::RemapKind::RotateLeft1) {
-            stencil_low_override = false;
-        }
         texture_cache.DownloadImageIntoBuffer(image, buffer->Handle(), offset, copy_span,
                                               buffer_operand.address, buffer_size,
                                               stencil_low_override);
@@ -7419,10 +7575,28 @@ bool AccelerateDMA::ImageToBuffer(const Tegra::DMA::ImageCopy& copy_info,
     return DmaBufferImageCopy<false>(copy_info, buffer_operand, image_operand);
 }
 
+bool AccelerateDMA::ImageToMemory(const Tegra::DMA::ImageCopy& copy_info,
+                                  const Tegra::DMA::ImageOperand& image_operand,
+                                  const Tegra::DMA::BufferOperand& buffer_operand,
+                                  Common::ScratchBuffer<u8>& lines) {
+    return DmaBufferImageCopy<false>(copy_info, buffer_operand, image_operand, &lines);
+}
+
 bool AccelerateDMA::BufferToImage(const Tegra::DMA::ImageCopy& copy_info,
                                   const Tegra::DMA::BufferOperand& buffer_operand,
                                   const Tegra::DMA::ImageOperand& image_operand) {
     return DmaBufferImageCopy<true>(copy_info, buffer_operand, image_operand);
+}
+
+bool AccelerateDMA::ImageToImage(const Tegra::DMA::ImageCopy& copy_info,
+                                 const Tegra::DMA::ImageOperand& src,
+                                 const Tegra::DMA::ImageOperand& dst) {
+    RENDER_LEND_RESULT(ImageToImage(copy_info, src, dst))
+    std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+    return texture_cache.DmaCopyImage(
+        copy_info, src, dst,
+        [this](DAddr addr, size_t size) { return buffer_cache.IsRegionGpuModified(addr, size); },
+        [this](DAddr addr, size_t size) { buffer_cache.WriteMemory(addr, size, true, true); });
 }
 
 bool AccelerateDMA::UsesMaxwellGobLayout(GPUVAddr address, size_t size) {

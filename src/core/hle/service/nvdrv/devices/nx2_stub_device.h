@@ -10,7 +10,9 @@
 #include <deque>
 #include <functional>
 #include <iterator>
+#include <list>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -18,8 +20,10 @@
 #include <utility>
 #include <vector>
 
+#include "common/alignment.h"
 #include "common/logging.h"
 #include "core/hle/service/nvdrv/devices/nvdevice.h"
+#include "video_core/cache_types.h"
 
 namespace Service::Nvidia::Devices {
 
@@ -42,17 +46,311 @@ constexpr bool Nx2RangeInside(u64 start, u64 size, u64 span_start, u64 span_size
            size <= span_size - (start - span_start);
 }
 
+/// The device range (keyed by CPU start and size) that holds [cpu_address, +size), or end().
 template <typename Ranges>
-std::optional<u64> Nx2ImageAliasAddress(const Ranges& ranges, u64 cpu_address, u64 size) {
+auto Nx2ImageAliasParent(const Ranges& ranges, u64 cpu_address, u64 size) {
     auto it = ranges.upper_bound({cpu_address, ~u64{0}});
     while (it != ranges.begin()) {
         --it;
         const auto [base, length] = it->first;
         if (Nx2RangeInside(cpu_address, size, base, length)) {
-            return it->second.address + (cpu_address - base);
+            return it;
         }
     }
-    return std::nullopt;
+    return ranges.end();
+}
+
+/// What a GPU mapping of process memory is for; decides how its device range is made.
+enum class Nx2MapKind : u8 {
+    Memory,     ///< Its device range stays until the memory is destroyed
+    ImageAlias, ///< A native image inside memory that has a device range: uses that one
+    Tile,       ///< Changes often (216): its device range can go once no GPU mapping reaches it
+};
+
+/// Which tile device ranges (Nx2MapKind::Tile) the GPU mappings of one address space reach.
+class Nx2TileUses {
+public:
+    using Key = std::pair<u64, u64>; ///< CPU address and size, as the device ranges are keyed
+
+    /// [gpu_address, +size) reaches the range `key` from now on, or with nullopt no tile range.
+    /// Returns the ranges that no GPU mapping reaches any more.
+    std::vector<Key> Set(u64 gpu_address, u64 size, std::optional<Key> key) {
+        const u64 end = gpu_address + size;
+        std::vector<Key> dropped;
+        auto it = spans.upper_bound(gpu_address);
+        if (it != spans.begin() && std::prev(it)->second.end > gpu_address) {
+            --it;
+        }
+        while (it != spans.end() && it->first < end) {
+            const u64 start = it->first;
+            const Span span = it->second;
+            it = spans.erase(it);
+            u32& count = counts[span.key];
+            --count;
+            if (start < gpu_address) {
+                spans.emplace(start, Span{gpu_address, span.key});
+                ++count;
+            }
+            if (span.end > end) {
+                it = spans.emplace(end, Span{span.end, span.key}).first;
+                ++count;
+            }
+            dropped.push_back(span.key);
+        }
+        if (key && size != 0) {
+            spans.emplace(gpu_address, Span{end, *key});
+            ++counts[*key];
+        }
+        std::erase_if(dropped, [this](const Key& range) {
+            const auto count = counts.find(range);
+            if (count == counts.end() || count->second != 0) {
+                return true; // listed already, or still reached
+            }
+            counts.erase(count);
+            return false;
+        });
+        return dropped;
+    }
+
+private:
+    struct Span {
+        u64 end;
+        Key key;
+    };
+    std::map<u64, Span> spans; ///< By GPU address, not overlapping
+    std::map<Key, u32> counts; ///< Spans per range
+};
+
+/// How much of the 64 GiB SMMU space tile ranges that no GPU mapping reaches may keep. Below it
+/// they stay as they are, so a tile mapped again finds its range. Tests lower
+/// g_nx2_idle_tile_limit.
+inline constexpr u64 Nx2IdleTileLimit = 32ULL << 30;
+inline std::atomic<u64> g_nx2_idle_tile_limit{Nx2IdleTileLimit};
+/// Tile ranges given up per GPU mapping change at most. A change adds at most one range.
+inline constexpr size_t Nx2TilesPerReclaim = 4;
+
+/// The device space a mapping of `size` bytes takes.
+constexpr u64 Nx2DeviceSpace(u64 size) {
+    return Common::AlignUp(size, 0x20000);
+}
+
+/// The tile ranges of one address space that no GPU mapping reaches, in the order they became so.
+class Nx2IdleTiles {
+public:
+    using Key = Nx2TileUses::Key;
+
+    void Add(const Key& key) {
+        if (positions.contains(key)) {
+            return;
+        }
+        positions.emplace(key, order.insert(order.end(), key));
+        bytes += Nx2DeviceSpace(key.second);
+    }
+
+    void Remove(const Key& key) {
+        const auto it = positions.find(key);
+        if (it == positions.end()) {
+            return;
+        }
+        order.erase(it->second);
+        positions.erase(it);
+        bytes -= Nx2DeviceSpace(key.second);
+    }
+
+    /// Removes and returns the oldest while they take more than `limit` bytes, at most `count`.
+    std::vector<Key> TakeOldest(u64 limit, size_t count) {
+        std::vector<Key> taken;
+        while (bytes > limit && taken.size() < count) {
+            taken.push_back(order.front());
+            Remove(taken.back());
+        }
+        return taken;
+    }
+
+    bool Contains(const Key& key) const {
+        return positions.contains(key);
+    }
+    u64 Bytes() const {
+        return bytes;
+    }
+    size_t Count() const {
+        return positions.size();
+    }
+
+private:
+    std::list<Key> order;
+    std::map<Key, std::list<Key>::iterator> positions;
+    u64 bytes{};
+};
+
+/// Takes what ran past the end of the device range before out of the device space of a mapping of
+/// `size` bytes: vertex streams leave buffer cache state (zeros that count as current) in the
+/// padding, and in space that is free. On the GPU thread; for a new range before its GMMU map, when
+/// nothing there is worth keeping.
+template <typename Rasterizer>
+void Nx2DropDeviceSpace(Rasterizer& rasterizer, u64 address, u64 size) {
+    rasterizer.DropMemory(address, Nx2DeviceSpace(size), VideoCommon::CacheType::BufferCache);
+}
+
+/// Device ranges on their way back to the SMMU allocator. Queued GPU work shares it, so it can
+/// outlive the address space.
+class Nx2ReclaimedRanges {
+public:
+    struct Range {
+        u64 address; ///< Device address
+        u64 size;
+        u64 cpu_address;
+    };
+
+    /// Keeps a range as it was, still mapped: dropping it would lose contents of images, some of
+    /// them of other memory. It is tried again later, unless its memory is mapped again
+    /// (TakeBack) or released (TakeReleased) first.
+    void Hold(const Range& range) {
+        std::scoped_lock lock{mutex};
+        held.push_back(range);
+        held_bytes += Nx2DeviceSpace(range.size);
+    }
+
+    /// Removes and returns the device address of a held range of [cpu_address, +size), or 0.
+    u64 TakeBack(u64 cpu_address, u64 size) {
+        std::scoped_lock lock{mutex};
+        const auto it = std::ranges::find_if(held, [&](const Range& range) {
+            return range.cpu_address == cpu_address && range.size == size;
+        });
+        if (it == held.end()) {
+            return 0;
+        }
+        const u64 address = it->address;
+        held.erase(it);
+        held_bytes -= Nx2DeviceSpace(size);
+        return address;
+    }
+
+    /// Removes and returns the held ranges of memory inside [cpu_address, +size).
+    std::vector<Range> TakeReleased(u64 cpu_address, u64 size) {
+        std::scoped_lock lock{mutex};
+        std::vector<Range> taken;
+        std::erase_if(held, [&](const Range& range) {
+            if (!Nx2RangeInside(range.cpu_address, range.size, cpu_address, size)) {
+                return false;
+            }
+            taken.push_back(range);
+            held_bytes -= Nx2DeviceSpace(range.size);
+            return true;
+        });
+        return taken;
+    }
+
+    /// Frees an unmapped range with `free` if no cache counts a page of its space any more. Else it
+    /// waits: a count is dropped late for an image write-back that was cancelled, for example, or a
+    /// stream from the range before took one since the drop.
+    template <typename Smmu, typename Free>
+    void Finish(const Range& range, Smmu& smmu, Free&& free) {
+        std::scoped_lock lock{mutex};
+        const u64 space = Nx2DeviceSpace(range.size);
+        if (smmu.IsAnyPageCached(range.address, space)) {
+            waiting.push_back(range);
+            waiting_bytes += space;
+            return;
+        }
+        free(range.address, space);
+        ++freed;
+        freed_bytes += space;
+    }
+
+    /// Removes and returns the ranges that wait, or are held, longest, at most `count`, for another
+    /// try.
+    std::vector<Range> TakeWaiting(size_t count) {
+        return TakeOldest(waiting, waiting_bytes, count);
+    }
+    std::vector<Range> TakeHeld(size_t count) {
+        return TakeOldest(held, held_bytes, count);
+    }
+
+    /// The device space that waiting and held ranges take.
+    u64 Bytes() const {
+        std::scoped_lock lock{mutex};
+        return waiting_bytes + held_bytes;
+    }
+
+    struct Stats {
+        u64 freed;
+        u64 freed_bytes;
+        size_t waiting;
+        u64 waiting_bytes;
+        size_t held;
+        u64 held_bytes;
+    };
+    Stats GetStats() const {
+        std::scoped_lock lock{mutex};
+        return {freed, freed_bytes, waiting.size(), waiting_bytes, held.size(), held_bytes};
+    }
+
+private:
+    std::vector<Range> TakeOldest(std::deque<Range>& ranges, u64& bytes, size_t count) {
+        std::scoped_lock lock{mutex};
+        std::vector<Range> taken;
+        while (!ranges.empty() && taken.size() < count) {
+            taken.push_back(ranges.front());
+            ranges.pop_front();
+            bytes -= Nx2DeviceSpace(taken.back().size);
+        }
+        return taken;
+    }
+
+    mutable std::mutex mutex;
+    std::deque<Range> waiting; ///< Unmapped
+    std::deque<Range> held;    ///< Mapped
+    u64 waiting_bytes{};
+    u64 held_bytes{};
+    u64 freed{};
+    u64 freed_bytes{};
+};
+
+/// Unmaps `ranges` and frees them, along with those that wait, once the reports and downloads
+/// queued until here have run: they know the addresses. It is no proof that the host GPU is done (a
+/// fence with nothing to wait for runs it at once), nor has it to be: host work knows only host
+/// buffers. At a shutdown this never runs, and the SMMU goes with the addresses.
+template <typename Rasterizer, typename Smmu, typename Free>
+void Nx2FreeRanges(std::shared_ptr<Nx2ReclaimedRanges> reclaimed, Rasterizer& rasterizer,
+                   Smmu& smmu, const std::vector<Nx2ReclaimedRanges::Range>& ranges, Free free) {
+    // Only another drop takes away what a stream left in the others since the last one.
+    auto unmapped = reclaimed->TakeWaiting(Nx2TilesPerReclaim);
+    unmapped.insert(unmapped.end(), ranges.begin(), ranges.end());
+    if (unmapped.empty()) {
+        return;
+    }
+    for (const auto& range : unmapped) {
+        Nx2DropDeviceSpace(rasterizer, range.address, range.size);
+    }
+    for (const auto& range : ranges) {
+        // Also drops what a query report still queued would write.
+        smmu.Unmap(range.address, range.size);
+    }
+    rasterizer.SyncOperation(
+        [&smmu, reclaimed = std::move(reclaimed), unmapped = std::move(unmapped), free] {
+            for (const auto& range : unmapped) {
+                reclaimed->Finish(range, smmu, free);
+            }
+        });
+}
+
+/// On the GPU thread, once no GPU mapping reaches the device range: gives it back, and tries those
+/// that are held or wait again.
+template <typename Rasterizer, typename Smmu, typename Free>
+void Nx2ReclaimRange(std::shared_ptr<Nx2ReclaimedRanges> reclaimed, Rasterizer& rasterizer,
+                     Smmu& smmu, const Nx2ReclaimedRanges::Range& range, Free free) {
+    auto ranges = reclaimed->TakeHeld(Nx2TilesPerReclaim);
+    ranges.push_back(range);
+    std::erase_if(ranges, [&](const auto& candidate) {
+        // No flush: the memory lives on, and may hold newer data than the GPU wrote here.
+        if (rasterizer.DropMemory(candidate.address, candidate.size)) {
+            return false;
+        }
+        reclaimed->Hold(candidate);
+        return true;
+    });
+    Nx2FreeRanges(std::move(reclaimed), rasterizer, smmu, ranges, free);
 }
 
 // Erases the device ranges of `ranges` (keyed by CPU start and size) that lie inside
@@ -118,16 +416,15 @@ public:
 
     void MapAt(u32 handle, u64 offset, u64 gpu_address, u64 cpu_address, u64 size,
                bool image_alias = false) {
-        Notification notification;
-        {
-            std::scoped_lock lk{mutex};
-            TrimMappings(gpu_address, size);
-            mappings.push_back({gpu_address, cpu_address, size, handle, offset, image_alias});
-            Collect(notification, image_alias ? &Listeners::alias : &Listeners::map, gpu_address,
-                    cpu_address, size);
-            Seal(notification);
-        }
-        Deliver(std::move(notification));
+        Map({gpu_address, cpu_address, size, handle, offset,
+             image_alias ? Nx2MapKind::ImageAlias : Nx2MapKind::Memory});
+    }
+
+    /// MapAt for a mapping that changes often and at ever new offsets and sizes: once no GPU range
+    /// reaches its device range and many others are unused too, the range is freed, instead of
+    /// staying for as long as the memory lives.
+    void MapTile(u64 gpu_address, u64 cpu_address, u64 size) {
+        Map({gpu_address, cpu_address, size, 0, 0, Nx2MapKind::Tile});
     }
 
     // NormalUnmapGpuMemory4K, or destroying the memory: the GPU range stops reaching it.
@@ -287,7 +584,8 @@ public:
     void AddListener(const void* owner, Listener listener, UnmapListener unmap_listener,
                      ReleaseListener release_listener = {}, SparseListener sparse_listener = {},
                      BackListener back_listener = {}, TileListener tile_listener = {},
-                     Listener alias_listener = {}, std::optional<size_t> asid = {}) {
+                     Listener alias_listener = {}, std::optional<size_t> asid = {},
+                     Listener map_tile_listener = {}) {
         // The replay of existing mappings runs outside `mutex`, like every other listener call:
         // the listener (an address space's Nx2Map) queues blocking GPU-thread work, and the GPU
         // thread's back reaches the registry from BackSparseWrite; under the mutex the replay
@@ -300,11 +598,14 @@ public:
             if (!alias_listener) {
                 alias_listener = listener;
             }
+            if (!map_tile_listener) {
+                map_tile_listener = listener;
+            }
             listeners.insert_or_assign(
                 owner, Listeners{std::move(listener), std::move(unmap_listener),
                                  std::move(release_listener), std::move(sparse_listener),
                                  std::move(back_listener), std::move(tile_listener),
-                                 std::move(alias_listener), asid});
+                                 std::move(alias_listener), std::move(map_tile_listener), asid});
             // Registered before the replay runs, so RemoveListener (which erases under the same
             // mutex and waits for in-flight calls) also protects the new owner during it.
             const auto& registered = listeners.at(owner);
@@ -317,11 +618,11 @@ public:
             }
             if (registered.map) {
                 for (const bool alias : {false, true}) {
-                    const auto& fn = alias ? registered.alias : registered.map;
                     for (const auto& m : mappings) {
-                        if (m.image_alias == alias) {
-                            replay.calls.push_back(
-                                [fn, m] { fn(m.gpu_address, m.cpu_address, m.size); });
+                        if ((m.kind == Nx2MapKind::ImageAlias) == alias) {
+                            replay.calls.push_back([fn = registered.*MapListener(m.kind), m] {
+                                fn(m.gpu_address, m.cpu_address, m.size);
+                            });
                         }
                     }
                 }
@@ -402,6 +703,18 @@ public:
         device_ranges[cpu_address] = {size, device_address};
     }
 
+    /// The device range of [cpu_address, +size) is freed. False if another one was recorded at
+    /// cpu_address since, which stays.
+    bool ForgetDeviceRange(u64 cpu_address, u64 size, u64 device_address) {
+        std::scoped_lock lk{device_mutex};
+        const auto it = device_ranges.find(cpu_address);
+        if (it == device_ranges.end() || it->second != std::pair{size, device_address}) {
+            return false;
+        }
+        device_ranges.erase(it);
+        return true;
+    }
+
     std::optional<u64> DeviceAddressOf(u64 cpu_address) {
         std::scoped_lock lk{device_mutex};
         auto it = device_ranges.upper_bound(cpu_address);
@@ -479,7 +792,7 @@ private:
         u64 size;
         u32 handle;
         u64 offset;
-        bool image_alias;
+        Nx2MapKind kind;
     };
 
     struct Listeners {
@@ -490,8 +803,33 @@ private:
         BackListener back;
         TileListener tile;
         Listener alias;
+        Listener map_tile;
         std::optional<size_t> asid; ///< Of the process it maps for; see CloseProcess
     };
+
+    static constexpr Listener Listeners::* MapListener(Nx2MapKind kind) {
+        switch (kind) {
+        case Nx2MapKind::ImageAlias:
+            return &Listeners::alias;
+        case Nx2MapKind::Tile:
+            return &Listeners::map_tile;
+        default:
+            return &Listeners::map;
+        }
+    }
+
+    void Map(const Mapping& mapping) {
+        Notification notification;
+        {
+            std::scoped_lock lk{mutex};
+            TrimMappings(mapping.gpu_address, mapping.size);
+            mappings.push_back(mapping);
+            Collect(notification, MapListener(mapping.kind), mapping.gpu_address,
+                    mapping.cpu_address, mapping.size);
+            Seal(notification);
+        }
+        Deliver(std::move(notification));
+    }
 
     // The notifications run outside `mutex`: after erasing a listener, waits for any copied call of
     // it (or another) still in flight or waiting for its turn, so the caller can destroy what the
@@ -514,11 +852,11 @@ private:
             }
             if (m.gpu_address < gpu_address) {
                 kept.push_back({m.gpu_address, m.cpu_address, gpu_address - m.gpu_address, m.handle,
-                                m.offset, m.image_alias});
+                                m.offset, m.kind});
             }
             if (m_end > end) {
                 kept.push_back({end, m.cpu_address + (end - m.gpu_address), m_end - end, m.handle,
-                                m.offset + (end - m.gpu_address), m.image_alias});
+                                m.offset + (end - m.gpu_address), m.kind});
             }
         }
         mappings = std::move(kept);

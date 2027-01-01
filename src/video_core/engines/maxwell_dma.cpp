@@ -182,6 +182,9 @@ MaxwellDMA::LaunchWrites MaxwellDMA::WritesOfLaunch(std::span<const u32, Registe
     } else if (launch.semaphore_type == LaunchDMA::SemaphoreType::RELEASE_FOUR_WORD_SEMAPHORE) {
         writes.semaphore = {address(offsetof(Regs, semaphore)), 4 * sizeof(u32)};
     }
+    if (launch.data_transfer_type == LaunchDMA::DataTransferType::NONE) {
+        return writes;
+    }
     const GPUVAddr in = address(offsetof(Regs, offset_in));
     const GPUVAddr out = address(offsetof(Regs, offset_out));
     const s32 pitch_out = static_cast<s32>(word(offsetof(Regs, pitch_out)));
@@ -244,6 +247,9 @@ MaxwellDMA::LaunchWrites MaxwellDMA::WritesOfLaunch(std::span<const u32, Registe
 
 MaxwellDMA::WriteRange MaxwellDMA::SourceOfLaunch() const {
     const LaunchDMA& launch = regs.launch_dma;
+    if (launch.data_transfer_type == LaunchDMA::DataTransferType::NONE) {
+        return {};
+    }
     const GPUVAddr in = regs.offset_in;
     const u64 length = regs.line_length_in;
     const u64 lines = regs.line_count;
@@ -337,6 +343,12 @@ void MaxwellDMA::Launch() {
     // TODO(Subv): Perform more research and implement all features of this engine.
     const LaunchDMA& launch = regs.launch_dma;
     ASSERT(launch.interrupt_type == LaunchDMA::InterruptType::NONE);
+
+    if (launch.data_transfer_type == LaunchDMA::DataTransferType::NONE) {
+        // Only the semaphore: the registers still hold the copy launched before.
+        ReleaseSemaphore();
+        return;
+    }
 
     // Copies through guest memory, or through buffers filled from it.
     if (auto& split = VideoCommon::GpuSplit::Get(); !split.AcquiredReleasesLanded()) {
@@ -518,7 +530,25 @@ void MaxwellDMA::CopyBlockLinearToPitch() {
         copy_info.length_x = regs.line_length_in;
         copy_info.length_y = regs.line_count;
         auto& accelerate = rasterizer->AccessAccelerateDMA();
-        if (accelerate.ImageToBuffer(copy_info, src_operand, dst_operand)) {
+        const u64 row_bytes = u64{bytes_per_pixel} * regs.line_length_in;
+        const u64 span =
+            regs.line_count == 0 ? 0 : u64{dst_operand.pitch} * (regs.line_count - 1) + row_bytes;
+        if (memory_manager.MaxContinuousRange(regs.offset_out, span) == span) {
+            if (accelerate.ImageToBuffer(copy_info, src_operand, dst_operand)) {
+                return;
+            }
+        } else if (accelerate.ImageToMemory(copy_info, src_operand, dst_operand,
+                                            intermediate_buffer)) {
+            // No buffer has the destination as one span. Only the rows are written; what only the
+            // GPU has of the images and buffers around them goes to guest memory before.
+            memory_manager.FlushRegion(regs.offset_out, span);
+            const size_t block =
+                dst_operand.pitch == row_bytes ? intermediate_buffer.size() : row_bytes;
+            for (size_t offset = 0; offset < intermediate_buffer.size();
+                 offset += (std::max<size_t>)(dst_operand.pitch, block)) {
+                memory_manager.WriteBlock(regs.offset_out + offset,
+                                          intermediate_buffer.data() + offset, block);
+            }
             return;
         }
     }
@@ -574,7 +604,9 @@ void MaxwellDMA::CopyBlockLinearToPitch() {
     const bool src_native = NativeTilingAt(src_operand.address, src_size);
     Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead> tmp_read_buffer(
         memory_manager, src_operand.address, src_size, &read_buffer);
-    Tegra::Memory::GpuGuestMemoryScoped<u8, Tegra::Memory::GuestMemoryFlags::UnsafeReadCachedWrite>
+    // The bytes between the lines stay as they are, wherever they are newest. The write tells the
+    // buffers itself: skip_cpu_inner_invalidation would drop a cached one.
+    Tegra::Memory::GpuGuestMemoryScoped<u8, Tegra::Memory::GuestMemoryFlags::SafeReadWrite>
         tmp_write_buffer(memory_manager, LowestLine(regs.offset_out, regs.pitch_out, lines),
                          dst_size, &write_buffer);
     // Lines that go down or overlap are put in order aside.
@@ -766,6 +798,30 @@ void MaxwellDMA::CopyBlockLinearToBlockLinear() {
                                  LinesInSurface(dst, dst_y_offset, regs.line_count));
     if (lines == 0) {
         return;
+    }
+
+    if (!is_remapping && src.depth <= 1 && dst.depth <= 1 && OriginZ(src) == 0 &&
+        OriginZ(dst) == 0) {
+        // Images the host drew are copied there: guest memory would take a download and an upload
+        // of both images whole.
+        const auto operand = [](const DMA::Parameters& params, GPUVAddr address, u32 x, u32 y) {
+            DMA::ImageOperand result{};
+            result.bytes_per_pixel = 1;
+            result.params = params;
+            result.address = address;
+            result.origin_x = x;
+            result.origin_y = y;
+            return result;
+        };
+        const DMA::ImageCopy copy_info{
+            .length_x = x_elements * bytes_per_pixel,
+            .length_y = lines,
+        };
+        if (rasterizer->AccessAccelerateDMA().ImageToImage(
+                copy_info, operand(src, regs.offset_in, regs.src_origin_x, src_y_offset),
+                operand(dst, regs.offset_out, regs.dst_origin_x, dst_y_offset))) {
+            return;
+        }
     }
 
     const u32 pitch = x_elements * bytes_per_pixel;

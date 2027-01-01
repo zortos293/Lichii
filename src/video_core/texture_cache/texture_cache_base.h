@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <limits>
@@ -114,10 +115,11 @@ struct ComputePools {
     bool linked_tsc{};
 };
 
-/// A texture handle word a draw read, and where.
+/// A texture handle a draw read, and where.
 struct TextureHandleRead {
     GPUVAddr address{};
-    u32 raw{};
+    u32 raw{};       ///< The handle: the word at the address with handle_or
+    u32 handle_or{}; ///< What the shader ORs into the word (Shader::TextureDescriptor::handle_or)
 };
 
 /// What a draw's sampled textures were resolved from, kept by the pipeline that drew them. The
@@ -132,11 +134,19 @@ struct SampledTextureMemo {
         const u8* tsc_host{};
         TICEntry tic{};
         TSCEntry tsc{};
-        u32 raw{};        ///< The handle word
+        u32 raw{};        ///< The handle: the word with handle_or
+        u32 handle_or{};  ///< What the shader ORs into the word
         u32 view_index{}; ///< The texture header index the handle gives
         u32 tic_index{};  ///< The clamped TIC table index bound_ids[] holds
         ImageViewId view{};
         SamplerId sampler{};
+
+        /// Whether the word in memory still gives the handle.
+        [[nodiscard]] bool HandleHolds() const {
+            u32 word;
+            std::memcpy(&word, handle_host, sizeof(word));
+            return (word | handle_or) == raw;
+        }
     };
     std::vector<Entry> entries;
     const void* memory{};      ///< The address space the pointers belong to
@@ -635,6 +645,11 @@ public:
 
     std::optional<VideoCore::RasterizerDownloadArea> GetFlushArea(DAddr cpu_addr, u64 size);
 
+    /// Whether UnmapMemory of a region that no GPU mapping reaches could lose more than copies of
+    /// guest memory: an image that reaches in from other memory, contents that only an image or a
+    /// waiting write-back has.
+    [[nodiscard]] bool HoldsContentsIn(DAddr cpu_addr, size_t size);
+
     /// Remove images in a region
     void UnmapMemory(Tegra::GPU& gpu, DAddr cpu_addr, size_t size);
 
@@ -691,9 +706,24 @@ public:
                                      const Tegra::DMA::BufferOperand& buffer_operand,
                                      bool is_upload);
 
+    /// Copies a rectangle of one level from an image the GPU wrote to another image of its format.
+    /// `buffers_wrote(addr, size)` tells whether the buffer cache holds GPU-written bytes,
+    /// `replace_buffers(addr, size)` drops them. Returns false if it copied nothing.
+    [[nodiscard]] bool DmaCopyImage(const Tegra::DMA::ImageCopy& copy_info,
+                                    const Tegra::DMA::ImageOperand& src_operand,
+                                    const Tegra::DMA::ImageOperand& dst_operand,
+                                    const std::function<bool(DAddr, size_t)>& buffers_wrote,
+                                    const std::function<void(DAddr, size_t)>& replace_buffers);
+
     [[nodiscard]] std::pair<Image*, BufferImageCopy> DmaBufferImageCopy(
         const Tegra::DMA::ImageCopy& copy_info, const Tegra::DMA::BufferOperand& buffer_operand,
         const Tegra::DMA::ImageOperand& image_operand, ImageId image_id, bool modifies_image);
+
+    /// Waits for the host GPU and leaves the first `size` bytes of what `copies` copy in `data`, or
+    /// nothing without memory for a helper. Downloads queued before are in guest memory then, so
+    /// that `data` can be written there at once.
+    void ReadImage(Image& image, std::span<const BufferImageCopy> copies, size_t size,
+                   std::optional<bool> stencil_low_override, Common::ScratchBuffer<u8>& data);
 
     void DownloadImageIntoBuffer(Image* image, BufferType buffer, size_t buffer_offset,
                                  std::span<const VideoCommon::BufferImageCopy> copies,
@@ -1326,6 +1356,7 @@ private:
     u32 swizzle_slices_per_batch = 0;
 
     struct BufferDownload {
+        std::weak_ptr<Tegra::MemoryManager> memory; ///< The address space `address` is in
         GPUVAddr address;
         size_t size;
         size_t data_offset{};
@@ -1351,6 +1382,11 @@ private:
     std::vector<AsyncBuffer> uncommitted_async_buffers;
     std::deque<std::vector<AsyncBuffer>> async_buffers;
     std::deque<AsyncBuffer> async_buffers_death_ring;
+
+    /// Writes downloads that the host GPU has made to guest memory, and empties both lists.
+    void LandDownloads(std::vector<PendingDownload>& downloads, std::vector<AsyncBuffer>& buffers);
+    /// Writes what is queued to guest memory before its fence. The host GPU must be idle.
+    void LandQueuedDownloads();
 
     struct LRUItemParams {
         using ObjectType = ImageId;

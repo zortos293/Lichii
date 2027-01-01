@@ -2382,6 +2382,7 @@ void GpuSplit::LogUnlend() const {
         "fast draw",   "feedback",  "inline index", "quads",
         "uint8 index", "mesh",      "not built",    "texture buffers",
         "repack",      "list owes", "gather",       "indirect reset",
+        "handle tables",
     };
     std::string lent;
     u64 total = 0;

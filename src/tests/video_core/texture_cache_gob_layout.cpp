@@ -919,6 +919,10 @@ struct TextureCacheTestAccess {
         cache.uncommitted_downloads.push_back({.is_swizzle = true, .object_id = id});
     }
     template <class C>
+    static void LandQueuedDownloads(C& cache) {
+        cache.LandQueuedDownloads();
+    }
+    template <class C>
     static void QueueUnswizzle(C& cache, ImageId id) {
         cache.QueueAsyncUnswizzle(cache.slot_images[id], id);
     }
@@ -1238,6 +1242,151 @@ TEST_CASE("Partial GMMU remaps preserve GPU-written texture tiles",
     f.memory->Map(base + tile, replacement, tile, Tegra::PTEKind::PITCH, big);
     CHECK(f.runtime.download_bytes == bytes);
     CHECK(f.runtime.finishes == (written ? 1u : 0u));
+}
+
+TEST_CASE("A device range nothing maps isn't dropped with contents only its images have",
+          "[video_core][texture_cache][memory_manager][remapped_view]") {
+    using namespace VideoCommon;
+    constexpr u32 tile = 0x10000;
+    constexpr GPUVAddr base = 0x200000;
+    constexpr DAddr device = 0x10000 + tile;
+    Fixture f{5 * tile};
+    RemapRasterizer rasterizer{*f.cache, f.gpu};
+    f.memory->BindRasterizer(&rasterizer);
+    f.runtime.allow_cpu_uploads = true;
+    f.runtime.allow_finish = true;
+    f.runtime.immediate_downloads = true;
+    f.memory->Map(base, device, 2 * tile, Tegra::PTEKind::PITCH, true);
+    auto& cache = *f.cache;
+    bool retry = false;
+    const auto make = [&](u32 tiles, GPUVAddr address) {
+        auto info = MakeInfo();
+        info.size = {64, tiles * 256, 1};
+        REQUIRE(CalculateGuestSizeInBytes(info) == tiles * tile);
+        const ImageId id = Access::FindOrInsert(cache, info, address, retry);
+        REQUIRE(id);
+        return id;
+    };
+    // Other memory for the first tile, the second one, or both.
+    const auto remap = [&](u32 first, u32 tiles) {
+        f.memory->Map(base + first * tile, device + (2 + first) * tile, tiles * tile,
+                      Tegra::PTEKind::PITCH, true);
+    };
+    const auto write = [&](ImageId id) {
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x5a));
+    };
+    const auto remapped = [&](ImageId id) {
+        return True(Access::Image(cache, id).flags & ImageFlagBits::Remapped);
+    };
+    const auto holds = [&](u32 first, u32 tiles) {
+        std::scoped_lock lock{cache.mutex};
+        return cache.HoldsContentsIn(device + first * tile, tiles * tile);
+    };
+
+    SECTION("Written before the remap only") {
+        const ImageId id = make(1, base);
+        write(id);
+        remap(0, 1);
+        REQUIRE(remapped(id));
+        CHECK_FALSE(holds(0, 1));
+    }
+    SECTION("Written since the remap") {
+        const ImageId id = make(1, base);
+        remap(0, 1);
+        REQUIRE(remapped(id));
+        write(id);
+        CHECK(holds(0, 1));
+        CHECK_FALSE(holds(1, 1));
+        f.memory->Unmap(base, tile);
+        CHECK_FALSE(holds(0, 1));
+    }
+    SECTION("One that reaches in, written since the remap") {
+        const ImageId id = make(2, base);
+        remap(1, 1);
+        REQUIRE(remapped(id));
+        CHECK_FALSE(holds(1, 1));
+        write(id);
+        CHECK(holds(1, 1));
+    }
+    SECTION("One of memory that is still mapped reaches in") {
+        make(2, base);
+        CHECK(holds(1, 1));
+        CHECK_FALSE(holds(0, 2));
+    }
+    SECTION("Written, inside, and not known to be remapped") {
+        const ImageId id = make(1, base);
+        CHECK_FALSE(holds(0, 1));
+        write(id);
+        CHECK(holds(0, 1));
+        // Copies of aliases don't count as writes by the GPU.
+        Access::Image(cache, id).gpu_written = false;
+        CHECK(holds(0, 1));
+    }
+    SECTION("A sparse one is of several ranges") {
+        const ImageId id = make(1, base);
+        Access::Image(cache, id).flags |= ImageFlagBits::Sparse;
+        CHECK(holds(0, 1));
+        Access::Image(cache, id).flags &= ~ImageFlagBits::Sparse;
+    }
+    SECTION("A newer alias has the contents") {
+        const ImageId id = make(1, base);
+        const ImageId alias = make(1, base + tile);
+        remap(0, 1);
+        Access::AliasNewerLayer(cache, id, alias, 0);
+        Access::Image(cache, alias).flags &= ~ImageFlagBits::CpuModified;
+        CHECK(holds(0, 1));
+        remap(1, 1); // Its contents are gone too
+        CHECK_FALSE(holds(0, 1));
+        CHECK_FALSE(holds(1, 1));
+        // Used again: what it took from its alias is in no guest memory.
+        Access::Image(cache, id).flags &=
+            ~(ImageFlagBits::CpuModified | ImageFlagBits::GpuModified);
+        CHECK(holds(0, 1));
+    }
+}
+
+TEST_CASE("A device range isn't dropped under a write-back that waits",
+          "[video_core][texture_cache][writeback]") {
+    const u64 program_id = Settings::GetCurrentProgramID();
+    const bool ampere = Tegra::g_nx2_ampere.load();
+    SCOPE_EXIT {
+        Settings::SetCurrentProgramID(program_id);
+        Tegra::g_nx2_ampere = ampere;
+    };
+    Settings::SetCurrentProgramID(
+        VideoCommon::WritebackSwitches::KirbyForgottenLandNs2eProgramId);
+    Tegra::g_nx2_ampere = true;
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.separate_downloads = true;
+    constexpr size_t GuestSize = 0x4000;
+    constexpr DAddr device = 0x10000;
+    const auto id = Access::Insert(cache, MakeInfo(), 0x100000, device);
+    Access::WriteGpu(cache, id,
+                     std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0xA1));
+    Access::Image(cache, id).flags |= VideoCommon::ImageFlagBits::BadOverlap;
+    const auto made = Access::Insert(cache, MakeInfo(), 0x100000, device);
+    Access::WriteBackOverlap(cache, made, id);
+    REQUIRE(Access::WaitingWritebacks(cache) == 1);
+    // The images themselves have nothing left, as after a remap.
+    for (const VideoCommon::ImageId image : {id, made}) {
+        Access::Image(cache, image).gpu_written = false;
+        Access::Image(cache, image).flags |= VideoCommon::ImageFlagBits::CpuModified |
+                                             VideoCommon::ImageFlagBits::Remapped;
+    }
+    const auto holds = [&](DAddr address, size_t size) {
+        std::scoped_lock lock{cache.mutex};
+        return cache.HoldsContentsIn(address, size);
+    };
+    CHECK(holds(device, GuestSize));
+    CHECK(holds(device + 0x1000, 0x1000));
+    CHECK(holds(device + GuestSize - 0x1000, 0x2000));
+    CHECK_FALSE(holds(device + GuestSize, 0x1000));
+    Access::Image(cache, id).flags &= ~VideoCommon::ImageFlagBits::BadOverlap;
+    // Its whole mapping changes: it isn't written any more.
+    REQUIRE(Access::TryUnmap(cache, f.memory->GetID(), 0x100000, GuestSize, true));
+    CHECK_FALSE(holds(device, GuestSize));
 }
 
 TEST_CASE("A descriptor finds the image made over a remapped one",
@@ -2876,6 +3025,117 @@ TEST_CASE("Without memory for a download's helper, an overlapped image goes with
     CHECK(f.runtime.reserved_downloads == 0);
     CHECK(Access::WaitingWritebacks(cache) == 0);
     CHECK(std::all_of(f.bytes, f.bytes + GuestSize, [](u8 byte) { return byte == 0; }));
+}
+
+TEST_CASE("Image downloads that landed before their fences don't land again",
+          "[video_core][texture_cache][writeback]") {
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.separate_downloads = true;
+    constexpr size_t GuestSize = 0x4000;
+    std::array<VideoCommon::ImageId, 3> ids;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        ids[i] =
+            Access::Insert(cache, MakeInfo(), 0x100000 + i * GuestSize, 0x10000 + i * GuestSize);
+        Access::WriteGpu(cache, ids[i],
+                         std::vector<u8>(Access::Image(cache, ids[i]).unswizzled_size_bytes, 0xA1));
+    }
+    const auto guest = [&f](size_t i) { return f.bytes[i * GuestSize]; };
+    Access::QueueDownload(cache, ids[0]);
+    cache.CommitAsyncFlushes();
+    cache.CommitAsyncFlushes(); // A fence with nothing to download
+    Access::QueueDownload(cache, ids[1]);
+    cache.CommitAsyncFlushes();
+    Access::QueueDownload(cache, ids[2]);
+    Access::LandQueuedDownloads(cache);
+    CHECK(guest(0) == 0xA1);
+    CHECK(guest(1) == 0xA1);
+    CHECK(guest(2) == 0); // Not staged before its fence
+    std::memset(f.bytes, 0x22, 2 * GuestSize);
+    cache.CommitAsyncFlushes();
+    for (int fence = 0; fence < 3; ++fence) {
+        cache.PopAsyncFlushes();
+        CHECK(guest(2) == 0);
+    }
+    cache.PopAsyncFlushes();
+    CHECK(guest(0) == 0x22);
+    CHECK(guest(1) == 0x22);
+    CHECK(guest(2) == 0xA1);
+    CHECK_FALSE(cache.ShouldWaitAsyncFlushes());
+}
+
+TEST_CASE("A copy's write-back lands in the address space it was queued in",
+          "[video_core][texture_cache][writeback]") {
+    constexpr GPUVAddr Destination = 0x108000;
+    constexpr size_t Size = 64 * 4 * 2;
+    // The same GPU address in the two address spaces, 0x10000 apart in guest memory.
+    constexpr size_t First = 0x8000;
+    constexpr size_t Second = First + 0x10000;
+    enum class Landing { Uncommitted, Committed, Fence };
+    const auto landing = GENERATE(Landing::Uncommitted, Landing::Committed, Landing::Fence);
+    const bool padded = GENERATE(false, true);
+    const bool closed = GENERATE(false, true);
+    CAPTURE(static_cast<int>(landing), padded, closed);
+
+    Fixture f;
+    auto& cache = *f.cache;
+    auto info = MakeInfo();
+    info.type = VideoCommon::ImageType::e2D;
+    info.format = VideoCore::Surface::PixelFormat::A8B8G8R8_UNORM;
+    info.size = {64, 64, 1};
+    info.block = {0, 0, 0};
+    info.resources = {1, 1};
+    info.native_tiling = false;
+
+    // Another channel, with an address space of its own.
+    auto memory = std::make_shared<Tegra::MemoryManager>(f.system, f.device, 32, 1ULL << 31, 16);
+    memory->BindRasterizer(&f.rasterizer);
+    memory->Map(0x100000, 0x20000, 0x10000, Tegra::PTEKind::PITCH, true);
+    Tegra::Control::ChannelState channel{1};
+    channel.memory_manager = memory.get();
+    channel.payload.emplace(f.system, *memory, channel);
+    cache.CreateChannel(channel);
+
+    const auto id = Access::Insert(cache, info, 0x100000, 0x10000);
+    Access::WriteGpu(cache, id, std::vector<u8>(Size, 0x3C));
+    VideoCommon::BufferImageCopy copy{};
+    copy.buffer_row_length = padded ? 128 : 64;
+    copy.buffer_image_height = 2;
+    copy.buffer_size = copy.buffer_row_length * 4 * 2;
+    copy.image_subresource = {.base_level = 0, .base_layer = 0, .num_layers = 1};
+    copy.image_extent = {64, 2, 1};
+
+    std::memset(f.bytes + First, 0x5A, copy.buffer_size);
+    std::memset(f.bytes + Second, 0x5A, copy.buffer_size);
+    cache.BindToChannel(1);
+    cache.DownloadImageIntoBuffer(&Access::Image(cache, id), TestBufferType{}, 0, std::array{copy},
+                                  Destination, copy.buffer_size);
+    if (landing != Landing::Uncommitted) {
+        cache.CommitAsyncFlushes();
+    }
+    cache.BindToChannel(0);
+    if (closed) {
+        channel.payload.reset();
+        memory.reset();
+    }
+    if (landing == Landing::Fence) {
+        cache.PopAsyncFlushes();
+    } else {
+        Access::LandQueuedDownloads(cache);
+    }
+
+    CHECK(f.bytes[First] == 0x5A);
+    CHECK(f.bytes[First + copy.buffer_size - 1] == 0x5A);
+    CHECK(f.bytes[Second] == (closed ? 0x5A : 0x3C));
+    CHECK(f.bytes[Second + copy.buffer_row_length * 4] == (closed ? 0x5A : 0x3C));
+    if (landing == Landing::Uncommitted) {
+        cache.CommitAsyncFlushes();
+    }
+    if (landing != Landing::Fence) {
+        cache.PopAsyncFlushes();
+    }
+    CHECK_FALSE(cache.ShouldWaitAsyncFlushes());
+    cache.EraseChannel(1);
 }
 
 TEST_CASE("A render target made again at another size", "[video_core][texture_cache][writeback]") {

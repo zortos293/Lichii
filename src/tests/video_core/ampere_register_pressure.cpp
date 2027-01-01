@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <initializer_list>
 #include <vector>
@@ -163,6 +164,59 @@ TEST_CASE("Ampere register pressure handles predicate, select, int, and unary op
     const auto ex_lowered = LowerToMaxwell(std::array{UniformTrigger, isetp_ex, Exit});
     INFO(ex_lowered.error);
     REQUIRE(static_cast<bool>(ex_lowered));
+}
+
+TEST_CASE("Logged TXD.B with a lone third channel at the end of a register quartet",
+          "[video_core][ampere]") {
+    using Shader::Ampere::NativeRegisterCopy;
+    // Street Fighter 6: TXD.B.2D reads three channels (.yzw), the third into R239, R227 or R251.
+    // Counted as a pair, it crossed into the next quartet, and the draws were rejected with
+    // "native register shadowing mode".
+    constexpr std::array logged{
+        Instruction{{0x24dc736d, 0x28000008, 0x001e0eef, 0x00054200}},
+        Instruction{{0x08ae736d, 0x28000004, 0x001e0ee3, 0x00014200}},
+        Instruction{{0x280c736d, 0x28000018, 0x001e0efb, 0x000f4600}},
+        Instruction{{0x20f0736d, 0x2800000c, 0x001e0efb, 0x00074200}},
+    };
+    for (const Instruction& txd : logged) {
+        const auto lowered = LowerToMaxwell(std::array{UniformTrigger, txd, Exit});
+        INFO(lowered.error);
+        REQUIRE(static_cast<bool>(lowered));
+        const auto begin = lowered.instructions.begin() + lowered.source_instruction_offsets[1];
+        const auto end = lowered.instructions.begin() + lowered.source_instruction_offsets[2];
+        const auto sample = std::find_if(begin, end, [](u64 word) { return (word >> 56) == 0xde; });
+        REQUIRE(sample != end);
+        CHECK(((*sample >> 8) & 255) == txd.Bits(24, 8));  // handle, x, y
+        CHECK(((*sample >> 20) & 255) == txd.Bits(32, 8)); // gradients
+        CHECK(((*sample >> 31) & 15) == 0b1110);
+        // Each channel is moved from scratch to its register, for one from R216 up through a
+        // borrowed low register to the guest's copy of it.
+        const std::array destinations{txd.Bits(16, 8), txd.Bits(16, 8) + 1, txd.Bits(64, 8)};
+        for (u32 channel = 0; channel < destinations.size(); ++channel) {
+            const auto move = std::find_if(sample + 1, end, [&](u64 word) {
+                return (word & ~0xffULL) == (0x5c98078000070000ULL | (u64{248 + channel} << 20));
+            });
+            REQUIRE(move != end);
+            const u32 written = static_cast<u32>(*move & 255);
+            if (destinations[channel] < 216) {
+                CHECK(written == destinations[channel]);
+                continue;
+            }
+            CHECK(written < 216);
+            CHECK(written % 4 == destinations[channel] % 4);
+            const auto restore =
+                std::find(move, end, NativeRegisterCopy(1, destinations[channel], 0, written));
+            REQUIRE(restore != end);
+            // The borrowed register gets its own value back after that.
+            CHECK(std::find(begin, sample, NativeRegisterCopy(2, written, 0, written)) != sample);
+            CHECK(std::find(restore, end, NativeRegisterCopy(0, written, 2, written)) != end);
+        }
+
+        // Four channels do write a pair there, which crosses into the next quartet.
+        Instruction four = txd;
+        four.words[2] |= 0xf00;
+        CHECK_FALSE(PrepareRegisterPressure(four, 216).valid);
+    }
 }
 
 TEST_CASE("Ampere pure control and barrier opcodes skip register shadowing", "[video_core][ampere]") {

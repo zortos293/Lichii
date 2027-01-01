@@ -293,6 +293,22 @@ public:
     /// Unmap memory range
     virtual void UnmapMemory(DAddr addr, u64 size) = 0;
 
+    /// UnmapMemory for a device range that is freed while its memory lives on: also drops what
+    /// would still write guest memory for the range later, or be found by the next user of the
+    /// address. With only CacheType::BufferCache images stay: one of a live range can reach over
+    /// the addresses, as a non-contiguous image is looked up as if its device range were
+    /// contiguous. With CacheType::All, false and nothing dropped if there is such an image, or one
+    /// with contents that nothing else has.
+    virtual bool DropMemory(DAddr addr, u64 size,
+                            VideoCommon::CacheType which = VideoCommon::CacheType::All) {
+        if (which == VideoCommon::CacheType::All) {
+            UnmapMemory(addr, size);
+        } else {
+            InvalidateRegion(addr, size, which);
+        }
+        return true;
+    }
+
     /// Remap GPU memory range. This means underneath backing memory changed
     virtual void ModifyGPUMemory(size_t as_id, GPUVAddr addr, u64 size) = 0;
 

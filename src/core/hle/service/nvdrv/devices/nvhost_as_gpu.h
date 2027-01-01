@@ -7,6 +7,7 @@
 #pragma once
 
 #include <bit>
+#include <chrono>
 #include <list>
 #include <map>
 #include <memory>
@@ -21,6 +22,7 @@
 #include "common/swap.h"
 #include "core/hle/service/nvdrv/core/nvmap.h"
 #include "core/hle/service/nvdrv/devices/nvdevice.h"
+#include "core/hle/service/nvdrv/devices/nx2_stub_device.h"
 #include "video_core/cache_types.h"
 
 namespace Tegra {
@@ -240,7 +242,7 @@ private:
     bool nx2_syncpoint_shim{};
 
     // Switch 2: maps GPU-accessible process memory (CPU range) at a GPU address.
-    void Nx2Map(u64 gpu_address, u64 cpu_address, u64 size, bool image_alias = false);
+    void Nx2Map(u64 gpu_address, u64 cpu_address, u64 size, Nx2MapKind kind);
     void Nx2Unmap(u64 gpu_address, u64 size);
     NvCore::SessionId nx2_session{};
     struct Nx2DeviceRange {
@@ -248,8 +250,24 @@ private:
         bool heap; ///< Mapped through the session's heap mapper (else an SMMU allocation)
         bool shared{}; ///< A reference to the process's range in Nx2GpuMemoryRegistry
         size_t asid{};
+        bool tile{}; ///< Made for tiles only: idle once no GPU mapping reaches it
     };
     std::map<std::pair<u64, u64>, Nx2DeviceRange> nx2_device_ranges;
+    Nx2TileUses nx2_tile_uses;
+    Nx2IdleTiles nx2_idle_tiles;
+    std::shared_ptr<Nx2ReclaimedRanges> nx2_reclaimed = std::make_shared<Nx2ReclaimedRanges>();
+    std::chrono::steady_clock::time_point nx2_reclaim_log_time{};
+    /// Notes that [gpu_address, +size) reaches the tile range `key`, or none. When the tile ranges
+    /// nothing reaches take more than the limit, forgets the oldest and returns those to free
+    /// with Nx2ReclaimTiles after the GPU-thread work that changes the mapping. Needs `mutex`.
+    [[nodiscard]] std::vector<Nx2ReclaimedRanges::Range> Nx2SetTile(
+        u64 gpu_address, u64 size, std::optional<Nx2TileUses::Key> key);
+    /// [gpu_address, +size) stopped reaching tile ranges. Called after the GPU-thread work that
+    /// changes the mapping is queued, without `mutex`.
+    void Nx2DropTiles(u64 gpu_address, u64 size);
+    /// Frees device ranges whose memory lives on, without writing to it: what the GPU wrote only
+    /// through them is lost. One with images that would lose more stays until they are gone.
+    void Nx2ReclaimTiles(const std::vector<Nx2ReclaimedRanges::Range>& tiles);
     void Nx2Release(u64 cpu_address, u64 size);
 
     // Switch 2 sparse regions: a device range per region, mapped for the GPU when it's created;

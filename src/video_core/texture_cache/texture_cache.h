@@ -2711,7 +2711,7 @@ bool TextureCache<P>::TextureMemoStillHolds(const SampledTextureMemo& memo,
     for (size_t i = 0; i < handle_addresses.size(); ++i) {
         const SampledTextureMemo::Entry& entry = memo.entries[i];
         if (entry.handle_address != handle_addresses[i] ||
-            std::memcmp(entry.handle_host, &entry.raw, sizeof(entry.raw)) != 0 ||
+            !entry.HandleHolds() ||
             entry.tic_index >= image_table.bound_ids.size() ||
             image_table.bound_ids[entry.tic_index] != entry.view ||
             std::memcmp(entry.tic_host, &entry.tic, sizeof(entry.tic)) != 0 ||
@@ -2820,13 +2820,14 @@ void TextureCache<P>::MemoizeTextures(SampledTextureMemo& memo,
             .tic = image_table.descriptors[tic_index],
             .tsc = sampler_table.descriptors[sampler_index],
             .raw = reads[i].raw,
+            .handle_or = reads[i].handle_or,
             .view_index = view_index,
             .tic_index = tic_index,
             .view = views[i].id,
             .sampler = samplers[i],
         };
         if (entry.handle_host == nullptr || entry.tic_host == nullptr || entry.tsc_host == nullptr ||
-            std::memcmp(entry.handle_host, &entry.raw, sizeof(entry.raw)) != 0 ||
+            !entry.HandleHolds() ||
             std::memcmp(entry.tic_host, &entry.tic, sizeof(entry.tic)) != 0 ||
             std::memcmp(entry.tsc_host, &entry.tsc, sizeof(entry.tsc)) != 0) {
             memo.entries.clear();
@@ -4226,6 +4227,40 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
 }
 
 template <class P>
+bool TextureCache<P>::HoldsContentsIn(DAddr cpu_addr, size_t size) {
+    if (WritebackPendingOver(cpu_addr, size)) {
+        return true;
+    }
+    // Loaded again from guest memory before its next use, whole, as every image is whose mapping
+    // changed (TryUnmapGPUMemory) until something uses it again.
+    const auto reloads = [](const ImageBase& image) {
+        return True(image.flags & ImageFlagBits::CpuModified) && !image.gpu_written &&
+               image.dirty_layers.empty() && image.dirty_ranges.empty();
+    };
+    bool holds = false;
+    ForEachImageInRegion(cpu_addr, size, [&](ImageId, Image& image) {
+        if (False(image.flags & ImageFlagBits::Remapped) &&
+            (True(image.flags & ImageFlagBits::Sparse) || image.cpu_addr < cpu_addr ||
+             cpu_addr + size < image.cpu_addr_end)) {
+            holds = true; // of memory that is still mapped
+        } else if (reloads(image)) {
+            // Its next use also copies aliases that are newer.
+            holds = std::ranges::any_of(image.aliased_images, [&](const AliasedImage& aliased) {
+                const ImageBase& alias = slot_images[aliased.id];
+                return alias.modification_tick > image.modification_tick && !reloads(alias);
+            });
+        } else {
+            // A remapped image stays in use where a view of it is kept, and the GPU can write to it
+            // again. Copies of aliases leave no mark of their own once they are flushed.
+            holds = image.gpu_written || True(image.flags & ImageFlagBits::GpuModified) ||
+                    !image.aliased_images.empty();
+        }
+        return holds;
+    });
+    return holds;
+}
+
+template <class P>
 void TextureCache<P>::UnmapMemory(Tegra::GPU& gpu, DAddr cpu_addr, size_t size) {
     {
         std::scoped_lock lock{mutex};
@@ -4931,22 +4966,12 @@ void TextureCache<P>::CommitAsyncFlushes() {
 }
 
 template <class P>
-void TextureCache<P>::PopAsyncFlushes() {
-    if (committed_downloads.empty()) {
-        return;
-    }
-    VideoCommon::Nx2Profile::Scope profile_scope{VideoCommon::Nx2Profile::Zone::TextureCache};
+void TextureCache<P>::LandDownloads(std::vector<PendingDownload>& downloads,
+                                    std::vector<AsyncBuffer>& buffers) {
     if constexpr (IMPLEMENTS_ASYNC_DOWNLOADS) {
-        const auto& download_ids = committed_downloads.front();
-        if (download_ids.empty()) {
-            committed_downloads.pop_front();
-            async_buffers.pop_front();
-            return;
-        }
-        auto download_map = std::move(async_buffers.front());
-        for (size_t i = download_ids.size(); i > 0; i--) {
-            auto& download_info = download_ids[i - 1];
-            auto& download_buffer = download_map[download_info.async_buffer_id];
+        for (size_t i = downloads.size(); i > 0; i--) {
+            auto& download_info = downloads[i - 1];
+            auto& download_buffer = buffers[download_info.async_buffer_id];
             if (download_info.is_swizzle) {
                 ImageBase& image = download_info.GetImage(slot_images);
                 if constexpr (requires { runtime.IsFree(u64{}); }) {
@@ -4989,26 +5014,64 @@ void TextureCache<P>::PopAsyncFlushes() {
                 const BufferDownload& buffer_info = slot_buffer_downloads[download_info.object_id];
                 std::span<u8> download_span = download_buffer.mapped_span.subspan(
                     download_buffer.offset + buffer_info.data_offset);
+                // Another channel can be bound by now. Without its address space, nothing says
+                // which memory the download was for.
+                const std::shared_ptr<Tegra::MemoryManager> memory = buffer_info.memory.lock();
+                if (!memory) {
+                    slot_buffer_downloads.erase(download_info.object_id);
+                    continue;
+                }
                 if (buffer_info.row_pitch != 0) {
                     for (u32 row = 0; row < buffer_info.rows; ++row) {
                         const size_t offset = static_cast<size_t>(row) * buffer_info.row_pitch;
-                        gpu_memory->WriteBlockUnsafe(buffer_info.address + offset,
-                                                     download_span.data() + offset,
-                                                     buffer_info.row_bytes);
-                        ClearStaleGpu(*gpu_memory, buffer_info.address + offset,
-                                      buffer_info.row_bytes);
+                        memory->WriteBlockUnsafe(buffer_info.address + offset,
+                                                 download_span.data() + offset,
+                                                 buffer_info.row_bytes);
+                        ClearStaleGpu(*memory, buffer_info.address + offset, buffer_info.row_bytes);
                     }
                 } else {
-                    gpu_memory->WriteBlockUnsafe(buffer_info.address, download_span.data(),
-                                                 buffer_info.size);
-                    ClearStaleGpu(*gpu_memory, buffer_info.address, buffer_info.size);
+                    memory->WriteBlockUnsafe(buffer_info.address, download_span.data(),
+                                             buffer_info.size);
+                    ClearStaleGpu(*memory, buffer_info.address, buffer_info.size);
                 }
                 slot_buffer_downloads.erase(download_info.object_id);
             }
         }
-        for (auto& download_buffer : download_map) {
+        downloads.clear();
+        for (auto& download_buffer : buffers) {
             async_buffers_death_ring.emplace_back(download_buffer);
         }
+        buffers.clear();
+    }
+}
+
+template <class P>
+void TextureCache<P>::LandQueuedDownloads() {
+    if constexpr (IMPLEMENTS_ASYNC_DOWNLOADS) {
+        // Their fences still pop the batches, empty now.
+        for (size_t i = 0; i < committed_downloads.size(); ++i) {
+            LandDownloads(committed_downloads[i], async_buffers[i]);
+        }
+        // Images are only staged when they are committed.
+        std::vector<PendingDownload> buffers;
+        std::erase_if(uncommitted_downloads, [&buffers](const PendingDownload& download) {
+            if (!download.is_swizzle) {
+                buffers.push_back(download);
+            }
+            return !download.is_swizzle;
+        });
+        LandDownloads(buffers, uncommitted_async_buffers);
+    }
+}
+
+template <class P>
+void TextureCache<P>::PopAsyncFlushes() {
+    if (committed_downloads.empty()) {
+        return;
+    }
+    VideoCommon::Nx2Profile::Scope profile_scope{VideoCommon::Nx2Profile::Zone::TextureCache};
+    if constexpr (IMPLEMENTS_ASYNC_DOWNLOADS) {
+        LandDownloads(committed_downloads.front(), async_buffers.front());
         committed_downloads.pop_front();
         async_buffers.pop_front();
     } else {
@@ -5103,6 +5166,170 @@ ImageId TextureCache<P>::DmaImageId(const Tegra::DMA::ImageOperand& operand,
         return NULL_IMAGE_ID;
     }
     return dst_id;
+}
+
+template <class P>
+bool TextureCache<P>::DmaCopyImage(const Tegra::DMA::ImageCopy& copy_info,
+                                   const Tegra::DMA::ImageOperand& src_operand,
+                                   const Tegra::DMA::ImageOperand& dst_operand,
+                                   const std::function<bool(DAddr, size_t)>& buffers_wrote,
+                                   const std::function<void(DAddr, size_t)>& replace_buffers) {
+    VideoCommon::GpuSplit::RenderOwned("TextureCache::DmaCopyImage");
+    // How the copies went, every 10 s.
+    static u64 on_gpu{};
+    static u64 in_guest{};
+    static u64 undrawn{};
+    static auto next_report = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    if (const auto now = std::chrono::steady_clock::now(); now >= next_report) {
+        next_report = now + std::chrono::seconds{10};
+        LOG_DEBUG(HW_GPU,
+                  "DMA image copies in 10 s: {} made on the GPU, {} through guest memory, {} of "
+                  "sources the GPU had not drawn",
+                  std::exchange(on_gpu, 0), std::exchange(in_guest, 0), std::exchange(undrawn, 0));
+    }
+    const ImageId src_id = FindDMAImage(ImageInfo(src_operand), src_operand.address);
+    if (!src_id || False(slot_images[src_id].flags & ImageFlagBits::GpuModified)) {
+        // Guest memory has the source: the usual copy costs no download.
+        ++undrawn;
+        return false;
+    }
+    const auto refuse = [&](std::string_view reason) {
+        ++in_guest;
+        static u32 logged{};
+        if (logged++ < 16) {
+            LOG_INFO(HW_GPU, "DMA image copy {:#x} -> {:#x} goes through guest memory: {}",
+                     src_operand.address, dst_operand.address, reason);
+        }
+        return false;
+    };
+    const ImageId dst_id = FindDMAImage(ImageInfo(dst_operand), dst_operand.address);
+    if (!dst_id) {
+        return refuse("no destination image");
+    }
+    if (src_id == dst_id) {
+        return refuse("one image");
+    }
+    Image& src = slot_images[src_id];
+    Image& dst = slot_images[dst_id];
+    constexpr ImageFlagBits unsupported =
+        ImageFlagBits::Converted | ImageFlagBits::Remapped | ImageFlagBits::Sparse |
+        ImageFlagBits::Rescaled | ImageFlagBits::IsDecoding | ImageFlagBits::Unbacked |
+        ImageFlagBits::TrimmedLevels | ImageFlagBits::UnwrittenSparse |
+        ImageFlagBits::SparseLayers | ImageFlagBits::SparseTiles | ImageFlagBits::CompactLayers |
+        ImageFlagBits::StreamedLayers;
+    if (True((src.flags | dst.flags) & unsupported)) {
+        return refuse("image kind");
+    }
+    if (True(src.flags & ImageFlagBits::CpuModified)) {
+        return refuse("source written by the guest too");
+    }
+    if (src.info.format != dst.info.format || src.info.num_samples != 1 ||
+        dst.info.num_samples != 1 || src.info.native_tiling != dst.info.native_tiling ||
+        src.info.maxwell_gob_layout != dst.info.maxwell_gob_layout) {
+        return refuse("formats differ");
+    }
+    const auto src_base = src.TryFindBase(src_operand.address);
+    const auto dst_base = dst.TryFindBase(dst_operand.address);
+    if (!src_base || !dst_base) {
+        return refuse("no such level");
+    }
+    const Tegra::DMA::BufferOperand line_buffer{
+        .pitch = copy_info.length_x,
+        .width = copy_info.length_x,
+        .height = copy_info.length_y,
+        .address = 0,
+    };
+    const auto fits = [&](const Image& image, const SubresourceBase& base,
+                          const Tegra::DMA::ImageOperand& operand) {
+        return IsDmaBlockLayoutCompatible(image.info, static_cast<u32>(base.level), operand) &&
+               IsDmaImageCopyValid(image.info.format, MipSize(image.info.size, base.level), operand,
+                                   copy_info, line_buffer);
+    };
+    if (!fits(src, *src_base, src_operand) || !fits(dst, *dst_base, dst_operand)) {
+        return refuse("layouts differ");
+    }
+    // Newer bytes elsewhere, or other images of the destination, which would keep old contents:
+    // the copy in guest memory settles those.
+    const size_t src_size = CalculateGuestSizeInBytes(ImageInfo(src_operand));
+    const size_t dst_size = CalculateGuestSizeInBytes(ImageInfo(dst_operand));
+    const auto src_addr = ImageCpuAddress(src_operand.address, src_size);
+    const auto dst_addr = ImageCpuAddress(dst_operand.address, dst_size);
+    if (!src_addr || !dst_addr || !gpu_memory->IsContinuousRange(src_operand.address, src_size) ||
+        !gpu_memory->IsContinuousRange(dst_operand.address, dst_size)) {
+        return refuse("split memory");
+    }
+    bool src_shared = false;
+    ForEachImageInRegion(*src_addr, src_size, [&](ImageId id, ImageBase& image) {
+        src_shared = id != src_id && True(image.flags & ImageFlagBits::GpuModified) &&
+                     image.modification_tick > src.modification_tick;
+        return src_shared;
+    });
+    // Not `buffers_wrote`: its marks can be older than the image, and draws that sample a drawn
+    // image take it as it is too.
+    if (src_shared || WritebackPendingOver(*src_addr, src_size)) {
+        return refuse("newer data over the source");
+    }
+    if (WritebackPendingOver(*dst_addr, dst_size)) {
+        return refuse("a write-back over the destination");
+    }
+    const s32 bpp = static_cast<s32>(BytesPerBlock(src.info.format));
+    const Extent3D dst_level_size = MipSize(dst.info.size, dst_base->level);
+    const bool replaces_level = dst_operand.OriginX() == 0 && dst_operand.OriginY() == 0 &&
+                                copy_info.length_x / static_cast<u32>(bpp) ==
+                                    dst_level_size.width &&
+                                copy_info.length_y == dst_level_size.height;
+    const bool dst_in_buffers = buffers_wrote(*dst_addr, dst_size);
+    if (!replaces_level) {
+        bool dst_shared = false;
+        ForEachImageInRegion(*dst_addr, dst_size, [&](ImageId id, ImageBase&) {
+            dst_shared = id != dst_id;
+            return dst_shared;
+        });
+        if (dst_shared) {
+            return refuse("another image over part of the destination");
+        }
+    }
+    // A level's memory can be longer than its texels, padded to whole blocks.
+    if (dst_in_buffers &&
+        (!replaces_level || dst_size != size_t{copy_info.length_x} * copy_info.length_y)) {
+        return refuse("buffer data over part of the destination");
+    }
+    runtime.FlushDeferredClear();
+    PrepareImage(src_id, false, false);
+    PrepareImage(dst_id, false, false);
+    if (True((slot_images[src_id].flags | slot_images[dst_id].flags) & ImageFlagBits::Rescaled)) {
+        // A newer scaled alias scaled it up
+        return refuse("scaled image");
+    }
+    if (dst_in_buffers) {
+        // The copy replaces all of it. Other images there are left as a draw to it leaves them.
+        replace_buffers(*dst_addr, dst_size);
+    }
+    const auto offset = [bpp](const Tegra::DMA::ImageOperand& operand) {
+        return Offset3D{static_cast<s32>(operand.OriginX()) / bpp,
+                        static_cast<s32>(operand.OriginY()), 0};
+    };
+    const ImageCopy copy{
+        .src_subresource = {.base_level = src_base->level,
+                            .base_layer = src_base->layer,
+                            .num_layers = 1},
+        .dst_subresource = {.base_level = dst_base->level,
+                            .base_layer = dst_base->layer,
+                            .num_layers = 1},
+        .src_offset = offset(src_operand),
+        .dst_offset = offset(dst_operand),
+        .extent = {copy_info.length_x / static_cast<u32>(bpp), copy_info.length_y, 1},
+    };
+    static u32 logged{};
+    if (logged++ < 8) {
+        LOG_INFO(HW_GPU, "DMA image copy {:#x} -> {:#x} made on the GPU: {}x{}, layer {} -> {}",
+                 src_operand.address, dst_operand.address, copy.extent.width, copy.extent.height,
+                 src_base->layer, dst_base->layer);
+    }
+    PrepareImage(dst_id, true, false);
+    CopyImage(dst_id, src_id, {copy});
+    ++on_gpu;
+    return true;
 }
 
 template <class P>
@@ -5299,6 +5526,35 @@ std::pair<typename TextureCache<P>::Image*, BufferImageCopy> TextureCache<P>::Dm
 }
 
 template <class P>
+void TextureCache<P>::ReadImage(Image& image, std::span<const BufferImageCopy> copies, size_t size,
+                                std::optional<bool> stencil_low_override,
+                                Common::ScratchBuffer<u8>& data) {
+    // Each waits for the host GPU: how many, every 10 s.
+    static u64 reads{};
+    static std::chrono::steady_clock::time_point next_report{};
+    ++reads;
+    if (const auto now = std::chrono::steady_clock::now(); now >= next_report) {
+        next_report = now + std::chrono::seconds{10};
+        LOG_INFO(HW_GPU,
+                 "DMA copies from images to split pages: {} since the last report, each waited "
+                 "for the host GPU",
+                 std::exchange(reads, 0));
+    }
+    const auto map = runtime.DownloadStagingBuffer(size);
+    std::array buffers{map.buffer};
+    std::array offsets{static_cast<size_t>(map.offset)};
+    if (!image.TryDownloadMemory(buffers, offsets, copies, stencil_low_override)) {
+        NoteRefusedHelper("copy", image);
+        data.resize_destructive(0);
+        return;
+    }
+    runtime.Finish();
+    LandQueuedDownloads();
+    data.resize_destructive(size);
+    std::memcpy(data.data(), map.mapped_span.data(), size);
+}
+
+template <class P>
 void TextureCache<P>::DownloadImageIntoBuffer(typename TextureCache<P>::Image* image,
                                               typename TextureCache<P>::BufferType buffer,
                                               size_t buffer_offset,
@@ -5306,7 +5562,7 @@ void TextureCache<P>::DownloadImageIntoBuffer(typename TextureCache<P>::Image* i
                                               GPUVAddr address, size_t size,
                                               std::optional<bool> stencil_low_override) {
     if constexpr (IMPLEMENTS_ASYNC_DOWNLOADS) {
-        BufferDownload new_buffer_download{address, size};
+        BufferDownload new_buffer_download{gpu_memory->weak_from_this(), address, size};
         if (copies.size() == 1) {
             const auto& copy = copies.front();
             const u32 block_width = VideoCore::Surface::DefaultBlockWidth(image->info.format);

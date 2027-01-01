@@ -26,6 +26,7 @@
 #include "core/device_memory.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/kernel.h"
+#include "core/hle/service/nvdrv/devices/nx2_stub_device.h"
 #include "core/memory.h"
 #include "tests/common/committed_guest_memory.h"
 #include "tests/common/test_log.h"
@@ -262,6 +263,58 @@ struct MultiRangePolicy : Policy {
 };
 
 using MultiRangeCache = VideoCommon::BufferCache<MultiRangePolicy>;
+
+/// Aliases split buffers in 64 KiB blocks, on a device with a given storage buffer limit.
+struct AliasRuntime : MultiRangeRuntime {
+    bool PrefersSparseSources() const noexcept {
+        return prefers_sparse;
+    }
+    u64 MultiRangeBlockSize() const noexcept {
+        return 0x10000;
+    }
+    int AliasMultiRange(u64) {
+        return 0;
+    }
+    void ResetMultiRange() {
+        pieces.clear();
+    }
+    void PushMultiRangeSource(Buffer&, u32, u32 size) {
+        pieces.push_back(size);
+    }
+    void InvalidateMultiRange(u64) {}
+    bool BindAliasedStorageBuffer(u64 key, u32 offset, u32 size) {
+        if (!can_alias) {
+            return false;
+        }
+        keys.push_back(key);
+        bound_offset = offset;
+        bound_size = size;
+        return true;
+    }
+    u64 GetMaxStorageBufferRange() const {
+        return max_range;
+    }
+
+    void BindStorageBuffer(Buffer&, u32, u32 size, bool) {
+        bound_size = size;
+    }
+    void BindTransformFeedbackBuffers(VideoCommon::HostBindings<Buffer>& bindings) {
+        bound_size = static_cast<u32>(bindings.sizes[0]);
+    }
+
+    bool prefers_sparse{true};
+    bool can_alias{true};
+    u64 max_range{1ULL << 30};
+    std::vector<u32> pieces;
+    std::vector<u64> keys;
+    u32 bound_offset{}, bound_size{};
+};
+
+struct AliasPolicy : Policy {
+    using Runtime = ::AliasRuntime;
+};
+
+using AliasCache = VideoCommon::BufferCache<AliasPolicy>;
 
 /// Keeps the bytes a shader would read through the texture buffer bound last. Reads past them
 /// return zero, as robust buffer access does.
@@ -506,7 +559,8 @@ using UsageCache = VideoCommon::BufferCache<UsagePolicy>;
 namespace VideoCommon {
 
 struct BufferCacheTestAccess {
-    static Binding Bind(Cache& cache, Tegra::MemoryManager& memory, GPUVAddr descriptor,
+    template <typename C>
+    static Binding Bind(C& cache, Tegra::MemoryManager& memory, GPUVAddr descriptor,
                         bool written = false, bool native = false, bool table = false,
                         bool compute = false) {
         cache.gpu_memory = &memory;
@@ -530,7 +584,8 @@ struct BufferCacheTestAccess {
         return cache.channel_state->compute_storage_buffers[0];
     }
     /// The binding of a native program's written pointer and the bytes marked GPU-written.
-    static std::pair<Binding, u32> BindNative(Cache& cache, bool replay,
+    template <class C>
+    static std::pair<Binding, u32> BindNative(C& cache, bool replay,
                                               const Shader::StorageWriteExtent& extent) {
         auto& engine = *cache.kepler_compute;
         engine.native_mode = true;
@@ -605,6 +660,10 @@ struct BufferCacheTestAccess {
     /// GPU addresses resolve through `memory` (ObtainBuffer).
     static void UseGpuMemory(Cache& cache, Tegra::MemoryManager& memory) {
         cache.gpu_memory = &memory;
+    }
+    /// Whether a GPU write to this page tells the core to trap the guest's next read of it.
+    static bool ArmsReadTrap(Cache& cache, DAddr page) {
+        return cache.read_trapped_ranges.Arm(page, Core::DEVICE_PAGESIZE);
     }
     /// A guest write the buffer cache doesn't hear of, on a page the tracker counts as written.
     static void MarkCpuModified(Cache& cache, DAddr address, u64 size) {
@@ -754,6 +813,86 @@ struct BufferCacheTestAccess {
         Binding binding{.gpu_addr = gpu_addr, .size = size};
         cache.ResolveMultiRangeStorage(binding, false, cache.graphics_segments);
         return binding;
+    }
+    /// Binds a joined storage buffer that the shader writes `written` bytes of.
+    static bool BindJoined(AliasCache& cache, Tegra::MemoryManager& memory, Binding binding,
+                           u64 written) {
+        cache.gpu_memory = &memory;
+        std::vector<MultiRangeSegment> pool;
+        cache.ResolveMultiRangeStorage(binding, true, pool);
+        return cache.BindMultiRangeStorage(binding, true, pool, written);
+    }
+    /// Binds the storage buffers of a dispatch. Returns the bytes it reports written.
+    static u64 DispatchWrites(AliasCache& cache) {
+        cache.UpdateComputeBuffers();
+        cache.BindHostComputeStorageBuffers();
+        u64 written = 0;
+        cache.ForEachWrittenComputeStorageBuffer(
+            [&written](const Buffer&, u64, DAddr, GPUVAddr, u32 size, bool) { written += size; });
+        return written;
+    }
+    /// A dispatch that writes a storage buffer with a size of its own. Returns the bytes it reports
+    /// written.
+    static u64 DispatchWrite(AliasCache& cache, GPUVAddr descriptor) {
+        auto& channel = *cache.channel_state;
+        channel.enabled_compute_storage_buffers = 1;
+        channel.written_compute_storage_buffers = 1;
+        channel.compute_storage_buffers[0] =
+            cache.StorageBufferBinding(descriptor, 0, true, false, false, true);
+        channel.compute_storage_write_marks[0] = channel.compute_storage_buffers[0].size;
+        return DispatchWrites(cache);
+    }
+    /// A draw that writes one.
+    static void DrawWrite(AliasCache& cache, GPUVAddr descriptor) {
+        auto& channel = *cache.channel_state;
+        channel.enabled_storage_buffers[0] = 1;
+        channel.written_storage_buffers[0] = 1;
+        channel.storage_buffers[0][0] =
+            cache.StorageBufferBinding(descriptor, 0, true, false, false, false);
+        cache.UpdateStorageBuffers(0);
+        cache.BindHostGraphicsStorageBuffers(0);
+    }
+    /// A draw that captures its vertices at [gpu_addr, gpu_addr + size).
+    static void TransformFeedback(AliasCache& cache, GPUVAddr gpu_addr, u32 size) {
+        auto& regs = cache.maxwell3d->regs;
+        regs.transform_feedback_enabled = 1;
+        regs.transform_feedback.controls[0].stride = 4;
+        auto& target = regs.transform_feedback.buffers[0];
+        target.enable = 1;
+        target.address_high = static_cast<u32>(gpu_addr >> 32);
+        target.address_low = static_cast<u32>(gpu_addr);
+        target.size = size;
+        cache.UpdateTransformFeedbackBuffers();
+        cache.BindHostTransformFeedbackBuffers();
+    }
+    static bool GpuModified(AliasCache& cache, DAddr address, u64 size) {
+        return cache.gpu_modified_ranges.Intersects(address, size);
+    }
+    /// A draw's vertex stream 0 over [gpu_addr, +size), with the upload it needs.
+    static Binding VertexStream(AliasCache& cache, BufferCacheChannelInfo& channel,
+                                GPUVAddr gpu_addr, u32 size) {
+        UseChannel(cache, channel);
+        auto& regs = channel.maxwell3d.regs;
+        const GPUVAddr last = gpu_addr + size - 1;
+        regs.vertex_streams[0].enable.Assign(1);
+        regs.vertex_streams[0].address_high = static_cast<u32>(gpu_addr >> 32);
+        regs.vertex_streams[0].address_low = static_cast<u32>(gpu_addr);
+        regs.vertex_stream_limits[0].address_high = static_cast<u32>(last >> 32);
+        regs.vertex_stream_limits[0].address_low = static_cast<u32>(last);
+        channel.maxwell3d.dirty.flags[Dirty::VertexBuffers] = true;
+        channel.maxwell3d.dirty.flags[Dirty::VertexBuffer0] = true;
+        cache.UpdateVertexBuffers();
+        const Binding binding = channel.vertex_buffers[0];
+        cache.SynchronizeGeometryBuffer(0, binding.buffer_id, binding.device_addr, binding.size);
+        return binding;
+    }
+    /// What the host GPU reads at a device address.
+    static u32 Read(AliasCache& cache, DAddr address) {
+        auto& buffer = cache.slot_buffers[cache.FindBuffer(address, 0x100, false)];
+        cache.SynchronizeBuffer(buffer, address, 0x100);
+        u32 value{};
+        std::memcpy(&value, buffer.bytes.data() + (address - buffer.CpuAddr()), sizeof(value));
+        return value;
     }
     /// A draw or dispatch that binds one texture buffer.
     static void TextureBuffer(TexelCache& cache, BufferCacheChannelInfo& channel, bool compute,
@@ -947,7 +1086,7 @@ VideoCommon::Nx2FastDraw::Delta Written(DAddr begin, DAddr end) {
 
 /// Hands FinishRead to a buffer cache, as RasterizerVulkan does.
 template <typename C>
-class ReadRasterizer final : public VideoCore::RasterizerInterface {
+class ReadRasterizer : public VideoCore::RasterizerInterface {
 public:
     explicit ReadRasterizer(C& cache_) : cache{cache_} {}
 
@@ -1233,6 +1372,235 @@ TEST_CASE("Storage binding cache preserves native and table size policies", "[bu
     REQUIRE(f.Bind(false, false, true).size == 80 << 20);
     f.Descriptor(base + (79 << 20), 0);
     REQUIRE(f.Bind(false, false, true).size == 1 << 20);
+}
+
+TEST_CASE("A split compute buffer is joined up to the device's storage buffer limit",
+          "[buffer_ports]") {
+    BasicFixture<AliasRuntime, AliasCache> f;
+    constexpr GPUVAddr base = 0x4000000;
+    constexpr u32 piece = 16 << 20;
+    constexpr u32 whole = 48 << 20;
+    f.memory->Map(base, 0x10000000, piece, Tegra::PTEKind::PITCH, true);
+    f.memory->Map(base + piece, 0x20000000, whole - piece, Tegra::PTEKind::PITCH, true);
+
+    // An unaligned pointer: what aligning it down adds has to fit as well.
+    const u32 pad = GENERATE(0U, 0x10U);
+    f.Descriptor(base + pad, whole - pad);
+
+    SECTION("within the limit") {
+        const auto binding = f.Bind(true, true, false, true);
+        REQUIRE(binding.size == piece);
+        REQUIRE(binding.joined_size == whole);
+    }
+    SECTION("past the limit") {
+        f.runtime.max_range = 32 << 20;
+        const auto binding = f.Bind(true, true, false, true);
+        REQUIRE(binding.size == piece);
+        REQUIRE(binding.joined_size > piece);
+        REQUIRE(binding.joined_size <= f.runtime.max_range);
+    }
+    SECTION("a first piece that reaches the limit") {
+        f.runtime.max_range = piece;
+        const auto binding = f.Bind(true, true, false, true);
+        REQUIRE(binding.size <= f.runtime.max_range);
+        REQUIRE(binding.joined_size == 0);
+    }
+}
+
+TEST_CASE("A joined buffer marks only what is written in each piece", "[buffer_ports]") {
+    BasicFixture<AliasRuntime, AliasCache> f;
+    constexpr GPUVAddr base = 0x200000;
+    constexpr u32 block = 0x10000;
+    f.memory->Map(base, 0x20000, block, Tegra::PTEKind::PITCH, true);
+    f.memory->Map(base + block, 0x40000, block, Tegra::PTEKind::PITCH, true);
+
+    // From the middle of the first block, with writes that end in the second.
+    f.Descriptor(base + 0x8000, 0x14000);
+    REQUIRE(Access::BindJoined(*f.cache, *f.memory, f.Bind(true, true, false, true), 0xa000));
+    REQUIRE(f.runtime.pieces == std::vector<u32>{block, block});
+    REQUIRE(f.runtime.bound_offset == 0x8000);
+    REQUIRE(f.runtime.bound_size == 0x14000);
+    REQUIRE_FALSE(Access::GpuModified(*f.cache, 0x20000, 0x8000));
+    REQUIRE(Access::GpuModified(*f.cache, 0x28000, 0x1000));
+    REQUIRE(Access::GpuModified(*f.cache, 0x2f000, 0x1000));
+    REQUIRE(Access::GpuModified(*f.cache, 0x41000, 0x1000));
+    REQUIRE_FALSE(Access::GpuModified(*f.cache, 0x42000, 0xe000));
+
+    // Another start in the same blocks uses the same alias.
+    f.Descriptor(base + 0x4000, 0x14000);
+    REQUIRE(Access::BindJoined(*f.cache, *f.memory, f.Bind(true, true, false, true), 0));
+    REQUIRE(f.runtime.bound_offset == 0x4000);
+    REQUIRE(f.runtime.keys.size() == 2);
+    REQUIRE(f.runtime.keys[0] == f.runtime.keys[1]);
+}
+
+TEST_CASE("A joined compute buffer stays whole for reads and reports what is bound as written",
+          "[buffer_ports]") {
+    BasicFixture<AliasRuntime, AliasCache> f;
+    constexpr GPUVAddr base = 0x200000;
+    constexpr u32 block = 0x10000;
+    f.memory->Map(base, 0x20000, block, Tegra::PTEKind::PITCH, true);
+    f.memory->Map(base + block, 0x40000, block, Tegra::PTEKind::PITCH, true);
+    f.Descriptor(base, 2 * block);
+    Tegra::Control::ChannelState state{0};
+    state.memory_manager = &*f.memory;
+    state.payload.emplace(f.system, *f.memory, state);
+    f.cache->CreateChannel(state);
+    f.cache->BindToChannel(state.bind_id);
+    auto& launch = state.payload->kepler_compute.launch_description;
+    launch.block_dim_x.Assign(1);
+    launch.block_dim_y.Assign(1);
+    launch.block_dim_z.Assign(1);
+    launch.grid_dim_x.Assign(1);
+    launch.grid_dim_y.Assign(1);
+    launch.grid_dim_z.Assign(1);
+    launch.const_buffer_enable_mask.Assign(1);
+    launch.const_buffer_config[0].address_low = 0x100000;
+    launch.const_buffer_config[0].size.Assign(16);
+    const auto bind = [&f](u32 written) {
+        const Shader::StorageWriteExtent extent{.bounded = true, .const_end = written};
+        return Access::BindNative(*f.cache, false, extent);
+    };
+
+    SECTION("writes in the first piece only") {
+        const auto [binding, mark] = bind(4);
+        CHECK(binding.joined_size == 2 * block);
+        CHECK(mark == 4);
+        CHECK(Access::DispatchWrites(*f.cache) == 4);
+        CHECK(f.runtime.bound_size == 2 * block);
+        CHECK_FALSE(Access::GpuModified(*f.cache, 0x21000, 0xf000));
+        CHECK_FALSE(Access::GpuModified(*f.cache, 0x40000, block));
+    }
+    SECTION("writes in both pieces") {
+        bind(0x18000);
+        CHECK(Access::DispatchWrites(*f.cache) == 0x18000);
+        CHECK(Access::GpuModified(*f.cache, 0x40000, 0x8000));
+        CHECK_FALSE(Access::GpuModified(*f.cache, 0x48000, 0x8000));
+    }
+    SECTION("writes in both pieces, which can't be aliased") {
+        f.runtime.can_alias = false;
+        bind(0x18000);
+        CHECK(Access::DispatchWrites(*f.cache) == block);
+        CHECK(f.runtime.bound_size == block);
+        CHECK(Access::GpuModified(*f.cache, 0x20000, block));
+        CHECK_FALSE(Access::GpuModified(*f.cache, 0x40000, block));
+    }
+}
+
+namespace {
+
+/// GPU writes whose size reaches past the end of their mapping.
+struct WriteFixture : BasicFixture<AliasRuntime, AliasCache> {
+    static constexpr GPUVAddr Gpu = 0x4000000;
+    enum class By { Engine, Dispatch, Draw, TransformFeedback };
+
+    WriteFixture() {
+        state.memory_manager = &*memory;
+        state.payload.emplace(system, *memory, state);
+        cache->CreateChannel(state);
+        cache->BindToChannel(state.bind_id);
+    }
+
+    void Write(By by, u32 size) {
+        Descriptor(Gpu, size);
+        reported = 0;
+        switch (by) {
+        case By::Engine:
+            static_cast<void>(cache->ObtainBuffer(
+                Gpu, size, VideoCommon::ObtainBufferSynchronize::FullSynchronize,
+                VideoCommon::ObtainBufferOperation::MarkAsWritten));
+            break;
+        case By::Dispatch:
+            reported = Access::DispatchWrite(*cache, 0x100000);
+            break;
+        case By::Draw:
+            Access::DrawWrite(*cache, 0x100000);
+            break;
+        case By::TransformFeedback:
+            Access::TransformFeedback(*cache, Gpu, size);
+            break;
+        }
+    }
+
+    Tegra::Control::ChannelState state{0};
+    u64 reported{}; ///< Bytes a dispatch reports written
+};
+
+} // namespace
+
+TEST_CASE("A GPU write past the end of its mapping isn't one to the memory behind it",
+          "[buffer_ports][write_bounds]") {
+    using By = WriteFixture::By;
+    const By by = GENERATE(By::Engine, By::Dispatch, By::Draw, By::TransformFeedback);
+    CAPTURE(static_cast<int>(by));
+    WriteFixture f;
+    f.runtime.prefers_sparse = false; // else storage buffers bind both pieces
+    f.memory->Map(f.Gpu, 0x20000, 0x8000, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(f.Gpu + 0x8000, 0x40000, 0x8000, Tegra::PTEKind::PITCH, false);
+    constexpr DAddr behind = 0x28000;
+    std::memset(f.bytes + 0x18000, 0x33, 0x8000);
+    const auto intact = [&f] {
+        return std::ranges::all_of(std::span{f.bytes + 0x18000, 0x8000},
+                                   [](u8 value) { return value == 0x33; });
+    };
+    SECTION("of another mapping") {
+        // The buffers have older bytes than the memory, which something else wrote since.
+        static_cast<void>(Access::Add(*f.cache, behind, 0x8000));
+        f.Write(by, 0x10000);
+        REQUIRE(Access::GpuModified(*f.cache, 0x20000, 0x8000));
+        CHECK_FALSE(Access::GpuModified(*f.cache, behind, 0x8000));
+    }
+    SECTION("mapped there later") {
+        f.device.Unmap(behind, 0x8000);
+        f.Write(by, 0x10000);
+        REQUIRE(Access::GpuModified(*f.cache, 0x20000, 0x8000));
+        f.device.Map(behind, behind, 0x8000, f.asid);
+    }
+    // As a guest read does
+    f.cache->DownloadMemory(behind, 0x8000);
+    CHECK(intact());
+    if (by != By::Engine) {
+        CHECK(f.runtime.bound_size == 0x8000);
+    }
+    CHECK(f.reported == (by == By::Dispatch ? 0x8000 : 0));
+}
+
+TEST_CASE("A GPU write over several mappings of one device range is marked in all of them",
+          "[buffer_ports][write_bounds]") {
+    using By = WriteFixture::By;
+    const By by = GENERATE(By::Engine, By::Dispatch, By::Draw, By::TransformFeedback);
+    CAPTURE(static_cast<int>(by));
+    WriteFixture f;
+    f.runtime.prefers_sparse = false;
+    f.memory->Map(f.Gpu, 0x20000, 0x3000, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(f.Gpu + 0x3000, 0x23000, 0x5000, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(f.Gpu + 0x8000, 0x28000, 0x8000, Tegra::PTEKind::PITCH, false);
+    f.Write(by, 0x10000);
+    for (DAddr page = 0x20000; page < 0x30000; page += 0x1000) {
+        CAPTURE(page);
+        CHECK(Access::GpuModified(*f.cache, page, 0x1000));
+    }
+    CHECK_FALSE(Access::GpuModified(*f.cache, 0x30000, 0x10000));
+    if (by != By::Engine) {
+        CHECK(f.runtime.bound_size == 0x10000);
+    }
+    CHECK(f.reported == (by == By::Dispatch ? 0x10000 : 0));
+}
+
+TEST_CASE("Storage buffer writes over split device ranges are marked in each",
+          "[buffer_ports][write_bounds]") {
+    using By = WriteFixture::By;
+    const By by = GENERATE(By::Dispatch, By::Draw);
+    CAPTURE(static_cast<int>(by));
+    WriteFixture f;
+    f.memory->Map(f.Gpu, 0x20000, 0x8000, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(f.Gpu + 0x8000, 0x40000, 0x8000, Tegra::PTEKind::PITCH, false);
+    f.Write(by, 0x10000);
+    CHECK(Access::GpuModified(*f.cache, 0x20000, 0x8000));
+    CHECK(Access::GpuModified(*f.cache, 0x40000, 0x8000));
+    CHECK_FALSE(Access::GpuModified(*f.cache, 0x28000, 0x18000));
+    CHECK(f.runtime.pieces == std::vector<u32>{0x8000, 0x8000});
+    CHECK(f.reported == (by == By::Dispatch ? 0x10000 : 0));
 }
 
 TEST_CASE("Storage binding cache does not reuse a destroyed address space", "[buffer_ports]") {
@@ -4301,4 +4669,602 @@ TEST_CASE("Every posted draw marks the buffers it keeps from an earlier one as u
         channel.compute_storage_buffers[0] = range;
         expect_marks([&] { Access::DispatchStorage(*f.cache); });
     }
+}
+
+namespace {
+
+/// A guest page range with two device ranges, as when a Switch 2 game maps a tile of its memory
+/// elsewhere too, and a buffer in each.
+struct AliasedFixture : Fixture {
+    static constexpr DAddr Live = 0x20000; ///< The fixture's own range; the CPU address too
+    static constexpr DAddr Tile = 0x400000;
+    static constexpr u32 Size = 0x10000;
+
+    VideoCommon::BufferId live{};
+    VideoCommon::BufferId tile{};
+    u8* const guest = bytes + (Live - 0x10000);
+    bool tile_mapped = true;
+
+    explicit AliasedFixture(bool with_buffers = true) {
+        device.Map(Tile, Live, Size, asid, true);
+        if (with_buffers) {
+            live = Access::Add(*cache, Live, Size);
+            tile = Access::Add(*cache, Tile, Size);
+        }
+    }
+    ~AliasedFixture() {
+        if (tile_mapped) {
+            device.Unmap(Tile, Size);
+        }
+    }
+
+    bool Watched(u64 vaddr) {
+        return process->GetPageTable().GetImpl().entries[vaddr >> 12].Type() ==
+               Common::PageType::RasterizerCachedMemory;
+    }
+    /// A guest CPU write. As in Core::Memory, the caches hear of it only on a watched page.
+    void CpuWrite(u64 vaddr, u32 value) {
+        u8* const pointer = bytes + (vaddr - 0x10000);
+        if (Watched(vaddr)) {
+            Common::ScratchBuffer<u32> scratch;
+            device.ApplyOpOnPointer(pointer, scratch, [&](DAddr address) {
+                cache->WriteMemory(address, sizeof(value));
+            });
+        }
+        std::memcpy(pointer, &value, sizeof(value));
+    }
+    u32 GpuRead(VideoCommon::BufferId id, DAddr address) {
+        Access::Upload(*cache, id, Common::AlignDown(address, Size), Size);
+        u32 value{};
+        auto& buffer = Access::Get(*cache, id);
+        std::memcpy(&value, buffer.bytes.data() + (address - buffer.CpuAddr()), sizeof(value));
+        return value;
+    }
+};
+
+/// Runs `first` and `second` at the same time `rounds` times, with `check` after each round.
+void RunTogether(int rounds, auto&& first, auto&& second, auto&& check) {
+    std::barrier sync{2};
+    std::jthread other{[&] {
+        for (int i = 0; i < rounds; ++i) {
+            sync.arrive_and_wait();
+            second(i);
+            sync.arrive_and_wait();
+        }
+    }};
+    for (int i = 0; i < rounds; ++i) {
+        sync.arrive_and_wait();
+        first(i);
+        sync.arrive_and_wait();
+        check(i);
+    }
+}
+
+} // namespace
+
+TEST_CASE("Dropping one device range keeps the CPU pages another one caches watched",
+          "[buffer_ports][page_watch]") {
+    AliasedFixture f;
+    constexpr u32 value = 0x3EA21A24;
+    REQUIRE(f.Watched(f.Live));
+    const bool drop = GENERATE(false, true);
+    if (drop) {
+        f.cache->WriteMemory(f.Tile, f.Size, false); // UnmapMemory's part
+        CHECK(f.Watched(f.Live));
+        f.device.Unmap(f.Tile, f.Size);
+        f.tile_mapped = false;
+    }
+    CHECK(f.Watched(f.Live));
+    f.CpuWrite(f.Live + 0x40, value);
+    CHECK(f.GpuRead(f.live, f.Live + 0x40) == value);
+    // The last range lets the page go: it isn't watched for good.
+    f.cache->WriteMemory(f.Live, f.Size, false);
+    f.cache->WriteMemory(f.Tile, f.Size, false);
+    CHECK_FALSE(f.Watched(f.Live));
+}
+
+TEST_CASE("A CPU page is watched while any of its device pages is counted",
+          "[buffer_ports][page_watch]") {
+    AliasedFixture f{false};
+    constexpr DAddr third = 0x500000;
+    f.device.Map(third, f.Live, f.Size, f.asid, true);
+    const std::array ranges{f.Live, f.Tile, third};
+    std::array<int, 3> counts{};
+    // Every order of taking and dropping counts, over several pages at once and one by one.
+    u32 random = 1;
+    for (int step = 0; step < 2000; ++step) {
+        random = random * 1664525 + 1013904223;
+        const size_t i = (random >> 16) % ranges.size();
+        const bool drop = counts[i] == 2 || (counts[i] != 0 && ((random >> 24) & 1) != 0);
+        const std::array batch{std::pair<DAddr, size_t>{ranges[i], 0x2000},
+                               std::pair<DAddr, size_t>{ranges[i] + 0x3000, 0x1000}};
+        if ((random >> 28) & 1) {
+            f.device.UpdatePagesCachedBatch(batch, drop ? -1 : 1);
+        } else {
+            for (const auto& [address, size] : batch) {
+                f.device.UpdatePagesCachedCount(address, size, drop ? -1 : 1);
+            }
+        }
+        counts[i] += drop ? -1 : 1;
+        const bool expected = counts != std::array<int, 3>{};
+        REQUIRE(f.Watched(f.Live) == expected);
+        REQUIRE(f.Watched(f.Live + 0x1000) == expected);
+        REQUIRE_FALSE(f.Watched(f.Live + 0x2000));
+        REQUIRE(f.Watched(f.Live + 0x3000) == expected);
+    }
+    f.device.Unmap(third, f.Size);
+}
+
+TEST_CASE("A CPU page is watched for the counts of its mapped device pages only",
+          "[buffer_ports][page_watch]") {
+    AliasedFixture f{false};
+    f.device.Unmap(f.Tile, f.Size);
+    f.tile_mapped = false;
+    // Every order of mapping, unmapping, taking and dropping counts, over ranges that share the
+    // memory in part. Counts outlive the unmap.
+    struct Range {
+        DAddr address;
+        u64 first; ///< Its first CPU page
+        bool mapped{};
+        std::array<int, 4> counts{};
+    };
+    std::array<Range, 5> ranges{
+        {{0x400000, 0}, {0x410000, 0}, {0x420000, 2}, {0x430000, 2}, {0x440000, 3}}};
+    int wrong = 0;
+    u32 random = 1;
+    const auto next = [&random](u32 count) {
+        random = random * 1664525 + 1013904223;
+        return (random >> 16) % count;
+    };
+    for (int step = 0; step < 20000; ++step) {
+        Range& range = ranges[next(5)];
+        if (next(4) == 0) {
+            if (range.mapped) {
+                f.device.Unmap(range.address, 0x4000);
+            } else {
+                f.device.Map(range.address, f.Live + range.first * 0x1000, 0x4000, f.asid, true);
+            }
+            range.mapped = !range.mapped;
+        } else {
+            const u32 page = next(4);
+            const bool drop = range.counts[page] != 0 && next(2) == 0;
+            f.device.UpdatePagesCachedCount(range.address + page * 0x1000, 0x1000, drop ? -1 : 1);
+            range.counts[page] += drop ? -1 : 1;
+        }
+        for (u64 page = 0; page < 8; ++page) {
+            const bool expected = std::ranges::any_of(ranges, [page](const Range& r) {
+                return r.mapped && page >= r.first && page - r.first < r.counts.size() &&
+                       r.counts[page - r.first] != 0;
+            });
+            wrong += f.Watched(f.Live + page * 0x1000) == expected ? 0 : 1;
+        }
+    }
+    CHECK(wrong == 0);
+    for (const Range& range : ranges) {
+        if (range.mapped) {
+            f.device.Unmap(range.address, 0x4000);
+        }
+    }
+}
+
+TEST_CASE("A device range over a CPU page's old memory leaves the new memory's watch alone",
+          "[buffer_ports][page_watch]") {
+    AliasedFixture f{false};
+    auto& entry = f.process->GetPageTable().GetImpl().entries.GetAndFault(f.Live >> 12);
+    const auto show = [&](u64 memory) { // the guest unmaps the page and maps another there
+        entry.Store(false, Common::PageType::Memory, 1,
+                    reinterpret_cast<uintptr_t>(f.bytes) + (memory - 0x10000) - f.Live);
+    };
+    constexpr DAddr newer = 0x500000;
+    f.device.UpdatePagesCachedCount(f.Tile, 0x1000, 1);
+    REQUIRE(f.Watched(f.Live));
+    show(0x30000);
+    f.device.Map(newer, f.Live, 0x1000, f.asid, true);
+    REQUIRE_FALSE(f.Watched(f.Live));
+
+    SECTION("dropping its count") {
+        f.device.UpdatePagesCachedCount(newer, 0x1000, 1);
+        REQUIRE(f.Watched(f.Live));
+        f.device.UpdatePagesCachedCount(f.Tile, 0x1000, -1);
+        CHECK(f.Watched(f.Live));
+        f.device.UpdatePagesCachedCount(newer, 0x1000, -1);
+        CHECK_FALSE(f.Watched(f.Live));
+    }
+    SECTION("taking a count, which nothing would take the mark away for") {
+        f.device.UpdatePagesCachedCount(f.Tile, 0x1000, -1);
+        f.device.UpdatePagesCachedCount(f.Tile, 0x1000, 1);
+        CHECK_FALSE(f.Watched(f.Live));
+        f.device.UpdatePagesCachedCount(f.Tile, 0x1000, -1);
+    }
+    SECTION("the old memory comes back") {
+        f.device.UpdatePagesCachedCount(f.Tile, 0x1000, -1);
+        show(f.Live);
+        f.device.UpdatePagesCachedCount(f.Tile, 0x1000, 1);
+        CHECK(f.Watched(f.Live));
+        f.device.UpdatePagesCachedCount(f.Tile, 0x1000, -1);
+        CHECK_FALSE(f.Watched(f.Live));
+    }
+    SECTION("nothing mapped there") {
+        entry.Store(false, Common::PageType::Unmapped, 0, 0);
+        f.device.UpdatePagesCachedCount(f.Tile, 0x1000, -1);
+        f.device.UpdatePagesCachedCount(f.Tile, 0x1000, 1);
+        CHECK(entry.Type() == Common::PageType::Unmapped);
+        f.device.UpdatePagesCachedCount(f.Tile, 0x1000, -1);
+    }
+    f.device.Unmap(newer, 0x1000);
+    show(f.Live);
+}
+
+TEST_CASE("A CPU page is watched for both registrations of its process",
+          "[buffer_ports][page_watch]") {
+    AliasedFixture f{false};
+    constexpr DAddr other = 0x500000;
+    const Core::Asid second = f.device.RegisterProcess(&f.process->GetMemory());
+    f.device.Map(other, f.Live, f.Size, second, true);
+    f.device.UpdatePagesCachedCount(f.Tile, f.Size, 1);
+    f.device.UpdatePagesCachedCount(other, f.Size, 1);
+    f.device.UpdatePagesCachedCount(f.Tile, f.Size, -1);
+    CHECK(f.Watched(f.Live));
+    f.device.UpdatePagesCachedCount(other, f.Size, -1);
+    CHECK_FALSE(f.Watched(f.Live));
+    f.device.Unmap(other, f.Size);
+    f.device.UnregisterProcess(second);
+}
+
+TEST_CASE("Two threads changing two device ranges of a CPU page leave it watched if either is",
+          "[buffer_ports][page_watch]") {
+    AliasedFixture f{false};
+    constexpr int rounds = 20000;
+    int wrong = 0;
+    // In every round one range goes from 0 to 1 and the other from 1 to 0.
+    f.device.UpdatePagesCachedCount(f.Tile, 0x1000, 1);
+    RunTogether(
+        rounds,
+        [&](int i) { f.device.UpdatePagesCachedCount(f.Live, 0x1000, i % 2 == 0 ? 1 : -1); },
+        [&](int i) { f.device.UpdatePagesCachedCount(f.Tile, 0x1000, i % 2 == 0 ? -1 : 1); },
+        [&](int) { wrong += f.Watched(f.Live) ? 0 : 1; });
+    CHECK(wrong == 0);
+    // Now both go up, then both down.
+    f.device.UpdatePagesCachedCount(f.Tile, 0x1000, -1);
+    CHECK_FALSE(f.Watched(f.Live));
+    wrong = 0;
+    const auto both = [&](DAddr address) {
+        return [&f, address](int i) {
+            f.device.UpdatePagesCachedCount(address, 0x1000, i % 2 == 0 ? 1 : -1);
+        };
+    };
+    RunTogether(rounds, both(f.Live), both(f.Tile),
+                [&](int i) { wrong += f.Watched(f.Live) == (i % 2 == 0) ? 0 : 1; });
+    CHECK(wrong == 0);
+}
+
+TEST_CASE("Two threads changing parts of one device page leave it watched if either is",
+          "[buffer_ports][page_watch]") {
+    AliasedFixture f{false};
+    int wrong = 0;
+    f.device.UpdatePagesCachedCount(f.Live + 0x800, 0x100, 1);
+    RunTogether(
+        20000,
+        [&](int i) { f.device.UpdatePagesCachedCount(f.Live, 0x100, i % 2 == 0 ? 1 : -1); },
+        [&](int i) { f.device.UpdatePagesCachedCount(f.Live + 0x800, 0x100, i % 2 == 0 ? -1 : 1); },
+        [&](int) { wrong += f.Watched(f.Live) ? 0 : 1; });
+    CHECK(wrong == 0);
+}
+
+TEST_CASE("A device range mapped or unmapped while another changes leaves the page's watch right",
+          "[buffer_ports][page_watch]") {
+    AliasedFixture f{false};
+    f.device.Unmap(f.Tile, f.Size);
+    f.tile_mapped = false;
+    int wrong_mapped = 0;
+    int wrong_unmapped = 0;
+    f.device.UpdatePagesCachedCount(f.Live, f.Size, 1);
+    RunTogether(
+        8000,
+        [&](int i) {
+            // Alone on the memory when this may begin.
+            f.device.UpdatePagesCachedCount(f.Live, f.Size, i % 2 == 0 ? -1 : 1);
+        },
+        [&](int i) {
+            if (i % 2 == 0) {
+                f.device.Map(f.Tile, f.Live, f.Size, f.asid, true);
+                f.device.UpdatePagesCachedCount(f.Tile, f.Size, 1);
+            } else {
+                f.device.Unmap(f.Tile, f.Size); // still counted
+                f.device.UpdatePagesCachedCount(f.Tile, f.Size, -1);
+            }
+        },
+        [&](int i) {
+            int& wrong = i % 2 == 0 ? wrong_mapped : wrong_unmapped;
+            for (u64 offset = 0; offset < f.Size; offset += 0x1000) {
+                wrong += f.Watched(f.Live + offset) ? 0 : 1;
+            }
+        });
+    CHECK(wrong_mapped == 0);
+    CHECK(wrong_unmapped == 0);
+    f.device.UpdatePagesCachedCount(f.Live, f.Size, -1);
+    CHECK_FALSE(f.Watched(f.Live));
+}
+
+TEST_CASE("A count let go after the unmap is not left on the device page",
+          "[buffer_ports][page_watch]") {
+    AliasedFixture f{false};
+    constexpr u64 other = 0x30000;
+    f.device.UpdatePagesCachedCount(f.Tile, f.Size, 1);
+    REQUIRE(f.Watched(f.Live));
+    f.device.Unmap(f.Tile, f.Size);
+    f.tile_mapped = false;
+    // Nothing caches the page any more.
+    CHECK_FALSE(f.Watched(f.Live));
+    CHECK(f.device.IsRangeCached(f.Tile, f.Size));
+
+    SECTION("before the address is used again") {
+        f.device.UpdatePagesCachedCount(f.Tile, f.Size, -1);
+        CHECK_FALSE(f.device.IsRangeCached(f.Tile, 0x1000));
+        f.device.Map(f.Tile, other, f.Size, f.asid, true);
+        CHECK_FALSE(f.Watched(other));
+        f.device.UpdatePagesCachedCount(f.Tile, f.Size, 1);
+        CHECK(f.Watched(other));
+        f.device.UpdatePagesCachedCount(f.Tile, f.Size, -1);
+        CHECK_FALSE(f.Watched(other));
+    }
+    SECTION("after") {
+        // The new page is watched for the count that is still there.
+        f.device.Map(f.Tile, other, f.Size, f.asid, true);
+        CHECK(f.Watched(other));
+        f.device.UpdatePagesCachedCount(f.Tile, f.Size, 1);
+        f.device.UpdatePagesCachedCount(f.Tile, f.Size, -1);
+        CHECK(f.Watched(other));
+        f.device.UpdatePagesCachedCount(f.Tile, f.Size, -1);
+        CHECK_FALSE(f.Watched(other));
+    }
+    f.device.Unmap(f.Tile, f.Size);
+}
+
+TEST_CASE("Memory mapped at a device address a buffer still tracks is watched",
+          "[buffer_ports][page_watch]") {
+    AliasedFixture f;
+    constexpr u64 other = 0x30000;
+    constexpr u32 value = 0x3EA21A24;
+    // Memory destroyed (nvhost_as_gpu::Nx2Release): only the SMMU unmap's InvalidateRegion, which
+    // keeps tracked pages tracked.
+    f.cache->WriteMemory(f.Tile, f.Size, true, true);
+    f.device.Unmap(f.Tile, f.Size);
+    f.device.Map(f.Tile, other, f.Size, f.asid, true);
+    CHECK(f.GpuRead(f.tile, f.Tile + 0x40) == 0);
+    CHECK(f.Watched(other));
+    f.CpuWrite(other + 0x40, value);
+    CHECK(f.GpuRead(f.tile, f.Tile + 0x40) == value);
+}
+
+namespace {
+
+/// What RasterizerVulkan does in the buffer cache for the SMMU and for Switch 2 device ranges.
+template <typename C>
+class CacheRasterizer final : public ReadRasterizer<C> {
+public:
+    explicit CacheRasterizer(C& cache_) : ReadRasterizer<C>{cache_}, cache{cache_} {}
+
+    void InvalidateRegion(DAddr address, u64 size, VideoCommon::CacheType) override {
+        cache.WriteMemory(address, size, true, true);
+    }
+    bool DropMemory(DAddr address, u64 size,
+                    VideoCommon::CacheType = VideoCommon::CacheType::All) override {
+        cache.WriteMemory(address, size, false);
+        cache.ForgetRange(address, size);
+        return true;
+    }
+    void SyncOperation(std::function<void()>&& func) override {
+        operations.push_back(std::move(func));
+    }
+    /// The next fence, with nothing to wait for or once the host GPU is there.
+    void Fence() {
+        for (auto& operation : std::exchange(operations, {})) {
+            operation();
+        }
+    }
+
+private:
+    C& cache;
+    std::vector<std::function<void()>> operations;
+};
+
+/// Frees a tile's device range as nvhost_as_gpu::Nx2ReclaimTiles does.
+void ReclaimTile(AliasedFixture& f) {
+    CacheRasterizer rasterizer{*f.cache};
+    f.device.BindInterface(&rasterizer);
+    int freed = 0;
+    Service::Nvidia::Devices::Nx2ReclaimRange(
+        std::make_shared<Service::Nvidia::Devices::Nx2ReclaimedRanges>(), rasterizer, f.device,
+        {f.Tile, f.Size, 0x10000}, [&freed](u64, u64) { ++freed; });
+    rasterizer.Fence();
+    CHECK(freed == 1);
+    f.device.BindInterface(&f.rasterizer);
+    f.tile_mapped = false;
+}
+
+void GpuWrite(AliasedFixture& f, VideoCommon::BufferId id, DAddr address, u8 value) {
+    auto& buffer = Access::Get(*f.cache, id);
+    std::memset(buffer.bytes.data() + (address - buffer.CpuAddr()), value, 0x100);
+    Access::MarkWritten(*f.cache, id, address, 0x100);
+}
+
+} // namespace
+
+TEST_CASE("Reclaiming a tile's device range leaves newer data in its memory",
+          "[buffer_ports][nx2_tiles]") {
+    AliasedFixture f;
+    GpuWrite(f, f.tile, f.Tile + 0x1000, 0x11);
+    // The same memory is written through its other range since.
+    SECTION("by an engine") {
+        std::array<u8, 0x100> data;
+        data.fill(0x22);
+        f.device.WriteBlock(f.Live + 0x1000, data.data(), data.size());
+        f.cache->WriteMemory(f.Live + 0x1000, data.size(), true, true);
+    }
+    SECTION("by the GPU, and read back") {
+        GpuWrite(f, f.live, f.Live + 0x1000, 0x22);
+        f.cache->DownloadMemory(f.Live, f.Size);
+    }
+    REQUIRE(f.guest[0x1000] == 0x22);
+    ReclaimTile(f);
+    CHECK(f.guest[0x1000] == 0x22);
+    // Nor do downloads that were already queued land.
+    CHECK_FALSE(Access::Pending(*f.cache, f.Tile, f.Size));
+    f.cache->PopAsyncFlushes();
+    f.cache->FinishReadDownloads(f.Tile, f.Size);
+    f.cache->DownloadMemory(f.Tile, f.Size);
+    CHECK(f.guest[0x1000] == 0x22);
+    CHECK(f.Watched(f.Live));
+}
+
+TEST_CASE("A reclaimed device address shows nothing of its previous use",
+          "[buffer_ports][nx2_tiles]") {
+    AliasedFixture f;
+    constexpr u64 other = 0x30000;
+    constexpr u32 value = 0x3EA21A24;
+    GpuWrite(f, f.tile, f.Tile + 0x1000, 0x11);
+    REQUIRE_FALSE(Access::ArmsReadTrap(*f.cache, f.Tile + 0x1000));
+    ReclaimTile(f);
+    CHECK_FALSE(f.device.IsAnyPageCached(f.Tile, f.Size));
+    CHECK(Access::ArmsReadTrap(*f.cache, f.Tile + 0x1000));
+
+    std::memset(f.bytes + (other - 0x10000), 0x33, f.Size);
+    f.device.Map(f.Tile, other, f.Size, f.asid, true);
+    f.tile_mapped = true;
+    CHECK(f.GpuRead(f.tile, f.Tile + 0x1000) == 0x33333333);
+    CHECK(f.Watched(other));
+    f.CpuWrite(other + 0x1000, value);
+    CHECK(f.GpuRead(f.tile, f.Tile + 0x1000) == value);
+    CHECK(f.guest[0x1000] == 0);
+}
+
+TEST_CASE("Device ranges freed oldest first past the idle tile limit always fit the space",
+          "[buffer_ports][nx2_tiles]") {
+    AliasedFixture f{false};
+    constexpr u64 limit = Service::Nvidia::Devices::Nx2IdleTileLimit;
+    std::deque<std::pair<DAddr, u64>> held;
+    u64 bytes = 0;
+    u32 random = 1;
+    int failed = 0;
+    for (int i = 0; i < 100000; ++i) {
+        random = random * 1664525 + 1013904223;
+        const u64 size = 0x20000 * (1 + (random >> 16) % 96); // up to 12 MiB
+        const DAddr address = f.device.Allocate(size);
+        failed += address == 0 ? 1 : 0;
+        held.emplace_back(address, size);
+        bytes += size;
+        while (bytes > limit) {
+            f.device.Free(held.front().first, held.front().second);
+            bytes -= held.front().second;
+            held.pop_front();
+        }
+    }
+    CHECK(failed == 0);
+}
+
+namespace {
+
+/// Device ranges made and freed as nvhost_as_gpu does, and a GPU mapping whose streams run past
+/// its end. The process memory is all 0x33.
+struct OverrunFixture : BasicFixture<AliasRuntime, AliasCache> {
+    static constexpr GPUVAddr Gpu = 0x4000000;
+    static constexpr u32 Filled = 0x33333333;
+
+    Tegra::Control::ChannelState state{0};
+    std::optional<VideoCommon::BufferCacheChannelInfo> channel;
+    CacheRasterizer<AliasCache> caches{*cache};
+    std::shared_ptr<Service::Nvidia::Devices::Nx2ReclaimedRanges> reclaimed =
+        std::make_shared<Service::Nvidia::Devices::Nx2ReclaimedRanges>();
+    std::vector<DAddr> freed;
+
+    OverrunFixture() {
+        state.memory_manager = &*memory;
+        state.payload.emplace(system, *memory, state);
+        channel.emplace(state);
+        std::memset(bytes, 0x33, 0x40000);
+        (void)device.Allocate(0x400000); // the fixture's own device range lies there
+        device.BindInterface(&caches);
+    }
+    ~OverrunFixture() {
+        device.BindInterface(&rasterizer);
+    }
+
+    DAddr Map(u64 cpu_address, u64 size) {
+        const DAddr address = device.Allocate(Service::Nvidia::Devices::Nx2DeviceSpace(size));
+        device.Map(address, cpu_address, size, asid, true);
+        Service::Nvidia::Devices::Nx2DropDeviceSpace(caches, address, size);
+        return address;
+    }
+    void Reclaim(DAddr address, u64 size) {
+        Service::Nvidia::Devices::Nx2ReclaimRange(reclaimed, caches, device, {address, size, 0},
+                                                  [this](u64 start, u64 bytes_) {
+                                                      device.Free(start, bytes_);
+                                                      freed.push_back(start);
+                                                  });
+    }
+    /// A draw whose vertex stream starts at Gpu.
+    void Draw(u32 size) {
+        REQUIRE(Access::VertexStream(*cache, *channel, Gpu, size).size == size);
+    }
+};
+
+} // namespace
+
+TEST_CASE("What ran past a small tile is not found in the padding of its device range",
+          "[buffer_ports][nx2_tiles]") {
+    OverrunFixture f;
+    const DAddr address = f.Map(0x20000, 0x10000);
+    f.memory->Map(f.Gpu, address, 0x10000, Tegra::PTEKind::PITCH, false);
+    f.Draw(0x20000);
+    REQUIRE(f.device.IsAnyPageCached(address + 0x10000, 0x10000));
+    f.memory->Unmap(f.Gpu, 0x10000);
+    f.Reclaim(address, 0x10000);
+    f.caches.Fence();
+    REQUIRE(f.freed == std::vector{address});
+    CHECK_FALSE(f.device.IsAnyPageCached(address, 0x20000));
+}
+
+TEST_CASE("What ran into a free device range is not found by its next user",
+          "[buffer_ports][nx2_tiles]") {
+    OverrunFixture f;
+    const DAddr before = f.Map(0x10000, 0x20000);
+    const DAddr address = f.Map(0x10000, 0x20000);
+    REQUIRE(address == before + 0x20000);
+    f.memory->Map(f.Gpu, before, 0x20000, Tegra::PTEKind::PITCH, false);
+    f.Reclaim(address, 0x20000);
+    f.caches.Fence();
+    REQUIRE(f.freed.size() == 1);
+    f.Draw(0x40000);
+    REQUIRE(f.device.IsAnyPageCached(address, 0x20000));
+    REQUIRE(f.Map(0x30000, 0x20000) == address);
+    // A guest read of the new tile's memory gets it as it is.
+    f.cache->DownloadMemory(address, 0x20000);
+    CHECK(std::ranges::all_of(std::span{f.bytes + 0x20000, 0x20000},
+                              [](u8 value) { return value == 0x33; }));
+    CHECK(Access::Read(*f.cache, address + 0x800) == f.Filled);
+    CHECK(Access::Read(*f.cache, address + 0x10800) == f.Filled);
+    f.device.Unmap(address, 0x20000);
+    f.device.Unmap(before, 0x20000);
+}
+
+TEST_CASE("A device range a stream ran into while it was reclaimed is freed with a later one",
+          "[buffer_ports][nx2_tiles]") {
+    OverrunFixture f;
+    const DAddr before = f.Map(0x10000, 0x20000);
+    const DAddr address = f.Map(0x10000, 0x20000);
+    const DAddr later = f.Map(0x30000, 0x10000);
+    REQUIRE(address == before + 0x20000);
+    f.memory->Map(f.Gpu, before, 0x20000, Tegra::PTEKind::PITCH, false);
+    f.Reclaim(address, 0x20000);
+    f.Draw(0x40000);
+    f.caches.Fence();
+    CHECK(f.freed.empty());
+    CHECK(f.reclaimed->GetStats().waiting == 1);
+    f.Reclaim(later, 0x10000);
+    f.caches.Fence();
+    CHECK(f.freed == std::vector{address, later});
+    CHECK(f.reclaimed->GetStats().waiting == 0);
+    CHECK_FALSE(f.device.IsAnyPageCached(address, 0x20000));
+    f.device.Unmap(before, 0x20000);
 }
