@@ -17,6 +17,7 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wshadow"
 #endif
+#include "dynarmic/interface/A32/a32.h"
 #include "dynarmic/interface/A64/a64.h"
 #include "dynarmic/interface/exclusive_monitor.h"
 #ifdef __GNUC__
@@ -341,4 +342,59 @@ TEST_CASE("JIT: GetFirstRegisters and SetFirstRegisters round-trip X0..X7", "[ji
         CHECK(jit.GetRegister(i) == expected[i]);
     }
     CHECK(jit.GetRegister(8) == 0xDEAD'BEEF'CAFE'BABEull);
+}
+
+TEST_CASE("JIT: A32 VRINTA.F32 records FPSCR.IDC on subnormal lanes even when FPSCR.FZ is clear",
+          "[jit][round_int]") {
+    struct A32RoundEnv final : A32::UserCallbacks {
+        u32 instruction{};
+        A32::Jit* jit{};
+
+        u64 MemoryRead(A32::VAddr vaddr, size_t) override {
+            if (vaddr == 0x1000) {
+                return instruction;
+            }
+            if (vaddr == 0x1004) {
+                return 0xEF00'0000u; // SVC #0
+            }
+            return 0;
+        }
+        void MemoryWrite(A32::VAddr, u64, size_t) override {}
+        void CallSVC(u32) override {
+            jit->HaltExecution();
+        }
+        void ExceptionRaised(A32::VAddr, A32::Exception) override {
+            jit->HaltExecution();
+        }
+        void AddTicks(u64) override {}
+        u64 GetTicksRemaining() override {
+            return 1000;
+        }
+    };
+
+    A32RoundEnv env;
+    env.instruction = 0xF3BA'0542u; // VRINTA.F32 Q0, Q1
+    ExclusiveMonitor monitor{1};
+    A32::UserConfig config{};
+    config.arch_version = A32::ArchVersion::v8;
+    config.callbacks = &env;
+    config.global_monitor = &monitor;
+    config.enable_cycle_counting = false;
+    A32::Jit jit{config};
+    env.jit = &jit;
+
+    jit.Regs()[15] = 0x1000;
+    jit.SetCpsr(0x0000'0010u); // User mode, ARM
+    jit.SetFpscr(0);           // Guest FPSCR.FZ == 0 (ASIMD standard value forces FZ == 1)
+    jit.ExtRegs()[4] = 0x8000'0001u; // Q1.S0 = -subnormal
+    jit.ExtRegs()[5] = 0x3F00'0000u; // Q1.S1 = +0.5 -> +1.0
+    jit.ExtRegs()[6] = 0xBF00'0000u; // Q1.S2 = -0.5 -> -1.0
+    jit.ExtRegs()[7] = 0x0000'0000u; // Q1.S3 = +0.0
+    jit.Run();
+
+    CHECK(jit.ExtRegs()[0] == 0x8000'0000u);
+    CHECK(jit.ExtRegs()[1] == 0x3F80'0000u);
+    CHECK(jit.ExtRegs()[2] == 0xBF80'0000u);
+    CHECK(jit.ExtRegs()[3] == 0x0000'0000u);
+    CHECK((jit.Fpscr() & 0x80u) == 0x80u);
 }

@@ -2030,10 +2030,12 @@ template<size_t fsize>
 void EmitFPVectorRoundInt(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     const auto rounding = FP::RoundingMode(inst->GetArg(1).GetU8());
     const bool exact = inst->GetArg(2).GetU1();
+    const bool fpcr_controlled = inst->GetArg(3).GetU1();
 
     if constexpr (fsize != 16) {
         if (code.HasHostFeature(HostFeature::SSE41) && !exact &&
-            (rounding != FP::RoundingMode::ToNearest_TieAwayFromZero || !ctx.FPCR().FZ())) {
+            (rounding != FP::RoundingMode::ToNearest_TieAwayFromZero ||
+             !ctx.FPCR(fpcr_controlled).FZ())) {
             if (rounding != FP::RoundingMode::ToNearest_TieAwayFromZero) {
                 const auto round_imm = ConvertRoundingModeToX64Immediate(rounding);
                 EmitTwoOpVectorOperation<fsize, DefaultIndexer, 3>(code, ctx, inst, [&](const Xbyak::Xmm& result, const Xbyak::Xmm& xmm_a) {
