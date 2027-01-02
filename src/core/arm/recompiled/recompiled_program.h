@@ -4,9 +4,18 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
+#include <filesystem>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <span>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "common/common_types.h"
@@ -19,6 +28,7 @@ class KProcess;
 namespace Recompiler {
 class FaultRange;
 class Image;
+struct Module;
 } // namespace Recompiler
 
 namespace Core {
@@ -46,7 +56,7 @@ public:
         return index < table.size() && (table[index] != table[0] || resumes[index] != 0);
     }
     /// Runs until the guest is somewhere built code can't go on, makes a system call, or is asked to halt.
-    void Run(Recompiler::GuestState& state) const;
+    void Run(Recompiler::GuestState& state, std::size_t core) const;
     /// The program's code changed: what was built from the old code isn't used any more.
     void Invalidate(u64 address, u64 size);
 
@@ -68,13 +78,25 @@ private:
         std::vector<u8> image;
         u64 text_offset{};
         u64 text_size{};
+        std::filesystem::path folder;
+        std::unique_ptr<Recompiler::Module> source;
+        std::vector<std::pair<u32, u32>> places; ///< Where the code is entered or goes on, and in which function
         std::unique_ptr<Recompiler::Image> code;
-        std::unique_ptr<Recompiler::FaultRange> faults;
+        /// Functions that look first whether the GPU watches a page. They took the place of `code`'s.
+        std::vector<std::unique_ptr<Recompiler::Image>> checked;
+        std::vector<std::unique_ptr<Recompiler::FaultRange>> faults;
+        std::unordered_map<u32, u32> refused; ///< Accesses to watched pages by function, until it is checked
+        std::vector<u32> wanted;              ///< Functions to build with a check
     };
 
     /// Emulation goes on with zeros where a game reads what it never mapped. So does built code: the
     /// page gets memory of its own until the game maps it.
     bool OpenNothing(u64 address) const;
+    bool OnFault(Module& module, const Recompiler::Image& code, u64 address, std::optional<bool> write, u64 pc);
+    void WatchFaults(Module& module, const Recompiler::Image& code);
+    /// Puts functions with a check in the place of the ones without.
+    bool UseChecked(Module& module, std::span<const std::vector<u8>> objects);
+    void BuildChecked(std::stop_token stop);
 
     Kernel::KProcess& process;
     std::vector<Module> modules;
@@ -83,10 +105,19 @@ private:
     std::vector<Recompiler::Code> resumed;
     u64 code_begin{};
     u64 memory{};
+    struct Fault {
+        u32 times{};
+        u64 ticks{};
+        std::set<u64> pages;
+    };
+    std::mutex faults_mutex;
+    std::condition_variable_any faults_wanted;
+    std::map<std::pair<const Module*, u32>, Fault> fault_counts; ///< By function, with the stats
     std::unique_ptr<Stop[]> stops; ///< Like `table`. The first is for everything outside the modules
     std::atomic<u64> built_total{};
     std::atomic<u64> emulated_total{};
     std::atomic<u64> next_report{};
+    std::jthread checker; ///< Last, so that it ends first
 };
 
 } // namespace Core

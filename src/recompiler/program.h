@@ -60,4 +60,7 @@ void ReadTables(Module& module);
 /// is none only splits a function in two: the parts go on to each other, so the code stays right.
 Program FindFunctions(const Module& module);
 
+/// Finds again some functions of a program of which only the starts are known. The others are empty.
+Program FindFunctions(const Module& module, std::span<const u32> starts, std::span<const u32> wanted);
+
 } // namespace Recompiler

@@ -785,6 +785,7 @@ struct Memory::Impl {
             return;
         }
 #endif
+        std::unique_lock<std::mutex> open_lock; // Until the page types are changed too
 #ifdef HAS_NATIVE_PAGE_PROTECTION
         std::unique_lock lock{nce_page_mutex, std::defer_lock};
         if (nce_pages) {
@@ -805,6 +806,7 @@ struct Memory::Impl {
         } else
 #endif
         if (current_page_table->fastmem_arena) {
+            open_lock = LockPageOpening();
             Common::MemoryPermission perm{};
             const bool nx2_no_reactive = Nx2NoReactiveForRasterizerCache();
             const bool reactive_flushing =
@@ -842,6 +844,7 @@ struct Memory::Impl {
 
     void ApplyClaim(u64 page_begin, u64 page_end, PageClaim claim) override {
         // An owner can outlive a mapping. Never give host access to the unmapped placeholder.
+        const auto open_lock = LockPageOpening();
         const auto& entries = current_page_table->entries;
         u64 page = page_begin;
         while (current_page_table->fastmem_arena && page < page_end) {
@@ -2040,7 +2043,7 @@ struct Memory::Impl {
             // Opened for reading first. An access that is refused again while the page is still open
             // for that is a write.
             static thread_local u64 last{};
-            std::scoped_lock lock{read_open_mutex};
+            std::scoped_lock lock{page_open_mutex};
             write = last == host_address && read_open_any.load() &&
                     read_open_pages.GetOrDefault(address >> LICHII_PAGEBITS).load(std::memory_order_relaxed) != 0;
             last = host_address;
@@ -2059,10 +2062,10 @@ struct Memory::Impl {
                 }
                 continue; // Opened below once nothing watches it
             }
+            const u64 page = address >> LICHII_PAGEBITS;
             if (watched) {
-                const u64 page = address >> LICHII_PAGEBITS;
                 {
-                    std::scoped_lock lock{read_open_mutex};
+                    std::scoped_lock lock{page_open_mutex};
                     if (read_open_pages.size() == 0) {
                         read_open_pages.ResizeAndClear(current_page_table->entries.size());
                     }
@@ -2070,24 +2073,25 @@ struct Memory::Impl {
                     read_open_any.store(true);
                 }
                 DownloadFromRasterizer(address, LICHII_PAGESIZE);
-                std::scoped_lock lock{read_open_mutex};
-                if (read_open_pages.GetAndFault(page).load(std::memory_order_relaxed) == 0) {
-                    continue; // The GPU wrote it again meanwhile
-                }
-                host_buffer->Protect(address, LICHII_PAGESIZE, Common::MemoryPermission::Read);
             } else {
                 ResetPageWatch(address, LICHII_PAGESIZE);
-                host_buffer->Protect(address, LICHII_PAGESIZE, Common::MemoryPermission::ReadWrite);
             }
-            const bool still = entry.Type() == Common::PageType::RasterizerCachedMemory;
-            if (still == watched) {
-                return true;
+            // Under the lock, as the protection and the type of a page don't change at once
+            std::scoped_lock lock{page_open_mutex};
+            if ((entry.Type() == Common::PageType::RasterizerCachedMemory) != watched ||
+                (watched && read_open_pages.GetAndFault(page).load(std::memory_order_relaxed) == 0)) {
+                continue; // The GPU started or stopped to watch it, or wrote it again meanwhile
             }
-            if (still) {
-                host_buffer->Protect(address, LICHII_PAGESIZE, Common::MemoryPermission::Read);
-            }
+            host_buffer->Protect(address, LICHII_PAGESIZE,
+                                 watched ? Common::MemoryPermission::Read : Common::MemoryPermission::ReadWrite);
+            return true;
         }
         return true;
+    }
+
+    /// Built code opens pages: changing what the GPU watches keeps others out until it is done.
+    std::unique_lock<std::mutex> LockPageOpening() {
+        return page_opening ? std::unique_lock{page_open_mutex} : std::unique_lock<std::mutex>{};
     }
 
     /// The GPU wrote these pages: built code's next read of one it had opened has to ask again.
@@ -2097,7 +2101,7 @@ struct Memory::Impl {
         }
         vaddr &= 0xffffffffffffULL;
         const u64 page_end = ((vaddr + size - 1) >> LICHII_PAGEBITS) + 1;
-        std::scoped_lock lock{read_open_mutex};
+        std::scoped_lock lock{page_open_mutex};
         u64 run = page_end;
         for (u64 page = vaddr >> LICHII_PAGEBITS; page <= page_end; ++page) {
             const bool open = page < page_end &&
@@ -2347,7 +2351,8 @@ struct Memory::Impl {
     static constexpr u8 WatchHoldAfter = 8;
     Common::SparseLargeVector<std::atomic<u8>> page_watch_states;
     /// Watched pages built code may read without a trap until the GPU writes them
-    std::mutex read_open_mutex;
+    std::mutex page_open_mutex;
+    bool page_opening{}; ///< Set before the game starts
     std::atomic<bool> read_open_any{};
     Common::SparseLargeVector<std::atomic<u8>> read_open_pages;
     std::span<Core::GPUDirtyMemoryManager> gpu_dirty_managers;
@@ -2679,6 +2684,10 @@ std::optional<u64> Memory::RecoverNceAccess(u64 fault_address, bool write,
     return impl->RecoverNceAccess(fault_address, write, prior_trap, guest_unmapped);
 }
 #endif
+
+void Memory::AllowPageOpening() {
+    impl->page_opening = true;
+}
 
 bool Memory::OpenTrackedPage(u64 host_address, std::optional<bool> write) {
     return impl->OpenTrackedPage(host_address, write);

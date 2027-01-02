@@ -13,8 +13,8 @@ namespace Recompiler {
 
 /// Answers an access to a protected page from built code, outside the signal and on the thread and
 /// stack that made it. True: the page is open now, and the access is made again. gVisor doesn't tell
-/// whether it was a write: `write` is empty then.
-using FaultHandler = std::function<bool(u64 address, std::optional<bool> write)>;
+/// whether it was a write: `write` is empty then. `pc` is the host instruction.
+using FaultHandler = std::function<bool(u64 address, std::optional<bool> write, u64 pc)>;
 
 /// Sends the faults of a range of built code to a handler until it is destroyed.
 class FaultRange {

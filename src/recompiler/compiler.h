@@ -15,7 +15,7 @@
 namespace Recompiler {
 
 struct CompileResult {
-    std::vector<u8> object; ///< Functions are named f_<offset in hex>; `guest_base` is the module's base
+    std::vector<u8> object; ///< Functions are named f_<offset in hex>, checked ones c_<offset>; `guest_base` is the module's base
     std::string error;
     std::vector<u32> unstarted; ///< Functions whose first instruction is left to emulation
     std::vector<std::pair<u32, u32>> resumes; ///< Places a function can go on from, and the function
@@ -25,5 +25,9 @@ struct CompileResult {
 /// Builds functions of a program for this PC as one unit.
 CompileResult Compile(const Module& module, const Program& program, const ProgramUsage& usage,
                       std::span<const Function* const> functions, bool print = false);
+
+/// Builds functions to take the place of ones Compile built, with a check before each memory access for
+/// a page the GPU watches. They need nothing but where the program's functions start.
+CompileResult CompileChecked(const Module& module, std::span<const u32> starts, std::span<const u32> functions);
 
 } // namespace Recompiler

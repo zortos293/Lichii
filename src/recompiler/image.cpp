@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2027 Lichii Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <cstring>
@@ -73,6 +75,15 @@ u8* Reserve(size_t size) {
 #endif
 }
 
+bool SetWritable(u8* page, size_t size, bool writable) {
+#ifdef _WIN32
+    DWORD old{};
+    return VirtualProtect(page, size, writable ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ, &old);
+#else
+    return mprotect(page, size, PROT_READ | PROT_EXEC | (writable ? PROT_WRITE : 0)) == 0;
+#endif
+}
+
 bool MakeExecutable(u8* memory, size_t text, size_t total) {
 #ifdef _WIN32
     DWORD old{};
@@ -87,7 +98,7 @@ bool MakeExecutable(u8* memory, size_t text, size_t total) {
 } // Anonymous namespace
 
 Image::Image(std::span<const std::span<const u8>> files, u64 guest_base,
-             const std::function<bool(u32)>& emulated) {
+             const std::function<bool(u32)>& emulated, const Image* rest) {
     std::vector<Object> objects;
     for (const auto file : files) {
         FileHeader header{};
@@ -122,7 +133,17 @@ Image::Image(std::span<const std::span<const u8>> files, u64 guest_base,
 
     // Code first, then what it reads, then the addresses it loads from a table
     constexpr size_t Page = 0x1000;
-    size_t at = 0;
+    constexpr size_t JumpSize = 8;
+    std::unordered_map<std::string_view, u64> globals;
+    std::unordered_map<std::string_view, u32> table;
+    for (const Object& object : objects) {
+        for (const Symbol& symbol : object.symbols) {
+            if ((symbol.info >> 4) != 0 && symbol.section == 0) {
+                table.emplace(object.names + symbol.name, static_cast<u32>(table.size()));
+            }
+        }
+    }
+    size_t at = rest ? table.size() * JumpSize : 0; // Jumps to the functions of `rest`, too far for a call
     for (const bool code : {true, false}) {
         for (Object& object : objects) {
             for (size_t i = 0; i < object.sections.size(); ++i) {
@@ -142,18 +163,7 @@ Image::Image(std::span<const std::span<const u8>> files, u64 guest_base,
         }
     }
     const size_t table_begin = at;
-    std::unordered_map<std::string_view, u64> globals;
-    std::unordered_map<std::string_view, u32> table;
-    size_t uses = 0;
-    for (const Object& object : objects) {
-        for (const Symbol& symbol : object.symbols) {
-            if ((symbol.info >> 4) != 0 && symbol.section == 0) {
-                table.emplace(object.names + symbol.name, static_cast<u32>(table.size()));
-            }
-        }
-        ++uses;
-    }
-    if (uses == 0) {
+    if (objects.empty()) {
         return;
     }
     total_size = Common::AlignUp(table_begin + table.size() * 8 + 8, Page);
@@ -179,7 +189,7 @@ Image::Image(std::span<const std::span<const u8>> files, u64 guest_base,
             const u64 place = base + object.places[symbol.section] - 1 + symbol.value;
             globals.emplace(name, place);
             u32 offset{};
-            if (name.starts_with("f_") &&
+            if ((name.starts_with("f_") || name.starts_with("c_")) &&
                 std::from_chars(name.data() + 2, name.data() + name.size(), offset, 16).ec == std::errc{}) {
                 functions.emplace(offset, reinterpret_cast<Code>(place));
             }
@@ -189,6 +199,21 @@ Image::Image(std::span<const std::span<const u8>> files, u64 guest_base,
     globals.emplace("roundf", reinterpret_cast<u64>(&RoundAway));
     globals.emplace("round", reinterpret_cast<u64>(&RoundAway64));
     for (const auto& [name, index] : table) {
+        u32 offset{};
+        if (rest && !globals.contains(name) && name.starts_with("f_") &&
+            std::from_chars(name.data() + 2, name.data() + name.size(), offset, 16).ec == std::errc{}) {
+            if (const Code code = rest->Find(offset)) {
+                const u64 target = reinterpret_cast<u64>(code);
+                std::memcpy(memory + table_begin + index * 8, &target, 8);
+                u8* const jump = memory + index * JumpSize;
+                const u32 distance = static_cast<u32>(table_begin + index * 8 - (index * JumpSize + 6));
+                jump[0] = 0xFF; // JMP [RIP + distance]
+                jump[1] = 0x25;
+                std::memcpy(jump + 2, &distance, 4);
+                globals.emplace(name, reinterpret_cast<u64>(jump));
+                continue;
+            }
+        }
         if (const auto it = globals.find(name); it != globals.end()) {
             std::memcpy(memory + table_begin + index * 8, &it->second, 8);
         }
@@ -249,6 +274,10 @@ Image::Image(std::span<const std::span<const u8>> files, u64 guest_base,
             return true;
         });
     }
+    for (const auto& [offset, code] : functions) {
+        places.emplace_back(reinterpret_cast<u64>(code), offset);
+    }
+    std::ranges::sort(places);
     if (!MakeExecutable(memory, text_size, total_size)) {
         error = "the code can't be made executable";
     }
@@ -262,6 +291,42 @@ Image::~Image() {
         munmap(memory, total_size);
 #endif
     }
+}
+
+bool Image::Replace(u32 offset, Code code) {
+    // Compile leaves room for a long jump before a function, and a first instruction that isn't
+    // shorter than the jump there. Both bytes of that one change at once.
+    constexpr u64 Page = 0x1000;
+    constexpr u64 Room = 16;
+    constexpr u16 JumpToRoom = 0xEEEB; // JMP -18
+    u8* const start = reinterpret_cast<u8*>(Find(offset));
+    if (!start || (reinterpret_cast<u64>(start) & 1) != 0) {
+        return false;
+    }
+    u8* const page = reinterpret_cast<u8*>(reinterpret_cast<u64>(start - Room) & ~(Page - 1));
+    const size_t size = Common::AlignUp(static_cast<u64>(start + 2 - page), Page);
+    if (!SetWritable(page, size, true)) {
+        return false;
+    }
+    const u64 target = reinterpret_cast<u64>(code);
+    std::array<u8, 14> jump{0xFF, 0x25}; // JMP [RIP], and the address
+    std::memcpy(jump.data() + 6, &target, 8);
+    std::memcpy(start - Room, jump.data(), jump.size());
+    std::atomic_ref{*reinterpret_cast<u16*>(start)}.store(JumpToRoom, std::memory_order_seq_cst);
+    return SetWritable(page, size, false);
+}
+
+std::optional<u32> Image::FunctionAt(u64 host) const {
+    const auto it = std::ranges::upper_bound(places, host, {}, &std::pair<u64, u32>::first);
+    return it == places.begin() ? std::nullopt : std::optional{std::prev(it)->second};
+}
+
+std::vector<u32> Image::Functions() const {
+    std::vector<u32> offsets;
+    for (const auto& [place, offset] : places) {
+        offsets.push_back(offset);
+    }
+    return offsets;
 }
 
 Code Image::Find(u32 offset) const {

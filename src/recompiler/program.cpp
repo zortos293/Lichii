@@ -168,6 +168,21 @@ public:
         return program;
     }
 
+    Program Run(std::span<const u32> starts, std::span<const u32> wanted) {
+        entries.insert(starts.begin(), starts.end());
+        Program program;
+        for (const u32 start : entries) {
+            if (std::ranges::find(wanted, start) != wanted.end()) {
+                if (auto function = Walk(start)) {
+                    program.functions.push_back(std::move(*function));
+                    continue;
+                }
+            }
+            program.functions.emplace_back().entry = start;
+        }
+        return program;
+    }
+
 private:
     void Add(s64 entry) {
         if (module.InText(entry)) {
@@ -492,6 +507,10 @@ const Function* Program::Find(u32 entry) const {
 
 Program FindFunctions(const Module& module) {
     return Finder{module}.Run();
+}
+
+Program FindFunctions(const Module& module, std::span<const u32> starts, std::span<const u32> wanted) {
+    return Finder{module}.Run(starts, wanted);
 }
 
 } // namespace Recompiler

@@ -17,6 +17,13 @@ using Code = __attribute__((sysv_abi)) void (*)(GuestState*, u32 resume);
 /// Set in `pc` when the code stopped there, instead of returning to its caller.
 constexpr u64 StoppedMark = u64{1} << 63;
 
+/// Accesses to pages the GPU watches, from functions built with a check before each access.
+struct WatchedMemory {
+    __attribute__((sysv_abi)) void (*read)(GuestState*, u64 address, u32 size, void* to);
+    __attribute__((sysv_abi)) void (*write)(GuestState*, u64 address, u32 size, const void* from);
+    __attribute__((sysv_abi)) void (*open)(GuestState*, u64 address); ///< For an atomic operation on it
+};
+
 /// What built code and the host share. A built function takes the registers from here and leaves them
 /// here; `pc` says where the guest goes on when it returns.
 struct GuestState {
@@ -36,6 +43,11 @@ struct GuestState {
     u64 tpidrro;
     u32 fpcr;
     u32 fpsr;
+    const u64* pages; ///< By guest page. Bits 1 and 2 are set where the GPU watches the page
+    u64 page_mask;    ///< Of the page numbers there are
+    const WatchedMemory* watched;
+    void* host;       ///< For `watched`
+    u32 core;
 };
 
 } // namespace Recompiler

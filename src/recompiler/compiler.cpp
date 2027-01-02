@@ -11,7 +11,6 @@
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
 #include <llvm/IR/IRBuilder.h>
-#include <llvm/IR/IntrinsicsX86.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/IntrinsicsX86.h>
 #include <llvm/IR/LLVMContext.h>
@@ -61,15 +60,12 @@ struct Flags {
     std::array<Value*, 4> parts{};
 };
 
-std::string NameOf(u32 entry) {
-    return fmt::format("f_{:x}", entry);
-}
-
 class Lifter {
 public:
     Lifter(llvm::Module& out_, const Module& module_, const Program& program_, const ProgramUsage& usage_,
-           CompileResult& result_)
-        : out{out_}, module{module_}, program{program_}, usage{usage_}, result{result_}, context{out.getContext()},
+           CompileResult& result_, bool checked_)
+        : out{out_}, module{module_}, program{program_}, usage{usage_}, result{result_}, checked{checked_},
+          context{out.getContext()},
           b{context}, i1{b.getInt1Ty()}, i8{b.getInt8Ty()}, i32{b.getInt32Ty()}, i64{b.getInt64Ty()},
           f32{b.getFloatTy()}, f64{b.getDoubleTy()}, quad{llvm::FixedVectorType::get(i64, 2)},
           ptr{b.getPtrTy()}, type{llvm::FunctionType::get(b.getVoidTy(), {ptr, i32}, false)},
@@ -84,13 +80,16 @@ public:
     }
 
     void Lift(const Function& source) {
-        function = Declare(source.entry);
+        function = checked ? Declare(source.entry, "c_{:x}") : Declare(source.entry);
         own = usage.functions.at(source.entry);
         function->setLinkage(llvm::Function::ExternalLinkage);
         // A page trap in the code is answered by a call from that place, so nothing lies below the
         // stack pointer, and no loop becomes a call of the C library.
         function->addFnAttr(llvm::Attribute::NoRedZone);
         function->addFnAttr("no-builtins");
+        // Room before it for a long jump, and a start that two bytes can replace with a jump to there
+        function->addFnAttr("patchable-function-prefix", "16");
+        function->addFnAttr("patchable-function", "prologue-short-redirect");
         entry = llvm::BasicBlock::Create(context, "entry", function);
         state = function->getArg(0);
         blocks.clear();
@@ -99,6 +98,7 @@ public:
         resumes.clear();
         unlifted.clear();
         paths.clear();
+        watched_value = nullptr;
         for (const Block& block : source.blocks) {
             paths[block.begin].kept.set();
             blocks[block.begin] = llvm::BasicBlock::Create(context, fmt::format("b_{:x}", block.begin), function);
@@ -263,8 +263,8 @@ private:
 
     // Flow
 
-    llvm::Function* Declare(u32 at) {
-        auto* callee = llvm::cast<llvm::Function>(out.getOrInsertFunction(NameOf(at), type).getCallee());
+    llvm::Function* Declare(u32 at, fmt::format_string<u32&> name = "f_{:x}") {
+        auto* callee = llvm::cast<llvm::Function>(out.getOrInsertFunction(fmt::format(name, at), type).getCallee());
         callee->addParamAttr(0, llvm::Attribute::NoAlias);
         callee->addParamAttr(0, llvm::Attribute::NonNull);
         callee->addParamAttr(0, llvm::Attribute::getWithDereferenceableBytes(context, sizeof(GuestState)));
@@ -708,7 +708,88 @@ private:
             return false;
         }
     }
+    Value* Watched(Value* address) {
+        auto* mask = Load(i64, offsetof(GuestState, page_mask));
+        auto* pages = Load(ptr, offsetof(GuestState, pages));
+        for (auto* same : {mask, pages}) { // They never change
+            same->setMetadata(llvm::LLVMContext::MD_invariant_load, llvm::MDNode::get(context, {}));
+        }
+        auto* page = b.CreateAnd(b.CreateLShr(address, 12), mask);
+        auto* entry_of = b.CreateLoad(i64, b.CreateGEP(i64, pages, page));
+        entry_of->setMetadata(llvm::LLVMContext::MD_tbaa, guest_tag);
+        return b.CreateICmpEQ(b.CreateAnd(entry_of, 6), b.getInt64(6));
+    }
+    llvm::FunctionCallee WatchedCall(size_t offset, llvm::ArrayRef<llvm::Type*> arguments) {
+        auto* to = b.CreateLoad(ptr, b.CreateConstInBoundsGEP1_64(i8, Load(ptr, offsetof(GuestState, watched)), offset));
+        return {llvm::FunctionType::get(b.getVoidTy(), arguments, false), to};
+    }
+    /// Room for the value of one access to a watched page.
+    llvm::AllocaInst* WatchedValue() {
+        if (!watched_value) {
+            llvm::IRBuilder<>::InsertPointGuard guard{b};
+            b.SetInsertPoint(slots_end);
+            watched_value = b.CreateAlloca(quad);
+        }
+        return watched_value;
+    }
+    /// Makes sure an atomic operation can reach the page.
+    Value* Open(Value* address) {
+        if (checked) {
+            auto* open = NewBlock("open");
+            auto* done = NewBlock("opened");
+            b.CreateCondBr(Watched(address), open, done)->setMetadata(llvm::LLVMContext::MD_prof, unlikely);
+            b.SetInsertPoint(open);
+            b.CreateCall(WatchedCall(offsetof(WatchedMemory, open), {ptr, i64}), {state, address});
+            b.CreateBr(done);
+            b.SetInsertPoint(done);
+        }
+        return address;
+    }
     Value* ReadMemory(const IR::Inst& inst, llvm::Type* as) {
+        if (!checked) {
+            return ReadOpenMemory(inst, as);
+        }
+        auto* address = Arg(inst, 1);
+        auto* ask = NewBlock("ask");
+        auto* open = NewBlock("open");
+        auto* done = NewBlock("read");
+        b.CreateCondBr(Watched(address), ask, open)->setMetadata(llvm::LLVMContext::MD_prof, unlikely);
+        b.SetInsertPoint(open);
+        auto* direct = ReadOpenMemory(inst, as);
+        b.CreateBr(done);
+        b.SetInsertPoint(ask);
+        b.CreateCall(WatchedCall(offsetof(WatchedMemory, read), {ptr, i64, i32, ptr}),
+                     {state, address, b.getInt32(as->getPrimitiveSizeInBits() / 8), WatchedValue()});
+        auto* asked = b.CreateLoad(as, WatchedValue());
+        b.CreateBr(done);
+        b.SetInsertPoint(done);
+        auto* value = b.CreatePHI(as, 2);
+        value->addIncoming(direct, open);
+        value->addIncoming(asked, ask);
+        return value;
+    }
+    void WriteMemory(const IR::Inst& inst) {
+        if (!checked) {
+            WriteOpenMemory(inst);
+            return;
+        }
+        auto* address = Arg(inst, 1);
+        auto* value = Arg(inst, 2);
+        auto* ask = NewBlock("ask");
+        auto* open = NewBlock("open");
+        auto* done = NewBlock("written");
+        b.CreateCondBr(Watched(address), ask, open)->setMetadata(llvm::LLVMContext::MD_prof, unlikely);
+        b.SetInsertPoint(open);
+        WriteOpenMemory(inst);
+        b.CreateBr(done);
+        b.SetInsertPoint(ask);
+        b.CreateStore(value, WatchedValue());
+        b.CreateCall(WatchedCall(offsetof(WatchedMemory, write), {ptr, i64, i32, ptr}),
+                     {state, address, b.getInt32(value->getType()->getPrimitiveSizeInBits() / 8), WatchedValue()});
+        b.CreateBr(done);
+        b.SetInsertPoint(done);
+    }
+    Value* ReadOpenMemory(const IR::Inst& inst, llvm::Type* as) {
         auto* load = b.CreateAlignedLoad(as, Pointer(inst), llvm::Align{1});
         load->setMetadata(llvm::LLVMContext::MD_tbaa, guest_tag);
         if (Ordered(inst, 2)) { // x86 loads are acquiring: only the compiler has to keep the order
@@ -717,7 +798,7 @@ private:
         }
         return load;
     }
-    void WriteMemory(const IR::Inst& inst) {
+    void WriteOpenMemory(const IR::Inst& inst) {
         const bool ordered = Ordered(inst, 3);
         if (ordered) {
             b.CreateFence(llvm::AtomicOrdering::Release, llvm::SyncScope::SingleThread);
@@ -730,6 +811,7 @@ private:
         }
     }
     Value* ReadExclusive(const IR::Inst& inst, unsigned bits) {
+        Open(Arg(inst, 1));
         auto* load = b.CreateAlignedLoad(IntType(bits), Pointer(inst), llvm::Align{bits / 8});
         load->setAtomic(llvm::AtomicOrdering::SequentiallyConsistent);
         Store(Arg(inst, 1), offsetof(GuestState, exclusive_address));
@@ -737,7 +819,7 @@ private:
         return bits == 128 ? b.CreateBitCast(load, quad) : load;
     }
     Value* WriteExclusive(const IR::Inst& inst, unsigned bits) {
-        auto* address = Arg(inst, 1);
+        auto* address = Open(Arg(inst, 1));
         auto* mine = b.CreateICmpEQ(Load(i64, offsetof(GuestState, exclusive_address)), address);
         auto* before = b.GetInsertBlock();
         auto* attempt = NewBlock("exclusive");
@@ -760,10 +842,12 @@ private:
         return status;
     }
     Value* Atomic(const IR::Inst& inst, llvm::AtomicRMWInst::BinOp op, unsigned bits) {
+        Open(Arg(inst, 1));
         return b.CreateAtomicRMW(op, Pointer(inst), Arg(inst, 2), llvm::Align{bits / 8},
                                  llvm::AtomicOrdering::SequentiallyConsistent);
     }
     Value* CompareAndSwap(const IR::Inst& inst, unsigned bits) {
+        Open(Arg(inst, 1));
         return b.CreateExtractValue(
             b.CreateAtomicCmpXchg(Pointer(inst), Arg(inst, 2), Arg(inst, 3), llvm::Align{bits / 8},
                                   llvm::AtomicOrdering::SequentiallyConsistent,
@@ -943,7 +1027,7 @@ private:
         if (operation == 1) {
             value = b.CreateNot(value);
         }
-        auto* old = b.CreateAtomicRMW(operations[operation], b.CreateGEP(i8, memory, Get(rn)), value,
+        auto* old = b.CreateAtomicRMW(operations[operation], b.CreateGEP(i8, memory, Open(Get(rn))), value,
                                       llvm::Align{bits / 8}, llvm::AtomicOrdering::SequentiallyConsistent);
         SetX(word & 31, b.CreateZExt(old, i64));
     }
@@ -957,6 +1041,7 @@ private:
     const Program& program;
     const ProgramUsage& usage;
     CompileResult& result;
+    const bool checked; ///< Accesses look first whether the GPU watches the page
     Usage own;
     llvm::LLVMContext& context;
     llvm::IRBuilder<> b;
@@ -972,6 +1057,7 @@ private:
     llvm::Function* function{};
     llvm::BasicBlock* entry{};
     llvm::Instruction* slots_end{};
+    llvm::AllocaInst* watched_value{};
     Value* state{};
     Value* memory{};
     std::map<u32, llvm::BasicBlock*> blocks;
@@ -991,8 +1077,10 @@ private:
 
 } // Anonymous namespace
 
-CompileResult Compile(const Module& module, const Program& program, const ProgramUsage& usage,
-                      std::span<const Function* const> functions, bool print) {
+namespace {
+
+CompileResult Build(const Module& module, const Program& program, const ProgramUsage& usage,
+                    std::span<const Function* const> functions, bool checked, bool print) {
     static const bool ready = [] {
         LLVMInitializeX86TargetInfo();
         LLVMInitializeX86Target();
@@ -1014,7 +1102,7 @@ CompileResult Compile(const Module& module, const Program& program, const Progra
         target->createTargetMachine(triple, "x86-64-v3", "+cx16,+pclmul", {}, llvm::Reloc::PIC_)};
     out.setDataLayout(machine->createDataLayout());
 
-    Lifter lifter{out, module, program, usage, result};
+    Lifter lifter{out, module, program, usage, result, checked};
     for (const Function* function : functions) {
         lifter.Lift(*function);
     }
@@ -1046,6 +1134,28 @@ CompileResult Compile(const Module& module, const Program& program, const Progra
     emit.run(out);
     result.object.assign(object.begin(), object.end());
     return result;
+}
+
+} // Anonymous namespace
+
+CompileResult Compile(const Module& module, const Program& program, const ProgramUsage& usage,
+                      std::span<const Function* const> functions, bool print) {
+    return Build(module, program, usage, functions, false, print);
+}
+
+CompileResult CompileChecked(const Module& module, std::span<const u32> starts, std::span<const u32> functions) {
+    const Program program = FindFunctions(module, starts, functions);
+    // Without the program's usage every function may use and change everything
+    ProgramUsage usage;
+    std::vector<const Function*> found;
+    for (const Function& function : program.functions) {
+        usage.functions.emplace_hint(usage.functions.end(), function.entry,
+                                     Usage{.reads = ~Slots{}, .writes = ~Slots{}, .returns = ~Slots{}, .leaves = true});
+        if (!function.blocks.empty()) {
+            found.push_back(&function);
+        }
+    }
+    return Build(module, program, usage, found, true, false);
 }
 
 } // namespace Recompiler

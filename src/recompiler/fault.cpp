@@ -25,7 +25,7 @@ struct Range {
     FaultHandler handler;
 };
 
-std::array<Range, 32> ranges;
+std::array<Range, 256> ranges;
 std::mutex mutex;
 
 constexpr u64 UnknownAccess = 2;
@@ -41,7 +41,7 @@ const Range* FindRange(u64 pc) {
 
 extern "C" __attribute__((sysv_abi, used)) void LichiiRecompilerFault(u64 address, u64 write, u64 pc) {
     const Range* range = FindRange(pc);
-    if (!range || !range->handler(address, write == UnknownAccess ? std::nullopt : std::optional{write != 0})) {
+    if (!range || !range->handler(address, write == UnknownAccess ? std::nullopt : std::optional{write != 0}, pc)) {
         LOG_CRITICAL(Core_ARM, "Built code at {:#x} {} {:#x}, which can't be opened", pc,
                      write == 1 ? "writes to" : "accesses", address);
         ASSERT_MSG(false, "an access of built code can't go on");

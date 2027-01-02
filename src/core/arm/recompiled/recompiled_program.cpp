@@ -25,6 +25,7 @@
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/page_table.h"
+#include "common/thread.h"
 #include "core/arm/recompiled/recompiled_program.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/memory.h"
@@ -38,11 +39,63 @@ namespace Core {
 namespace {
 
 /// Changes with anything that changes what is built.
-constexpr u32 BuildVersion = 7;
+constexpr u32 BuildVersion = 8;
 /// Functions built together: more of them make better code, fewer use the cores better.
 constexpr size_t UnitSize = 400;
+/// A function that touched watched pages this often is built again with a check.
+constexpr u32 RefusedLimit = 32;
 
 __attribute__((sysv_abi)) void NoCode(Recompiler::GuestState*, u32) {}
+
+/// The guest's rounding doesn't hold for what runs in here.
+class HostRounding {
+public:
+    HostRounding() : guest{_mm_getcsr()} {
+        _mm_setcsr(0x1F80);
+    }
+    ~HostRounding() {
+        _mm_setcsr(guest);
+    }
+
+private:
+    u32 guest;
+};
+
+__attribute__((sysv_abi)) void ReadWatched(Recompiler::GuestState* state, u64 address, u32 size, void* to) {
+    const HostRounding rounding;
+    auto& memory = *static_cast<Memory::Memory*>(state->host);
+    const auto read = [&](auto value) { std::memcpy(to, &value, sizeof(value)); };
+    switch (size) {
+    case 1: return read(memory.Read8(address));
+    case 2: return read(memory.Read16(address));
+    case 4: return read(memory.Read32(address));
+    case 8: return read(memory.Read64(address));
+    default: return read(memory.Read128(address));
+    }
+}
+
+__attribute__((sysv_abi)) void WriteWatched(Recompiler::GuestState* state, u64 address, u32 size, const void* from) {
+    const HostRounding rounding;
+    auto& memory = *static_cast<Memory::Memory*>(state->host);
+    if (size == 16) {
+        u128 value;
+        std::memcpy(&value, from, 16);
+        memory.Write128Core(address, value, state->core);
+    } else {
+        u64 value{};
+        std::memcpy(&value, from, size);
+        memory.WriteCore(address, value, size, state->core);
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+__attribute__((sysv_abi)) void OpenWatched(Recompiler::GuestState* state, u64 address) {
+    const HostRounding rounding;
+    auto& memory = *static_cast<Memory::Memory*>(state->host);
+    memory.OpenTrackedPage(state->memory + address, true);
+}
+
+constexpr Recompiler::WatchedMemory Watched{&ReadWatched, &WriteWatched, &OpenWatched};
 
 /// LICHII_RECOMPILE_EMULATE=<module>:<from>-<to>,... leaves the functions that start at these offsets
 /// (hexadecimal) to emulation, to find the one that is built wrongly.
@@ -66,6 +119,24 @@ std::function<bool(u32)> EmulatedFunctions(std::string_view module) {
     return [ranges](u32 at) {
         return std::ranges::any_of(ranges, [&](const auto& range) { return at >= range.first && at < range.second; });
     };
+}
+
+void SaveObjects(const std::filesystem::path& folder, std::string_view name,
+                 std::span<const std::vector<u8>> objects) {
+    if (!Common::FS::CreateDirs(folder)) {
+        return;
+    }
+    Common::FS::IOFile file{folder / "building", Common::FS::FileAccessMode::Write, Common::FS::FileType::BinaryFile};
+    bool written = file.IsOpen();
+    for (const auto& object : objects) {
+        const u64 length = object.size();
+        written = written && file.WriteObject(length) && file.WriteSpan<u8>(object) == object.size();
+    }
+    file.Close();
+    std::error_code error;
+    if (written) {
+        std::filesystem::rename(folder / "building", folder / name, error);
+    }
 }
 
 std::vector<std::vector<u8>> BuildModule(const Recompiler::Module& module, const std::filesystem::path& folder) {
@@ -148,24 +219,12 @@ std::vector<std::vector<u8>> BuildModule(const Recompiler::Module& module, const
         at += 8;
     }
     objects.push_back(std::move(index));
-    if (Common::FS::CreateDirs(folder)) {
-        Common::FS::IOFile file{folder / "building", Common::FS::FileAccessMode::Write,
-                                Common::FS::FileType::BinaryFile};
-        bool written = file.IsOpen();
-        for (const auto& object : objects) {
-            const u64 length = object.size();
-            written = written && file.WriteObject(length) && file.WriteSpan<u8>(object) == object.size();
-        }
-        file.Close();
-        if (written) {
-            static_cast<void>(Common::FS::RenameFile(folder / "building", folder / "code"));
-        }
-    }
+    SaveObjects(folder, "code", objects);
     return objects;
 }
 
-std::vector<std::vector<u8>> LoadModule(const std::filesystem::path& folder) {
-    Common::FS::IOFile file{folder / "code", Common::FS::FileAccessMode::Read, Common::FS::FileType::BinaryFile};
+std::vector<std::vector<u8>> LoadObjects(const std::filesystem::path& path) {
+    Common::FS::IOFile file{path, Common::FS::FileAccessMode::Read, Common::FS::FileType::BinaryFile};
     std::vector<std::vector<u8>> objects;
     for (u64 length{}; file.IsOpen() && file.ReadObject(length);) {
         if (length > file.GetSize()) {
@@ -192,13 +251,12 @@ bool RecompiledProgram::Wanted() {
 
 void RecompiledProgram::AddModule(std::string_view name, u64 base, std::vector<u8> image, u64 text_offset,
                                   u64 text_size) {
-    modules.push_back({.name = std::string{name},
-                       .base = base,
-                       .image = std::move(image),
-                       .text_offset = text_offset,
-                       .text_size = text_size,
-                       .code = {},
-                       .faults = {}});
+    Module& module = modules.emplace_back();
+    module.name = name;
+    module.base = base;
+    module.image = std::move(image);
+    module.text_offset = text_offset;
+    module.text_size = text_size;
 }
 
 void RecompiledProgram::Prepare() {
@@ -207,6 +265,7 @@ void RecompiledProgram::Prepare() {
         LOG_WARNING(Core_ARM, "Recompiler: not used, there is no direct guest memory");
         return;
     }
+    process.GetMemory().AllowPageOpening();
     u64 end = 0;
     code_begin = ~u64{0};
     for (const Module& module : modules) {
@@ -221,19 +280,20 @@ void RecompiledProgram::Prepare() {
         stops = std::make_unique<Stop[]>(table.size());
     }
     for (Module& module : modules) {
-        Recompiler::Module source;
+        module.source = std::make_unique<Recompiler::Module>();
+        Recompiler::Module& source = *module.source;
         source.name = module.name;
         source.image = module.image;
         source.text_begin = static_cast<u32>(module.text_offset);
         source.text_end = static_cast<u32>(module.text_offset + (module.text_size & ~u64{3}));
         Recompiler::ReadTables(source);
         const auto key = Common::CityHash128(reinterpret_cast<const char*>(module.image.data()), module.image.size());
-        const auto folder = Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) / "recompiled" /
-                            fmt::format("{:016x}", process.GetProgramId()) /
-                            fmt::format("{}-{:016x}{:016x}-{}", module.name, key[0], key[1], BuildVersion);
-        auto objects = LoadModule(folder);
+        module.folder = Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) / "recompiled" /
+                        fmt::format("{:016x}", process.GetProgramId()) /
+                        fmt::format("{}-{:016x}{:016x}-{}", module.name, key[0], key[1], BuildVersion);
+        auto objects = LoadObjects(module.folder / "code");
         if (objects.empty()) {
-            objects = BuildModule(source, folder);
+            objects = BuildModule(source, module.folder);
         }
         if (objects.empty()) {
             continue;
@@ -257,6 +317,7 @@ void RecompiledProgram::Prepare() {
             if (!function) {
                 continue;
             }
+            module.places.emplace_back(place, entry);
             const u64 slot = (module.base + place - code_begin) / 4;
             if (place == entry) {
                 table[slot] = function;
@@ -267,13 +328,114 @@ void RecompiledProgram::Prepare() {
                 ++inside;
             }
         }
-        module.faults = std::make_unique<Recompiler::FaultRange>(code->Memory(), [this](u64 address, std::optional<bool> write) {
-            return process.GetMemory().OpenTrackedPage(address, write) || OpenNothing(address);
-        });
         module.code = std::move(code);
-        module.image = {};
+        WatchFaults(module, *module.code);
         LOG_INFO(Core_ARM, "Recompiler: {} at {:#x} uses built code, {} functions can be entered and go on at {} places",
                  module.name, module.base, entries, inside);
+        while (UseChecked(module, LoadObjects(module.folder / fmt::format("checked-{}", module.checked.size())))) {
+        }
+    }
+    checker = std::jthread{[this](std::stop_token stop) { BuildChecked(stop); }};
+}
+
+void RecompiledProgram::WatchFaults(Module& module, const Recompiler::Image& code) {
+    module.faults.push_back(std::make_unique<Recompiler::FaultRange>(
+        code.Memory(), [this, &module, &code](u64 address, std::optional<bool> write, u64 pc) {
+            return OnFault(module, code, address, write, pc);
+        }));
+}
+
+bool RecompiledProgram::OnFault(Module& module, const Recompiler::Image& code, u64 address,
+                                std::optional<bool> write, u64 pc) {
+    const u64 start = stops ? __rdtsc() : 0;
+    const bool open = process.GetMemory().OpenTrackedPage(address, write) || OpenNothing(address);
+    const u32 function = code.FunctionAt(pc).value_or(0);
+    std::scoped_lock lock{faults_mutex};
+    if (&code == module.code.get() && ++module.refused[function] == RefusedLimit) {
+        module.wanted.push_back(function);
+        faults_wanted.notify_one();
+    }
+    if (stops) {
+        Fault& fault = fault_counts[{&module, function}];
+        ++fault.times;
+        fault.ticks += __rdtsc() - start;
+        fault.pages.insert((address - memory) >> Core::Memory::LICHII_PAGEBITS);
+    }
+    return open;
+}
+
+bool RecompiledProgram::UseChecked(Module& module, std::span<const std::vector<u8>> objects) {
+    if (objects.size() != 2) {
+        return false;
+    }
+    const std::span<const u8> object{objects[0]};
+    auto code = std::make_unique<Recompiler::Image>(std::span{&object, 1}, module.base,
+                                                    std::function<bool(u32)>{}, module.code.get());
+    if (!code->Error().empty()) {
+        LOG_ERROR(Core_ARM, "Recompiler: {}: functions with a check can't be loaded: {}", module.name, code->Error());
+        return false;
+    }
+    module.checked.push_back(std::move(code));
+    const Recompiler::Image& checked = *module.checked.back();
+    WatchFaults(module, checked);
+    std::vector<u32> functions(objects[1].size() / 4);
+    std::memcpy(functions.data(), objects[1].data(), functions.size() * 4);
+    u32 replaced = 0;
+    for (const u32 function : functions) {
+        const auto start = checked.Find(function);
+        replaced += start && module.code->Replace(function, start);
+        std::scoped_lock lock{faults_mutex};
+        module.refused[function] = RefusedLimit;
+    }
+    LOG_INFO(Core_ARM, "Recompiler: {}: {} of {} functions look for watched pages from now on", module.name, replaced,
+             functions.size());
+    return true;
+}
+
+void RecompiledProgram::BuildChecked(std::stop_token stop) {
+    Common::SetCurrentThreadName("RecompileChecks");
+    Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
+    while (!stop.stop_requested()) {
+        {
+            std::unique_lock lock{faults_mutex};
+            faults_wanted.wait(lock, stop, [this] {
+                return std::ranges::any_of(modules, [](const Module& module) { return !module.wanted.empty(); });
+            });
+            // More of them follow soon after the first
+            faults_wanted.wait_for(lock, stop, std::chrono::seconds{2}, [] { return false; });
+        }
+        for (Module& module : modules) {
+            std::vector<u32> wanted;
+            {
+                std::scoped_lock lock{faults_mutex};
+                wanted.swap(module.wanted);
+            }
+            if (wanted.empty() || stop.stop_requested()) {
+                continue;
+            }
+            auto built = Recompiler::CompileChecked(*module.source, module.code->Functions(), wanted);
+            if (!built.error.empty()) {
+                LOG_ERROR(Core_ARM, "Recompiler: {}: functions with a check: {}", module.name, built.error);
+                continue;
+            }
+            // Each has to go on from everywhere the one it replaces does
+            std::ranges::sort(built.resumes);
+            std::ranges::sort(wanted);
+            for (const auto& place : module.places) {
+                if (place.first != place.second && std::ranges::binary_search(wanted, place.second) &&
+                    !std::ranges::binary_search(built.resumes, place)) {
+                    std::erase(wanted, place.second);
+                }
+            }
+            std::vector<std::vector<u8>> objects(2);
+            objects[0] = std::move(built.object);
+            objects[1].resize(wanted.size() * 4);
+            std::memcpy(objects[1].data(), wanted.data(), objects[1].size());
+            const auto name = fmt::format("checked-{}", module.checked.size());
+            if (UseChecked(module, objects)) {
+                SaveObjects(module.folder, name, objects);
+            }
+        }
     }
 }
 
@@ -295,8 +457,14 @@ bool RecompiledProgram::OpenNothing(u64 address) const {
 #endif
 }
 
-void RecompiledProgram::Run(Recompiler::GuestState& state) const {
+void RecompiledProgram::Run(Recompiler::GuestState& state, std::size_t core) const {
+    const auto& pages = std::as_const(process.GetPageTable().GetBasePageTable().GetImpl().entries);
     state.memory = memory;
+    state.pages = reinterpret_cast<const u64*>(pages.data());
+    state.page_mask = pages.size() - 1;
+    state.watched = &Watched;
+    state.host = &process.GetMemory();
+    state.core = static_cast<u32>(core);
     state.code = table.data();
     state.code_begin = code_begin;
     state.code_count = table.size();
@@ -364,6 +532,25 @@ void RecompiledProgram::CountEmulated(u64 stopped_at, u64 emulated_ticks) {
             }
         }
         text += fmt::format("\n  {:5.2f}% {:9} x {}", 100.0 * static_cast<double>(row.ticks) / all, row.times, place);
+    }
+    {
+        std::scoped_lock lock{faults_mutex};
+        std::vector<std::pair<std::pair<const Module*, u32>, Fault>> list(fault_counts.begin(), fault_counts.end());
+        fault_counts.clear();
+        std::ranges::sort(list, std::greater{}, [](const auto& one) { return one.second.times; });
+        u64 faults = 0;
+        u64 ticks = 0;
+        std::string lines;
+        for (const auto& [function, fault] : list) {
+            faults += fault.times;
+            ticks += fault.ticks;
+        }
+        for (const auto& [function, fault] : list | std::views::take(40)) {
+            lines += fmt::format("\n  {:8} x {}+{:x}, {} pages, {:.2f}%", fault.times, function.first->name,
+                                 function.second, fault.pages.size(), 100.0 * static_cast<double>(fault.ticks) / all);
+        }
+        LOG_INFO(Core_ARM, "Recompiler: {} accesses to watched pages from {} functions, {:.2f}% of the time:{}", faults,
+                 list.size(), 100.0 * static_cast<double>(ticks) / all, lines);
     }
     LOG_INFO(Core_ARM, "Recompiler: {:.1f}% of the time in built code, {} stops at {} places. Emulated after:{}",
              100.0 * built / all, times, rows.size(), text);

@@ -86,7 +86,7 @@ Value* Lifter::LiftOperation(const IR::Inst& inst) {
         return b.getInt32(4);
     case Opcode::A64DataCacheOperationRaised: { // The caches stay coherent by themselves: only zeroing does something
         if (static_cast<A64::DataCacheOperation>(Number(inst, 1)) == A64::DataCacheOperation::ZeroByVA) {
-            auto* line = b.CreateGEP(i8, memory, b.CreateAnd(Arg(inst, 2), ~u64{63}));
+            auto* line = b.CreateGEP(i8, memory, b.CreateAnd(Open(Arg(inst, 2)), ~u64{63}));
             auto* zeros = llvm::Constant::getNullValue(llvm::FixedVectorType::get(i64, 8));
             b.CreateAlignedStore(zeros, line, llvm::Align{1})->setMetadata(llvm::LLVMContext::MD_tbaa, guest_tag);
         }

@@ -778,7 +778,7 @@ void ArmDynarmic64::RunBuilt() {
     state.tpidrro = m_cb->m_tpidrro_el0;
 
     const u64 start = m_recompiled->Counts() ? __rdtsc() : 0;
-    m_recompiled->Run(state);
+    m_recompiled->Run(state, m_core_index);
     if (start != 0) {
         m_recompiled->CountBuilt(__rdtsc() - start);
     }
