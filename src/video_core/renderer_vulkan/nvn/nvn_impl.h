@@ -51,9 +51,11 @@
 #include "video_core/renderer_vulkan/nvn/nvn_context.h"
 #include "video_core/renderer_vulkan/nvn/nvn_counters.h"
 #include "video_core/renderer_vulkan/nvn/nvn_costsplit.h"
+#include "video_core/renderer_vulkan/nvn/nvn_cpu_landings.h"
 #include "video_core/renderer_vulkan/nvn/nvn_format.h"
 #include "video_core/renderer_vulkan/nvn/nvn_gpu_writes.h"
 #include "video_core/renderer_vulkan/nvn/nvn_gpu_profile.h"
+#include "video_core/renderer_vulkan/nvn/nvn_guest_landing.h"
 #include "video_core/renderer_vulkan/nvn/nvn_host_import.h"
 #include "video_core/renderer_vulkan/nvn/nvn_movie_network.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pending_write_index.h"
@@ -511,6 +513,7 @@ struct InFlight {
         u64 row_bytes{0};
         u64 row_stride{0};
         u32 row_count{0};
+        bool landed_by_gpu{false};
     };
 
     u64 seq{};
@@ -772,6 +775,9 @@ struct Context::Impl {
     std::unique_ptr<MemoryAllocator> allocator;
     std::optional<HostImporter> importer;
     std::atomic<bool> host_import_disabled{false};
+    /// Where pools are mirrors because the driver refused guest memory.
+    std::optional<GuestLanding> guest_landing;
+    CpuLandings cpu_landings;
     [[nodiscard]] bool HostImportEnabled() const noexcept {
         return options.allow_host_import && importer && importer->Available() &&
                !host_import_disabled.load(std::memory_order_acquire);
