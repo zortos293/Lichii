@@ -75,16 +75,19 @@ VKAPI_ATTR void VKAPI_CALL DestroyBuffer(VkDevice device, VkBuffer buffer,
         std::scoped_lock lock{state.mutex};
         addressable = state.addressable.erase(buffer) != 0;
     }
+    id metal_buffer{};
     if (addressable) {
-        id metal_buffer{};
         state.get_metal_buffer(buffer, &metal_buffer);
         if (metal_buffer != nullptr) {
             Send(metal_buffer, "retain");
-            std::scoped_lock lock{state.mutex};
-            state.destroyed.push_back(metal_buffer);
         }
     }
     state.destroy_buffer(device, buffer, allocator);
+    // MoltenVK passes the buffer to every submission until here, so only a later fence covers it.
+    if (metal_buffer != nullptr) {
+        std::scoped_lock lock{state.mutex};
+        state.destroyed.push_back(metal_buffer);
+    }
 }
 
 /// A submission that was being encoded when a buffer was destroyed is covered too, because the
