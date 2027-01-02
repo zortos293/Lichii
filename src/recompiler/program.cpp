@@ -155,6 +155,16 @@ public:
         }
         walk_all(second);
         std::ranges::sort(program.functions, {}, &Function::entry);
+        // Emulation runs code that is entered by its address inside a function, and returns from there
+        std::ranges::sort(named);
+        for (const Function& function : program.functions) {
+            if (std::ranges::any_of(function.blocks, [&](const Block& block) {
+                    const auto it = std::ranges::lower_bound(named, block.begin);
+                    return it != named.end() && *it < block.end;
+                })) {
+                program.taken.insert(function.entry);
+            }
+        }
         return program;
     }
 

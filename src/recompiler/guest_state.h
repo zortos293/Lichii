@@ -14,6 +14,9 @@ struct GuestState;
 /// `resume` is 0 to start the function, and 1 to go on at `pc`, a place where it left before.
 using Code = __attribute__((sysv_abi)) void (*)(GuestState*, u32 resume);
 
+/// Set in `pc` when the code stopped there, instead of returning to its caller.
+constexpr u64 StoppedMark = u64{1} << 63;
+
 /// What built code and the host share. A built function takes the registers from here and leaves them
 /// here; `pc` says where the guest goes on when it returns.
 struct GuestState {

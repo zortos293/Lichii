@@ -86,7 +86,8 @@ bool MakeExecutable(u8* memory, size_t text, size_t total) {
 
 } // Anonymous namespace
 
-Image::Image(std::span<const std::span<const u8>> files, u64 guest_base) {
+Image::Image(std::span<const std::span<const u8>> files, u64 guest_base,
+             const std::function<bool(u32)>& emulated) {
     std::vector<Object> objects;
     for (const auto file : files) {
         FileHeader header{};
@@ -238,6 +239,15 @@ Image::Image(std::span<const std::span<const u8>> files, u64 guest_base) {
                 std::memcpy(to, &near, 4);
             }
         }
+    }
+    if (emulated) {
+        std::erase_if(functions, [&](const auto& function) {
+            if (!emulated(function.first)) {
+                return false;
+            }
+            *reinterpret_cast<u8*>(function.second) = 0xC3; // RET
+            return true;
+        });
     }
     if (!MakeExecutable(memory, text_size, total_size)) {
         error = "the code can't be made executable";

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <map>
@@ -37,11 +38,35 @@ namespace Core {
 namespace {
 
 /// Changes with anything that changes what is built.
-constexpr u32 BuildVersion = 4;
+constexpr u32 BuildVersion = 5;
 /// Functions built together: more of them make better code, fewer use the cores better.
 constexpr size_t UnitSize = 400;
 
 __attribute__((sysv_abi)) void NoCode(Recompiler::GuestState*, u32) {}
+
+/// LICHII_RECOMPILE_EMULATE=<module>:<from>-<to>,... leaves the functions that start at these offsets
+/// (hexadecimal) to emulation, to find the one that is built wrongly.
+std::function<bool(u32)> EmulatedFunctions(std::string_view module) {
+    const char* value = std::getenv("LICHII_RECOMPILE_EMULATE");
+    std::vector<std::pair<u32, u32>> ranges;
+    for (std::string_view rest = value ? value : ""; !rest.empty();) {
+        const std::string one{rest.substr(0, rest.find(','))};
+        rest.remove_prefix(std::min(rest.size(), one.size() + 1));
+        const size_t colon = one.find(':');
+        u32 from{};
+        u32 to{};
+        if (colon != one.npos && one.substr(0, colon) == module &&
+            std::sscanf(one.c_str() + colon + 1, "%x-%x", &from, &to) == 2) {
+            ranges.emplace_back(from, to);
+        }
+    }
+    if (ranges.empty()) {
+        return {};
+    }
+    return [ranges](u32 at) {
+        return std::ranges::any_of(ranges, [&](const auto& range) { return at >= range.first && at < range.second; });
+    };
+}
 
 std::vector<std::vector<u8>> BuildModule(const Recompiler::Module& module, const std::filesystem::path& folder) {
     using Clock = std::chrono::steady_clock;
@@ -216,7 +241,7 @@ void RecompiledProgram::Prepare() {
         const std::vector<u8> index = std::move(objects.back());
         objects.pop_back();
         const std::vector<std::span<const u8>> parts(objects.begin(), objects.end());
-        auto code = std::make_unique<Recompiler::Image>(parts, module.base);
+        auto code = std::make_unique<Recompiler::Image>(parts, module.base, EmulatedFunctions(module.name));
         if (!code->Error().empty()) {
             LOG_ERROR(Core_ARM, "Recompiler: {} can't be loaded: {}", module.name, code->Error());
             continue;
@@ -289,6 +314,7 @@ void RecompiledProgram::Run(Recompiler::GuestState& state) const {
         } else {
             resumed[resumes[index]](&state, 1);
         }
+        state.pc &= ~Recompiler::StoppedMark;
     }
     _mm_setcsr(host);
 }

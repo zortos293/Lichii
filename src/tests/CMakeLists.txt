@@ -596,6 +596,11 @@ add_executable(tests
     input_common/joycon2link_direct_senders.cpp
 )
 
+if (ENABLE_RECOMPILER)
+    target_sources(tests PRIVATE recompiler/usage.cpp)
+    target_link_libraries(tests PRIVATE recompiler)
+endif()
+
 if (LICHII_ENABLE_VTX_HLE)
     target_sources(tests PRIVATE core/page_tracker.cpp)
 endif()

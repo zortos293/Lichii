@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <functional>
 #include <map>
 #include <span>
 #include <string>
@@ -20,7 +21,9 @@ namespace Recompiler {
 class Image {
 public:
     /// `guest_base`: where the guest mapped the module. Empty objects are left out.
-    Image(std::span<const std::span<const u8>> objects, u64 guest_base);
+    /// `emulated` picks functions that leave at once, so that emulation runs them.
+    Image(std::span<const std::span<const u8>> objects, u64 guest_base,
+          const std::function<bool(u32)>& emulated = {});
     ~Image();
     Image(const Image&) = delete;
     Image& operator=(const Image&) = delete;

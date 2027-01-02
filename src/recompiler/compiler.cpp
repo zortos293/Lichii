@@ -281,13 +281,18 @@ private:
         Store(pc, offsetof(GuestState, pc));
         b.CreateRetVoid();
     }
+    /// Leaves at another place than where the caller goes on. The mark keeps a caller further out that
+    /// goes on at the same address, in a recursive function, from taking it for a return.
+    void Stop(Value* pc) {
+        Return(b.CreateOr(pc, StoppedMark));
+    }
     /// Lets emulation go on at an instruction.
     void Leave(const Function& source, u32 pc) {
         if (pc == source.entry) {
             result.unstarted.push_back(pc);
         }
         unlifted.insert(pc);
-        Return(Address(pc));
+        Stop(Address(pc));
     }
     /// From here on is code the function can also be entered at, with the registers of the state.
     void Resume(u32 pc, const Slots& live) {
@@ -345,7 +350,8 @@ private:
         }
     }
     void TailCall(Value* callee, Value* target, const Usage* known) {
-        SaveHere(own.returns | (known ? known->reads : ProgramUsage::PassedByJump()));
+        // A jump through a register may be a table that wasn't found, and go on in this function
+        SaveHere(known ? own.returns | known->reads : ~Slots{});
         Store(target, offsetof(GuestState, pc));
         auto* call = b.CreateCall(type, callee, {state, b.getInt32(0)});
         call->setTailCallKind(llvm::CallInst::TCK_MustTail);
@@ -373,7 +379,7 @@ private:
         b.CreateCondBr(b.CreateICmpNE(halted, b.getInt32(0)), stop, go)
             ->setMetadata(llvm::LLVMContext::MD_prof, unlikely);
         b.SetInsertPoint(stop);
-        Return(Address(target));
+        Stop(Address(target));
         b.SetInsertPoint(go);
         if (it != blocks.end()) {
             b.CreateBr(it->second);
@@ -381,7 +387,7 @@ private:
             TailCall(Declare(static_cast<u32>(target)), Address(target),
                      &usage.functions.at(static_cast<u32>(target)));
         } else {
-            Return(Address(target));
+            Stop(Address(target));
         }
         return at;
     }
@@ -396,7 +402,7 @@ private:
 #ifdef LICHII_RECOMPILER_TEST_STOPS // Stops and goes on at many places, to test just that
             if (pc % (LICHII_RECOMPILER_TEST_STOPS * 4) == 0 && pc != source.entry &&
                 std::ranges::find(resumes, pc, [](const auto& resume) { return resume.first; }) == resumes.end()) {
-                Return(Address(pc));
+                Stop(Address(pc));
                 ResumeOnly(pc, ~Slots{});
             }
 #endif
@@ -409,7 +415,7 @@ private:
             }
             if (flow.kind == Flow::Kind::System) {
                 Store(b.getInt32(((word >> 5) & 0xFFFF) + 1), offsetof(GuestState, system_call));
-                Return(Address(s64{pc} + 4));
+                Stop(Address(s64{pc} + 4));
                 ResumeOnly(pc + 4, After(pc));
                 continue;
             }
@@ -424,7 +430,7 @@ private:
                          &usage.functions.at(static_cast<u32>(target)));
                 } else {
                     SetX(30, Address(s64{pc} + 4));
-                    Return(Address(target));
+                    Stop(Address(target));
                     ResumeOnly(pc + 4, ~Slots{});
                 }
                 continue;

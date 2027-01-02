@@ -248,24 +248,24 @@ ProgramUsage FindUsage(const Module& module, const Program& program) {
     const Slots passed = ProgramUsage::Passed();
     const Slots all = ~Slots{};
     const Slots system = Range(0, 7);
-    // What a call through a register writes, when it keeps the calling convention
-    const Slots clobbered = Range(0, 18) | Range(30, 30) | Range(SlotQ, SlotQ + 7) |
-                            Range(SlotQ + 16, SlotQ + 31) | AllFlags();
     ProgramUsage result;
     std::map<u32, Body> bodies;
     std::vector<bool> inside((module.text_end - module.text_begin) / 4);
     for (const Function& function : program.functions) {
         bodies.emplace(function.entry, Read(module, program, function));
-        result.functions.emplace(function.entry, Usage{});
+        // Any function may be called through a register: its callers then read what the convention says.
+        // One that changes the stack for another goes on with that one's registers.
+        Slots& returns = result.functions[function.entry].returns;
+        returns = program.taken.contains(function.entry) ? passed : Slots{};
         for (const Block& block : function.blocks) {
             for (u32 pc = block.begin; pc < block.end; pc += 4) {
                 inside[(pc - module.text_begin) / 4] = true;
+                if (const u32 from = (module.Word(pc) >> 5) & 31;
+                    (module.Word(pc) & 0xFFFFFC1F) == 0x9100001F && from < 29) { // MOV SP, Xn
+                    returns = all;
+                }
             }
         }
-    }
-    for (auto& [entry, usage] : result.functions) {
-        // Any function may be called through a register: its callers then read what the convention says.
-        usage.returns = program.taken.contains(entry) ? passed : Slots{};
     }
     for (u32 pc = module.text_begin; pc < module.text_end; pc += 4) {
         if (inside[(pc - module.text_begin) / 4]) {
@@ -322,8 +322,10 @@ ProgramUsage FindUsage(const Module& module, const Program& program) {
                 case Part::End::CallUnknown:
                     add(result.after_call[part.at], live);
                     add(self.writes, all);
-                    live = (live & ~clobbered) | passed;
-                    need = (need & ~clobbered) | passed;
+                    // Nothing is taken to be overwritten: the calls that find thread variables keep
+                    // all registers but X0, and compilers rely on it.
+                    live |= passed;
+                    need |= passed;
                     break;
                 case Part::End::System:
                     add(result.after_call[part.at], live);
@@ -357,6 +359,9 @@ ProgramUsage FindUsage(const Module& module, const Program& program) {
                 add(part.need, (need & ~part.def) | part.use);
             }
             add(self.reads, body.parts[body.first].need);
+            if (program.taken.contains(address) && (self.reads & ~passed).any()) {
+                add(self.returns, all); // It keeps more registers than the convention asks for
+            }
         }
     }
     return result;
