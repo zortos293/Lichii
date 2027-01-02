@@ -154,7 +154,7 @@ void GCAdapter::UpdateControllers(const AdapterPayload& adapter_payload) {
 }
 
 void GCAdapter::UpdatePadType(std::size_t port, ControllerTypes pad_type) {
-    if (pads[port].type == pad_type) {
+    if (pads[port].type.load(std::memory_order_acquire) == pad_type) {
         return;
     }
     if (pad_type == ControllerTypes::None) {
@@ -165,7 +165,7 @@ void GCAdapter::UpdatePadType(std::size_t port, ControllerTypes pad_type) {
     pads[port].reset_origin_counter = {};
     pads[port].enable_vibration = {};
     pads[port].rumble_on = false;
-    pads[port].type = pad_type;
+    pads[port].type.store(pad_type, std::memory_order_release);
 }
 
 void GCAdapter::UpdateStateButtons(std::size_t port, [[maybe_unused]] u8 b1,
@@ -228,7 +228,14 @@ void GCAdapter::UpdateStateAxes(std::size_t port, const AdapterPayload& adapter_
 void GCAdapter::AdapterScanThread(std::stop_token stop_token) {
     Common::SetCurrentThreadName("ScanGCAdapter");
     usb_adapter_handle = nullptr;
-    pads = {};
+    for (auto& pad : pads) {
+        pad.type.store(ControllerTypes::None, std::memory_order_release);
+        pad.identifier = {};
+        pad.enable_vibration = false;
+        pad.rumble_on = false;
+        pad.axis_origin = {};
+        pad.reset_origin_counter = {};
+    }
     while (!Setup() && Common::StoppableTimedWait(stop_token, std::chrono::seconds{2})) {
     }
 }
@@ -395,14 +402,21 @@ void GCAdapter::SendVibrations() {
 }
 
 bool GCAdapter::DeviceConnected(std::size_t port) const {
-    return pads[port].type != ControllerTypes::None;
+    return pads[port].type.load(std::memory_order_acquire) != ControllerTypes::None;
 }
 
 void GCAdapter::Reset() {
     adapter_scan_thread = {};
     adapter_input_thread = {};
     usb_adapter_handle = nullptr;
-    pads = {};
+    for (auto& pad : pads) {
+        pad.type.store(ControllerTypes::None, std::memory_order_release);
+        pad.identifier = {};
+        pad.enable_vibration = false;
+        pad.rumble_on = false;
+        pad.axis_origin = {};
+        pad.reset_origin_counter = {};
+    }
     libusb_ctx = nullptr;
 }
 
