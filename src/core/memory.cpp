@@ -821,6 +821,9 @@ struct Memory::Impl {
             const bool read_traps =
                 cached && perm != Common::MemoryPermission{} && ReadTrapsEnabled();
             ForEachRegionToProtect(vaddr, size, cached, [&](u64 begin, u64 bytes) {
+                if (read_open_any.load(std::memory_order_relaxed)) {
+                    read_open_pages.ZeroRegion(begin >> LICHII_PAGEBITS, (begin + bytes) >> LICHII_PAGEBITS);
+                }
                 if (read_traps) {
                     ProtectCachedRegion<CollectStats>(begin, bytes, perm, host_call_count);
                 } else {
@@ -2056,6 +2059,8 @@ struct Memory::Impl {
             }
             const bool watched = type == Common::PageType::RasterizerCachedMemory;
             if (watched && write) {
+                // All of the page counts as written: what the GPU wrote elsewhere in it must not get lost
+                DownloadFromRasterizer(address, LICHII_PAGESIZE);
                 InvalidateGPUMemory(reinterpret_cast<u8*>(pointer + address), LICHII_PAGESIZE);
                 if (entry.Type() == Common::PageType::RasterizerCachedMemory) {
                     RasterizerMarkRegionCached(address, LICHII_PAGESIZE, false);
@@ -2073,14 +2078,15 @@ struct Memory::Impl {
                     read_open_any.store(true);
                 }
                 DownloadFromRasterizer(address, LICHII_PAGESIZE);
-            } else {
-                ResetPageWatch(address, LICHII_PAGESIZE);
             }
             // Under the lock, as the protection and the type of a page don't change at once
             std::scoped_lock lock{page_open_mutex};
             if ((entry.Type() == Common::PageType::RasterizerCachedMemory) != watched ||
                 (watched && read_open_pages.GetAndFault(page).load(std::memory_order_relaxed) == 0)) {
                 continue; // The GPU started or stopped to watch it, or wrote it again meanwhile
+            }
+            if (!watched) {
+                ResetPageWatch(address, LICHII_PAGESIZE);
             }
             host_buffer->Protect(address, LICHII_PAGESIZE,
                                  watched ? Common::MemoryPermission::Read : Common::MemoryPermission::ReadWrite);
@@ -2130,6 +2136,9 @@ struct Memory::Impl {
                                      sys_core); // any other calls threads go to syscore.
         if (!gpu_device_memory) [[unlikely]] {
             gpu_device_memory = &system.Host1x().MemoryManager();
+        }
+        if (!gpu_device_memory->IsPhysicalPointer(p)) [[unlikely]] {
+            return; // The GPU can't know it
         }
         // Guard on sys_core;
         if (core == sys_core) [[unlikely]] {

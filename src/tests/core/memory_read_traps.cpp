@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <atomic>
+#include <thread>
+
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include "common/page_table.h"
@@ -206,6 +209,56 @@ TEST_CASE("Memory keeps the protection of pages that are cached over and over", 
     REQUIRE_FALSE(readable(1));
     memory.MarkRegionDebug(base + page_size, page_size, false);
     REQUIRE(readable(1));
+}
+
+TEST_CASE("A page built code opens is never left open while the GPU watches it", "[core]") {
+    if (Common::HostPageSize != Core::Memory::LICHII_PAGESIZE) {
+        SKIP("Needs host pages of the guest's page size");
+    }
+    ScopedSystemTestContext context;
+    Core::System system;
+    system.Initialize();
+    Kernel::KProcess process{system.Kernel()};
+    SCOPE_EXIT { system.Kernel().UnregisterKernelObject(&process); };
+
+    constexpr u64 base = 0x4000;
+    constexpr u64 page_size = Core::Memory::LICHII_PAGESIZE;
+    SetupProcessMemory(system, process, base, page_size, 0x30000, true);
+    auto& memory = process.GetMemory();
+    memory.AllowPageOpening();
+    auto& table = process.GetPageTable().GetImpl();
+    u8* const host = table.fastmem_arena + base;
+
+    std::atomic<u32> round{};
+    std::atomic<u32> done{};
+    constexpr u32 Rounds = 20000;
+    std::jthread guest{[&] {
+        for (u32 i = 1; i <= Rounds; ++i) {
+            while (round.load() != i) {
+            }
+            memory.OpenTrackedPage(reinterpret_cast<u64>(host), true);
+            done.store(i);
+        }
+    }};
+    u32 left_open = 0;
+    for (u32 i = 1; i <= Rounds; ++i) {
+        // Often enough that the page stays protected while nothing watches it
+        for (u32 n = 0; n < 10; ++n) {
+            memory.RasterizerMarkRegionCached(base, page_size, true);
+            memory.RasterizerMarkRegionCached(base, page_size, false);
+        }
+        round.store(i);
+        for (u32 n = 0; n < 1 + i % 8; ++n) {
+            memory.RasterizerMarkRegionCached(base, page_size, true);
+            memory.RasterizerMarkRegionCached(base, page_size, false);
+        }
+        while (done.load() != i) {
+        }
+        memory.RasterizerMarkRegionCached(base, page_size, true);
+        left_open += IsHostWritable(host);
+        memory.RasterizerMarkRegionCached(base, page_size, false);
+    }
+    CHECK(left_open == 0);
 }
 
 TEST_CASE("Memory gives pages their protection back under NCE", "[core]") {
