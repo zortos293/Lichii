@@ -984,12 +984,12 @@ This software should not be used to play games you have not legally obtained.</s
     <message>
         <location filename="F:/Project/Lichii/src/lichii/bug_report_dialog.cpp" line="247"/>
         <source>This sends a ZIP with %1. It isn’t anonymous. Only Lichii maintainers can open it.</source>
-        <translation>这会发送一个包含 %1 的 ZIP 文件。这不是匿名的。只有 Lichii 的维护者可以打开它。</translation>
+        <translation>这会发送一个包含 %1 的 ZIP 文件。它不是匿名的,因此请仅发送给 Lichii 维护者。</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/bug_report_dialog.cpp" line="250"/>
         <source>This saves a ZIP on this PC with %1. It isn’t anonymous, so send it only to the Lichii maintainers.</source>
-        <translation>这会使用 %1 在此电脑上保存一个 ZIP 文件。它不是匿名的,因此仅发送给 Lichii 维护者。</translation>
+        <translation>这会使用 %1 在此电脑上保存一个 ZIP 文件。它不是匿名的,因此请仅发送给 Lichii 维护者。</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/bug_report_dialog.cpp" line="276"/>
