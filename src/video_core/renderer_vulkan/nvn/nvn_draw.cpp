@@ -3888,7 +3888,7 @@ bool DrawContext::PrepareDraw(u32 mode, u32 element_count, const IndexRange* ind
         if (pass_open && pass_read_only_depth != plan.read_only_depth) {
             EndPass(BreakCause::LayoutChange);
         }
-        if (const auto& emulation = active->mesh_emulation) {
+        if (active->mesh_emulation) {
             if (pass_open && !pass_split) {
                 EndPass(BreakCause::MeshIndirectConvert);
             }
