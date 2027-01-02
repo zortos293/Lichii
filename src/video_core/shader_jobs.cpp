@@ -385,6 +385,11 @@ bool ShaderJobScheduler::WaitFor(const ShaderJobHandle& handle, std::chrono::nan
     return spent >= timeout ? handle.Ready() : handle.WaitFor(timeout - spent);
 }
 
+void ShaderJobScheduler::HoldUpdates(Clock::time_point until) {
+    std::scoped_lock lock{mutex};
+    updates_held_until = std::max(updates_held_until, until);
+}
+
 void ShaderJobScheduler::Shutdown() {
     std::vector<ShaderJob> dead;
     std::vector<std::thread> joining;
@@ -419,9 +424,20 @@ void ShaderJobScheduler::Worker(bool driver) {
     std::unique_lock lock{mutex};
     while (true) {
         JobPtr job;
-        (driver ? driver_condition : cpu_condition).wait(lock, [&] {
-            return stopping || (job = Pick(driver, Clock::now()));
-        });
+        std::condition_variable& condition{driver ? driver_condition : cpu_condition};
+        while (!stopping) {
+            const Clock::time_point now{Clock::now()};
+            job = Pick(driver, now);
+            if (job) {
+                break;
+            }
+            if (HoldsUpdate(driver, now)) {
+                // Nothing tells when a hold ends
+                condition.wait_until(lock, updates_held_until);
+            } else {
+                condition.wait(lock);
+            }
+        }
         if (!job) {
             return;
         }
@@ -435,6 +451,13 @@ void ShaderJobScheduler::Worker(bool driver) {
         job.reset();
         lock.lock();
     }
+}
+
+bool ShaderJobScheduler::HoldsUpdate(bool driver, Clock::time_point now) const {
+    constexpr size_t update{Index(ShaderJobPriority::Update)};
+    return stats.priorities[update].running == 0 &&
+           !(driver ? driver_queue : cpu_queue)[update].empty() &&
+           now < updates_held_until;
 }
 
 ShaderJobScheduler::JobPtr ShaderJobScheduler::Pick(bool driver, Clock::time_point now) {
@@ -461,7 +484,8 @@ ShaderJobScheduler::JobPtr ShaderJobScheduler::Pick(bool driver, Clock::time_poi
                background->front()->submitted < soon->front()->submitted;
         entries = aged ? background : (soon ? soon : background);
     }
-    if (!entries && stats.priorities[Index(ShaderJobPriority::Update)].running == 0) {
+    if (!entries && stats.priorities[Index(ShaderJobPriority::Update)].running == 0 &&
+        now >= updates_held_until) {
         // Needs no wake-up when one ends: its worker picks again.
         entries = front(ShaderJobPriority::Update);
     }

@@ -23,7 +23,7 @@ namespace VideoCommon {
 
 /// NeedNow: a draw or dispatch waits for it. Soon: bound but not drawn yet, or a boot build of a
 /// used pipeline. Background: prebuild, precache, relowering, migration. Update: what the game
-/// already runs without, one at a time. With five, the first minute of Ocarina of Time on an L4
+/// already runs without, one at a time and not while HoldUpdates holds them. With five, the first minute of Ocarina of Time on an L4
 /// had 500 frames over 20 ms instead of 25; with one, as many as without.
 enum class ShaderJobPriority : u8 {
     NeedNow,
@@ -182,6 +182,9 @@ public:
     /// Promotes work for workers, then waits within timeout without running stages on the caller.
     bool WaitFor(const ShaderJobHandle& handle, std::chrono::nanoseconds timeout);
 
+    /// Starts no Update job before `until`. An earlier, later hold stays.
+    void HoldUpdates(std::chrono::steady_clock::time_point until);
+
     /// Cancels the queued jobs and joins the workers once their running stages end. A CPU stage
     /// that ends during shutdown gets no driver stage.
     void Shutdown();
@@ -196,6 +199,7 @@ private:
 
     void Worker(bool driver);
     JobPtr Pick(bool driver, Clock::time_point now);
+    bool HoldsUpdate(bool driver, Clock::time_point now) const;
     void StartStage(ShaderJobState& job, bool driver, Clock::time_point now);
     void RunCpu(const JobPtr& job, bool run_driver_here);
     void RunDriver(const JobPtr& job);
@@ -218,6 +222,7 @@ private:
     /// The queue's last Soon or Background pick was an aged Background job ahead of Soon jobs.
     bool cpu_aged_last{};
     bool driver_aged_last{};
+    Clock::time_point updates_held_until{};
     ShaderJobStats stats;
     std::vector<std::thread> threads;
 };

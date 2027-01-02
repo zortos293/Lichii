@@ -1,11 +1,18 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <chrono>
+
 #include "common/logging.h"
 #include "video_core/renderer_vulkan/pipeline_updates.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
 namespace Vulkan {
+namespace {
+/// How long a late frame holds the compiles back. Long enough that frames between two late ones in
+/// a heavy scene start none.
+constexpr std::chrono::seconds UpdateHold{1};
+} // Anonymous namespace
 
 PipelineUpdates::PipelineUpdates(VideoCommon::ShaderJobScheduler& jobs_, std::filesystem::path file,
                                  const VideoCommon::ShaderCacheV2::DeviceIdentity& identity,
@@ -24,6 +31,10 @@ void PipelineUpdates::Replaced(const VideoCommon::ShaderCacheV2::FinishedKey& ke
 }
 
 size_t PipelineUpdates::TickFrame(Scheduler& scheduler) {
+    const auto now = std::chrono::steady_clock::now();
+    if (frame_room.Late(now) && shaders.GetCounts().Left() != 0) {
+        jobs.HoldUpdates(now + UpdateHold);
+    }
     while (!retired.empty() && scheduler.IsFree(retired.front().first)) {
         retired.pop_front();
     }

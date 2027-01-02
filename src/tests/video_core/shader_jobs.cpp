@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <future>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -21,6 +22,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "video_core/frame_room.h"
 #include "video_core/renderer_vulkan/pipeline_eviction_policy.h"
 #include "video_core/renderer_vulkan/pipeline_build.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_prebuild.h"
@@ -296,6 +298,62 @@ TEST_CASE("Shader jobs run one update at a time, after everything else",
         REQUIRE(update.Status() == ShaderJobStatus::Done);
     }
     REQUIRE(most.load() == 1);
+}
+
+TEST_CASE("A hold keeps back updates only, and ends by itself", "[video_core][shader_jobs]") {
+    ShaderJobScheduler scheduler{Config(1, 2)};
+    const auto driver_job = [](ShaderJobPriority priority) {
+        ShaderJob job;
+        job.priority = priority;
+        job.driver = [] {};
+        return job;
+    };
+    const auto until = std::chrono::steady_clock::now() + 300ms;
+    scheduler.HoldUpdates(until);
+    scheduler.HoldUpdates(until - 200ms);
+    const auto update = scheduler.Submit(driver_job(Update));
+    scheduler.Submit(driver_job(Background)).Wait();
+    scheduler.Submit(driver_job(Soon)).Wait();
+    if (std::chrono::steady_clock::now() < until - 100ms) {
+        REQUIRE(update.Status() == ShaderJobStatus::DriverQueued);
+    }
+    update.Wait();
+    REQUIRE(std::chrono::steady_clock::now() >= until);
+}
+
+TEST_CASE("Frames are late against the pace the game has kept up", "[video_core][shader_jobs]") {
+    using namespace std::chrono;
+    VideoCommon::FrameRoom room;
+    steady_clock::time_point now{seconds{100}};
+    const auto late = [&](std::initializer_list<int> milliseconds_each, int times) {
+        int count = 0;
+        for (int i = 0; i < times; ++i) {
+            for (const int ms : milliseconds_each) {
+                now += milliseconds{ms};
+                count += room.Late(now) ? 1 : 0;
+            }
+        }
+        return count;
+    };
+    SECTION("Limited to 30 FPS by the game") {
+        REQUIRE(late({33, 34}, 20) < 40);
+        REQUIRE(late({33, 34}, 100) == 0);
+        REQUIRE(late({50}, 10) == 10);
+    }
+    SECTION("A heavy scene after a menu at 60 FPS") {
+        REQUIRE(late({16, 17}, 20) < 40);
+        REQUIRE(late({16, 17, 19, 14}, 100) == 0);
+        REQUIRE(late({33}, 200) == 200);
+        REQUIRE(late({24, 35, 27}, 10) == 30);
+        REQUIRE(late({16, 17}, 20) == 0);
+    }
+    SECTION("Never steady") {
+        REQUIRE(late({20, 41, 28, 55}, 50) >= 199);
+    }
+    SECTION("Loading") {
+        REQUIRE(late({16, 17}, 20) < 40);
+        REQUIRE(late({400}, 5) == 0);
+    }
 }
 
 TEST_CASE("Shader jobs alternate an aged Background backlog with Soon jobs",

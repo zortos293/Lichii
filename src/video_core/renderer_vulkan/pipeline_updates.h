@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "video_core/frame_room.h"
 #include "video_core/shader_cache_v2/finished_shaders.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -48,7 +49,8 @@ public:
                   std::span<const VideoCommon::ShaderCacheV2::FinishedStage> stages,
                   vk::Pipeline older);
 
-    /// Destroys the replaced pipelines the GPU is done with, on the GPU thread.
+    /// Once per present, on the GPU thread. Destroys the replaced pipelines the GPU is done with,
+    /// and holds the compiles back while the game misses its frame times.
     /// @return How many were replaced since the last call.
     size_t TickFrame(Scheduler& scheduler);
 
@@ -59,6 +61,7 @@ private:
     std::mutex mutex;
     std::vector<vk::Pipeline> replaced; ///< Since the last TickFrame
     std::deque<std::pair<u64, std::vector<vk::Pipeline>>> retired; ///< By tick
+    VideoCommon::FrameRoom frame_room;
     bool reported{};
 };
 
