@@ -267,8 +267,8 @@ void RecompiledProgram::Prepare() {
                 ++inside;
             }
         }
-        module.faults = std::make_unique<Recompiler::FaultRange>(code->Memory(), [this](u64 address, bool write) {
-            return process.GetMemory().OpenTrackedPage(address, write) || OpenNothing(address, write);
+        module.faults = std::make_unique<Recompiler::FaultRange>(code->Memory(), [this](u64 address, std::optional<bool> write) {
+            return process.GetMemory().OpenTrackedPage(address, write) || OpenNothing(address);
         });
         module.code = std::move(code);
         module.image = {};
@@ -277,15 +277,14 @@ void RecompiledProgram::Prepare() {
     }
 }
 
-bool RecompiledProgram::OpenNothing(u64 address, bool write) const {
+bool RecompiledProgram::OpenNothing(u64 address) const {
     const u64 size = u64{1} << process.GetPageTable().GetBasePageTable().GetAddressSpaceWidth();
     if (address < memory || address - memory >= size) {
         return false;
     }
     static std::atomic<u32> count{};
     if (count.fetch_add(1) < 32) {
-        LOG_ERROR(Core_ARM, "Recompiler: the game {} {:#x}, where it has nothing", write ? "writes to" : "reads from",
-                  address - memory);
+        LOG_ERROR(Core_ARM, "Recompiler: the game accesses {:#x}, where it has nothing", address - memory);
     }
 #ifdef _WIN32
     return false;

@@ -74,7 +74,7 @@ private:
 
     /// Emulation goes on with zeros where a game reads what it never mapped. So does built code: the
     /// page gets memory of its own until the game maps it.
-    bool OpenNothing(u64 address, bool write) const;
+    bool OpenNothing(u64 address) const;
 
     Kernel::KProcess& process;
     std::vector<Module> modules;

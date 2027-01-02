@@ -2027,7 +2027,7 @@ struct Memory::Impl {
         }
     };
 
-    bool OpenTrackedPage(u64 host_address, bool write) {
+    bool OpenTrackedPage(u64 host_address, std::optional<bool> access) {
         const u64 arena = reinterpret_cast<u64>(current_page_table->fastmem_arena);
         const u64 address = (host_address - arena) & ~LICHII_PAGEMASK;
         if (arena == 0 || host_address < arena ||
@@ -2035,6 +2035,16 @@ struct Memory::Impl {
             return false;
         }
         const auto& entry = std::as_const(current_page_table->entries)[address >> LICHII_PAGEBITS];
+        bool write = access.value_or(false);
+        if (!access) {
+            // Opened for reading first. An access that is refused again while the page is still open
+            // for that is a write.
+            static thread_local u64 last{};
+            std::scoped_lock lock{read_open_mutex};
+            write = last == host_address && read_open_any.load() &&
+                    read_open_pages.GetOrDefault(address >> LICHII_PAGEBITS).load(std::memory_order_relaxed) != 0;
+            last = host_address;
+        }
         // The GPU may start to watch the page again at any time: what it says last counts.
         for (u32 attempt = 0; attempt < 64; ++attempt) {
             const auto [pointer, type, block] = entry.PointerTypeBlock(true);
@@ -2670,7 +2680,7 @@ std::optional<u64> Memory::RecoverNceAccess(u64 fault_address, bool write,
 }
 #endif
 
-bool Memory::OpenTrackedPage(u64 host_address, bool write) {
+bool Memory::OpenTrackedPage(u64 host_address, std::optional<bool> write) {
     return impl->OpenTrackedPage(host_address, write);
 }
 

@@ -28,6 +28,8 @@ struct Range {
 std::array<Range, 32> ranges;
 std::mutex mutex;
 
+constexpr u64 UnknownAccess = 2;
+
 const Range* FindRange(u64 pc) {
     for (const Range& range : ranges) {
         if (pc >= range.begin.load(std::memory_order_acquire) && pc < range.end.load(std::memory_order_acquire)) {
@@ -39,9 +41,9 @@ const Range* FindRange(u64 pc) {
 
 extern "C" __attribute__((sysv_abi, used)) void LichiiRecompilerFault(u64 address, u64 write, u64 pc) {
     const Range* range = FindRange(pc);
-    if (!range || !range->handler(address, write != 0)) {
+    if (!range || !range->handler(address, write == UnknownAccess ? std::nullopt : std::optional{write != 0})) {
         LOG_CRITICAL(Core_ARM, "Built code at {:#x} {} {:#x}, which can't be opened", pc,
-                     write ? "writes to" : "reads from", address);
+                     write == 1 ? "writes to" : "accesses", address);
         ASSERT_MSG(false, "an access of built code can't go on");
     }
 }
@@ -133,7 +135,7 @@ extern "C" __attribute__((naked, used)) void LichiiRecompilerFaultEntry() {
     )");
 }
 
-void Redirect(u64& pc, u64& sp, u64 address, bool write) {
+void Redirect(u64& pc, u64& sp, u64 address, u64 write) {
     const std::array<u64, 3> pushed{address, write, pc};
     sp -= sizeof(pushed);
     std::memcpy(reinterpret_cast<void*>(sp), pushed.data(), sizeof(pushed));
@@ -148,7 +150,7 @@ LONG WINAPI OnFault(EXCEPTION_POINTERS* info) {
         !FindRange(context.Rip)) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    Redirect(context.Rip, context.Rsp, record.ExceptionInformation[1], record.ExceptionInformation[0] == 1);
+    Redirect(context.Rip, context.Rsp, record.ExceptionInformation[1], record.ExceptionInformation[0]);
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
@@ -163,7 +165,8 @@ void OnFault(int signal, siginfo_t* info, void* raw) {
     if (FindRange(static_cast<u64>(registers[REG_RIP])) && info->si_code > 0) {
         u64 pc = static_cast<u64>(registers[REG_RIP]);
         u64 sp = static_cast<u64>(registers[REG_RSP]);
-        Redirect(pc, sp, reinterpret_cast<u64>(info->si_addr), (registers[REG_ERR] & 2) != 0);
+        const u64 write = registers[REG_TRAPNO] == 0 ? UnknownAccess : (registers[REG_ERR] >> 1) & 1;
+        Redirect(pc, sp, reinterpret_cast<u64>(info->si_addr), write);
         registers[REG_RIP] = static_cast<greg_t>(pc);
         registers[REG_RSP] = static_cast<greg_t>(sp);
         return;
