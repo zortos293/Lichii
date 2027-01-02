@@ -586,9 +586,11 @@ void MaxwellDMA::CopyBlockLinearToPitch() {
         output_pitch = static_cast<u32>(dst_lines.row_bytes);
     }
 
-    UnswizzleSubrect(output, tmp_read_buffer, bytes_per_pixel, width, height, depth, x_offset,
-                     y_offset, x_elements, lines, block_height, block_depth, output_pitch,
-                     src_native, z_offset);
+    if (!UnswizzleSubrect(output, tmp_read_buffer, bytes_per_pixel, width, height, depth, x_offset,
+                          y_offset, x_elements, lines, block_height, block_depth, output_pitch,
+                          src_native, z_offset)) {
+        return;
+    }
     if (remap_info && remap_info->kind != DMA::RemapKind::Identity) {
         ApplyAcceleratedRemapRows(output, x_elements, lines, output_pitch, remap_info->kind);
     }
@@ -683,6 +685,7 @@ void MaxwellDMA::CopyPitchToBlockLinear() {
     const bool dst_native = NativeTilingAt(dst_addr, dst_size);
     const bool covers_full_surface = x_offset == 0 && y_offset == 0 &&
                                      x_elements >= width && regs.line_count >= height && depth <= 1;
+    bool copied = false;
     {
         Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead>
             tmp_read_buffer(memory_manager, src_addr, src_size, &read_buffer);
@@ -697,19 +700,19 @@ void MaxwellDMA::CopyPitchToBlockLinear() {
             Tegra::Memory::GpuGuestMemoryScoped<
                 u8, Tegra::Memory::GuestMemoryFlags::UnsafeReadCachedWrite>
                 tmp_write_buffer(memory_manager, dst_addr, dst_size, &write_buffer);
-            SwizzleSubrect(tmp_write_buffer, input, bytes_per_pixel, width, height, depth, x_offset,
-                           y_offset, x_elements, lines, block_height, block_depth, src_pitch,
-                           dst_native, z_offset);
+            copied = SwizzleSubrect(tmp_write_buffer, input, bytes_per_pixel, width, height, depth,
+                                    x_offset, y_offset, x_elements, lines, block_height,
+                                    block_depth, src_pitch, dst_native, z_offset);
         } else {
             Tegra::Memory::GpuGuestMemoryScoped<
                 u8, Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>
                 tmp_write_buffer(memory_manager, dst_addr, dst_size, &write_buffer);
-            SwizzleSubrect(tmp_write_buffer, input, bytes_per_pixel, width, height, depth, x_offset,
-                           y_offset, x_elements, lines, block_height, block_depth, src_pitch,
-                           dst_native, z_offset);
+            copied = SwizzleSubrect(tmp_write_buffer, input, bytes_per_pixel, width, height, depth,
+                                    x_offset, y_offset, x_elements, lines, block_height,
+                                    block_depth, src_pitch, dst_native, z_offset);
         }
     }
-    if (dst_native) {
+    if (dst_native && copied) {
         memory_manager.FlushCaching();
         rasterizer->AccessAccelerateDMA().MarkNativeLayout(dst_addr, dst_size);
     }
@@ -776,6 +779,7 @@ void MaxwellDMA::CopyBlockLinearToBlockLinear() {
     // Before the views below, which can flush GPU-written images and clear what this checks.
     const bool src_native = NativeTilingAt(regs.offset_in, src_size);
     const bool dst_native = NativeTilingAt(regs.offset_out, dst_size);
+    bool copied = false;
     {
         Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead>
             tmp_read_buffer(memory_manager, regs.offset_in, src_size, &read_buffer);
@@ -783,17 +787,16 @@ void MaxwellDMA::CopyBlockLinearToBlockLinear() {
                                             Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>
             tmp_write_buffer(memory_manager, regs.offset_out, dst_size, &write_buffer);
 
-        UnswizzleSubrect(intermediate_buffer, tmp_read_buffer, bytes_per_pixel, src_width,
-                         src.height, src.depth, src_x_offset, src_y_offset, x_elements, lines,
-                         src.block_size.height, src.block_size.depth, pitch, src_native,
-                         OriginZ(src));
-
-        SwizzleSubrect(tmp_write_buffer, intermediate_buffer, bytes_per_pixel, dst_width,
-                       dst.height, dst.depth, dst_x_offset, dst_y_offset, x_elements, lines,
-                       dst.block_size.height, dst.block_size.depth, pitch, dst_native,
-                       OriginZ(dst));
+        copied = UnswizzleSubrect(intermediate_buffer, tmp_read_buffer, bytes_per_pixel, src_width,
+                                  src.height, src.depth, src_x_offset, src_y_offset, x_elements,
+                                  lines, src.block_size.height, src.block_size.depth, pitch,
+                                  src_native, OriginZ(src)) &&
+                 SwizzleSubrect(tmp_write_buffer, intermediate_buffer, bytes_per_pixel, dst_width,
+                                dst.height, dst.depth, dst_x_offset, dst_y_offset, x_elements,
+                                lines, dst.block_size.height, dst.block_size.depth, pitch,
+                                dst_native, OriginZ(dst));
     }
-    if (dst_native) {
+    if (dst_native && copied) {
         memory_manager.FlushCaching();
         rasterizer->AccessAccelerateDMA().MarkNativeLayout(regs.offset_out, dst_size);
     }

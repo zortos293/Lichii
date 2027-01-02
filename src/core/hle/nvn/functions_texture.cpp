@@ -1994,11 +1994,14 @@ void TexelAccess(Call& c, bool write, u64 texture, u64 view_va, u64 region_va, u
                     return;
                 }
             }
-            Tegra::Texture::SwizzleSubrect(tiled_span, linear_bytes, block.bytes, cols, level_rows,
-                                           1, static_cast<u32>(first_column_blocks),
-                                           static_cast<u32>(first_row), region_cols,
-                                           static_cast<u32>(rows), tile_h, tile_d,
-                                           static_cast<u32>(row_bytes), native_tiling, base_offset);
+            if (!Tegra::Texture::SwizzleSubrect(
+                    tiled_span, linear_bytes, block.bytes, cols, level_rows, 1,
+                    static_cast<u32>(first_column_blocks), static_cast<u32>(first_row), region_cols,
+                    static_cast<u32>(rows), tile_h, tile_d, static_cast<u32>(row_bytes),
+                    native_tiling, base_offset)) {
+                bad("copy rectangle is outside the texture");
+                return;
+            }
             writes.Storage(touch_va, touch_size);
             if (direct_ptr == nullptr &&
                 !c.mem.Write(touch_va, tiled_span.data(), tiled_span.size())) {
@@ -2007,11 +2010,14 @@ void TexelAccess(Call& c, bool write, u64 texture, u64 view_va, u64 region_va, u
             }
             continue;
         }
-        Tegra::Texture::UnswizzleSubrect(linear_bytes, tiled_span, block.bytes, cols, level_rows, 1,
-                                         static_cast<u32>(first_column_blocks),
-                                         static_cast<u32>(first_row), region_cols,
-                                         static_cast<u32>(rows), tile_h, tile_d,
-                                         static_cast<u32>(row_bytes), native_tiling, base_offset);
+        if (!Tegra::Texture::UnswizzleSubrect(
+                linear_bytes, tiled_span, block.bytes, cols, level_rows, 1,
+                static_cast<u32>(first_column_blocks), static_cast<u32>(first_row), region_cols,
+                static_cast<u32>(rows), tile_h, tile_d, static_cast<u32>(row_bytes), native_tiling,
+                base_offset)) {
+            bad("copy rectangle is outside the texture");
+            return;
+        }
         for (u64 y = 0; y < rows; ++y) {
             writes.Caller(caller + y * pitch, row_bytes);
             if (!c.mem.Write(caller + y * pitch, linear_bytes.data() + y * row_bytes,

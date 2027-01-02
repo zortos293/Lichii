@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -13,6 +14,7 @@
 #include "common/assert.h"
 #include "common/bit_util.h"
 #include "common/div_ceil.h"
+#include "common/logging.h"
 #include "video_core/gpu.h"
 #include "video_core/textures/decoders.h"
 
@@ -288,6 +290,57 @@ void Swizzle(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixe
     }
 }
 
+/// The subrect copies take every extent from guest registers. Check the rectangle lies inside the
+/// surface and that both buffers cover what SwizzleSubrectImpl will touch, so a bad extent
+/// cannot write or read outside them.
+bool SubrectInBounds(std::size_t swizzled_size, std::size_t linear_size, u32 bytes_per_pixel,
+                     u32 width, u32 height, u32 depth, u32 origin_x, u32 origin_y, u32 origin_z,
+                     u32 extent_x, u32 num_lines, u32 block_height, u32 block_depth,
+                     u32 pitch_linear) {
+    if (block_height > 7 || block_depth > 7) {
+        return false;
+    }
+    if (extent_x == 0 || num_lines == 0 || origin_z >= depth) {
+        return true; // nothing is copied
+    }
+    if (origin_y >= height || u64{origin_x} + extent_x > width) {
+        return false;
+    }
+    // The impl copies up to height - origin_y lines per slice, from origin_z to the last slice.
+    const u64 lines_per_slice = (std::min<u64>)(num_lines, height - origin_y);
+    const u64 lines = (std::min<u64>)(num_lines, lines_per_slice * (depth - origin_z));
+    const u64 slices = (lines + lines_per_slice - 1) / lines_per_slice;
+
+    // A caller may pass only the start of the surface, up to the last GOB it touches, so measure
+    // to that GOB and not to the end of the surface.
+    const u64 gobs_in_x = Common::DivCeilLog2(u64{width} * bytes_per_pixel, GOB_SIZE_X_SHIFT);
+    const u32 x_shift = GOB_SIZE_SHIFT + block_height + block_depth;
+    const u64 block_size = gobs_in_x << x_shift;
+    const u64 slice_size =
+        Common::DivCeilLog2(u64{height}, u64{block_height + GOB_SIZE_Y_SHIFT}) * block_size;
+    const u64 last_gob_x = ((u64{origin_x} + extent_x) * bytes_per_pixel - 1) >> GOB_SIZE_X_SHIFT;
+    const auto slice_end = [&](u64 slice, u64 lines_in_slice) {
+        const u64 z = origin_z + slice;
+        const u64 block_y = (origin_y + lines_in_slice - 1) >> GOB_SIZE_Y_SHIFT;
+        return (z >> block_depth) * slice_size +
+               ((z & ((1U << block_depth) - 1)) << (GOB_SIZE_SHIFT + block_height)) +
+               (block_y >> block_height) * block_size +
+               ((block_y & ((1U << block_height) - 1)) << GOB_SIZE_SHIFT) +
+               (last_gob_x << x_shift) + (u64{1} << GOB_SIZE_SHIFT);
+    };
+    // The last slice may hold fewer lines, so the one before it can reach further.
+    u64 swizzled_needed = slice_end(slices - 1, lines - (slices - 1) * lines_per_slice);
+    if (slices > 1) {
+        swizzled_needed = (std::max)(swizzled_needed, slice_end(slices - 2, lines_per_slice));
+    }
+    if (swizzled_needed > swizzled_size) {
+        return false;
+    }
+    // The linear side holds the copied rows one after another.
+    const u64 linear_needed = (lines - 1) * pitch_linear + u64{extent_x} * bytes_per_pixel;
+    return linear_needed <= linear_size;
+}
+
 } // Anonymous namespace
 
 void UnswizzleTexture(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixel,
@@ -312,16 +365,23 @@ void SwizzleTexture(std::span<u8> output, std::span<const u8> input, u32 bytes_p
                   stride, native_tiling);
 }
 
-void SwizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixel, u32 width,
+bool SwizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixel, u32 width,
                     u32 height, u32 depth, u32 origin_x, u32 origin_y, u32 extent_x, u32 extent_y,
                     u32 block_height, u32 block_depth, u32 pitch_linear, bool native_tiling,
                     u32 origin_z) {
+    if (!SubrectInBounds(output.size(), input.size(), bytes_per_pixel, width, height, depth,
+                         origin_x, origin_y, origin_z, extent_x, extent_y, block_height,
+                         block_depth, pitch_linear)) {
+        LOG_ERROR(HW_GPU, "SwizzleSubrect rectangle is outside its buffers");
+        return false;
+    }
     switch (bytes_per_pixel) {
 #define BPP_CASE(x)                                                                                \
     case x:                                                                                        \
-        return SwizzleSubrectImpl<true, x>(output, input, width, height, depth, origin_x,          \
-                                           origin_y, extent_x, extent_y, block_height,             \
-                                           block_depth, pitch_linear, native_tiling, origin_z);
+        SwizzleSubrectImpl<true, x>(output, input, width, height, depth, origin_x, origin_y,       \
+                                    extent_x, extent_y, block_height, block_depth, pitch_linear,   \
+                                    native_tiling, origin_z);                                      \
+        return true;
         BPP_CASE(1)
         BPP_CASE(2)
         BPP_CASE(3)
@@ -333,20 +393,27 @@ void SwizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_p
 #undef BPP_CASE
     default:
         ASSERT_MSG(false, "Invalid bytes_per_pixel={}", bytes_per_pixel);
-        break;
+        return false;
     }
 }
 
-void UnswizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixel,
+bool UnswizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixel,
                       u32 width, u32 height, u32 depth, u32 origin_x, u32 origin_y, u32 extent_x,
                       u32 extent_y, u32 block_height, u32 block_depth, u32 pitch_linear,
                       bool native_tiling, u32 origin_z) {
+    if (!SubrectInBounds(input.size(), output.size(), bytes_per_pixel, width, height, depth,
+                         origin_x, origin_y, origin_z, extent_x, extent_y, block_height,
+                         block_depth, pitch_linear)) {
+        LOG_ERROR(HW_GPU, "UnswizzleSubrect rectangle is outside its buffers");
+        return false;
+    }
     switch (bytes_per_pixel) {
 #define BPP_CASE(x)                                                                                \
     case x:                                                                                        \
-        return SwizzleSubrectImpl<false, x>(output, input, width, height, depth, origin_x,         \
-                                            origin_y, extent_x, extent_y, block_height,            \
-                                            block_depth, pitch_linear, native_tiling, origin_z);
+        SwizzleSubrectImpl<false, x>(output, input, width, height, depth, origin_x, origin_y,      \
+                                     extent_x, extent_y, block_height, block_depth, pitch_linear,  \
+                                     native_tiling, origin_z);                                     \
+        return true;
         BPP_CASE(1)
         BPP_CASE(2)
         BPP_CASE(3)
@@ -358,7 +425,7 @@ void UnswizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes
 #undef BPP_CASE
     default:
         ASSERT_MSG(false, "Invalid bytes_per_pixel={}", bytes_per_pixel);
-        break;
+        return false;
     }
 }
 
