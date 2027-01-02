@@ -285,8 +285,8 @@ void SoftwareKeyboard::InitializePartialForeground(LibraryAppletMode library_app
     const auto& swkbd_inline_initialize_arg = swkbd_inline_initialize_arg_storage->GetData();
     ASSERT(swkbd_inline_initialize_arg.size() == sizeof(SwkbdInitializeArg));
 
-    std::memcpy(&swkbd_initialize_arg, swkbd_inline_initialize_arg.data(),
-                swkbd_inline_initialize_arg.size());
+    // The assert above only logs: copy no more than the argument holds.
+    ReadArgument(swkbd_initialize_arg, swkbd_inline_initialize_arg);
 
     if (swkbd_initialize_arg.library_applet_mode_flag) {
         ASSERT(library_applet_mode == LibraryAppletMode::PartialForeground);
