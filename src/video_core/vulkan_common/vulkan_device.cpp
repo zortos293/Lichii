@@ -48,6 +48,9 @@
 #include "video_core/video_core.h"
 #include "video_core/vulkan_common/graphics_pipeline_library_policy.h"
 #include "video_core/vulkan_common/integrated_vram_cap.h"
+#ifdef __APPLE__
+#include "video_core/vulkan_common/moltenvk_buffer_lifetime.h"
+#endif
 #include "video_core/vulkan_common/nsight_aftermath_tracker.h"
 #include "video_core/vulkan_common/push_descriptor_policy.h"
 #include "video_core/vulkan_common/vma.h"
@@ -1088,6 +1091,11 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
 #endif
     logical = vk::Device::Create(physical, queue_cis, ExtensionListForVulkan(loaded_extensions), first_next, dld);
 
+#ifdef __APPLE__
+    if (IsMoltenVK()) {
+        KeepAddressableMetalBuffers(dld);
+    }
+#endif
     graphics_queue = logical.GetQueue(graphics_family);
     present_queue = logical.GetQueue(present_family);
 
@@ -1117,6 +1125,10 @@ VmaAllocator Device::CreateThreadSafeAllocator() const {
     functions.vkGetDeviceProcAddr = dld.vkGetDeviceProcAddr;
     functions.vkAllocateMemory = TimedAllocateMemory;
     functions.vkFreeMemory = TimedFreeMemory;
+#ifdef __APPLE__
+    functions.vkCreateBuffer = dld.vkCreateBuffer;
+    functions.vkDestroyBuffer = dld.vkDestroyBuffer;
+#endif
 
     const VmaAllocatorCreateFlags flags =
         AllocatorCreateFlags(extensions.memory_budget, extensions.buffer_device_address);
@@ -1173,6 +1185,9 @@ Device::~Device() {
         }
     }
     vmaDestroyAllocator(allocator);
+#ifdef __APPLE__
+    ReleaseKeptMetalBuffers(*logical);
+#endif
     Common::MemoryNumbers::ForgetGraphics();
 }
 
