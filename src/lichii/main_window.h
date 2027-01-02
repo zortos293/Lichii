@@ -41,6 +41,7 @@
 #include "lichii/game/common.h"
 #include "lichii/hotkeys.h"
 #include "lichii/user_data_migration.h"
+#include "lichii/util/controller_disconnect_watcher.h"
 
 #ifdef Q_OS_WIN
 #include "lichii/spotlight/top_bar.h"
@@ -593,6 +594,8 @@ private:
     void UpdateInputDrivers();
     /// Keeps Player 1 or Handheld working on the only free controller while its saved one is away.
     void AutoAssignSingleController();
+    /// Pauses the game when a player's controller disconnects, if the setting is on.
+    void PauseOnControllerDisconnect();
     void HideMouseCursor();
     void ShowMouseCursor();
     void OpenURL(const QUrl& url);
@@ -644,6 +647,10 @@ private:
     std::unique_ptr<PlayTime::PlayTimeManager> play_time_manager;
     std::shared_ptr<InputCommon::InputSubsystem> input_subsystem;
     std::chrono::steady_clock::time_point last_controller_autodetect{};
+    std::chrono::steady_clock::time_point last_controller_disconnect_check{};
+    ControllerDisconnectWatcher controller_disconnect_watcher;
+    /// A player's controller disconnected, and the user hasn't continued the game since.
+    bool paused_for_controller{};
 
 #ifdef ENABLE_UPDATE_CHECKER
     QFuture<UpdateChecker::CheckResult> update_future;
