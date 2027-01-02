@@ -3,7 +3,10 @@
 
 #pragma once
 
-#ifndef _WIN32
+#ifdef __APPLE__
+#include <atomic>
+#include <cstdint>
+#elif !defined(_WIN32)
 #include <shared_mutex>
 #endif
 
@@ -27,6 +30,29 @@ public:
 
 private:
     void* state{};
+};
+
+#elif defined(__APPLE__)
+
+// libc++ builds std::shared_mutex from a mutex and two condition variables there, and puts a
+// contended thread to sleep at once, which takes far longer than the short sections it guards.
+class SlimSharedMutex {
+public:
+    SlimSharedMutex() = default;
+    SlimSharedMutex(const SlimSharedMutex&) = delete;
+    SlimSharedMutex& operator=(const SlimSharedMutex&) = delete;
+
+    void lock();
+    [[nodiscard]] bool try_lock();
+    void unlock();
+
+    void lock_shared();
+    [[nodiscard]] bool try_lock_shared();
+    void unlock_shared();
+
+private:
+    std::atomic<std::uint32_t> state{}; ///< The number of readers, or Exclusive
+    std::atomic<std::uint32_t> sleepers{};
 };
 
 #else

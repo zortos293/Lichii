@@ -68,6 +68,18 @@ public:
         return tag != 0 && tag - 1 == page;
     }
 
+    /// Whether a write that already landed on the page needs no OnWrite. It takes no lock.
+    [[nodiscard]] bool CanSkipWrite(u64 page) const {
+        if (Empty()) {
+            return true;
+        }
+        // An owner that arms the page forgets it here before it reads the memory, so either this
+        // sees that or the owner sees the write.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        return (*write_cache)[page % write_cache->size()].load(std::memory_order_acquire) ==
+               page + 1;
+    }
+
     u64 Register(u64 page_begin, u64 page_end, bool armed);
     void Unregister(u64 id);
     void Arm(u64 id, u64 page_begin, u64 page_end);
@@ -137,6 +149,7 @@ private:
     PageClaim ClaimOf(u64 page, bool& tracked) const;
     void RebuildOwnerBlockEnds(size_t first) noexcept;
     void ForgetAccess(u64 page);
+    void ForgetWrite(u64 page);
     void TrackedSpans(u64 page_begin, u64 page_end);
 
     template <typename Func>
@@ -158,6 +171,8 @@ private:
     std::atomic<size_t> access_pages{};
     using AccessCache = std::array<std::atomic<u64>, 512>;
     std::unique_ptr<AccessCache> access_cache;
+    using WriteCache = std::array<std::atomic<u64>, 4096>;
+    std::unique_ptr<WriteCache> write_cache; ///< Pages no owner waits for a write to
 };
 
 }

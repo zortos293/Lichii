@@ -1730,6 +1730,11 @@ struct Memory::Impl {
         if (size == 0 || page_tracker_state.Empty()) [[likely]] {
             return;
         }
+        const u64 page = (vaddr & 0xffffffffffffULL) >> LICHII_PAGEBITS;
+        if (((vaddr + size - 1) & 0xffffffffffffULL) >> LICHII_PAGEBITS == page &&
+            page_tracker_state.CanSkipWrite(page)) {
+            return;
+        }
         TrackerWrite(vaddr, size);
     }
 

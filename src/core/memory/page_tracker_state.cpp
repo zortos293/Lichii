@@ -158,6 +158,7 @@ u64 PageTrackerState::Register(u64 page_begin, u64 page_end, bool armed) {
     }
     if (!access_cache) {
         access_cache = std::make_unique<AccessCache>();
+        write_cache = std::make_unique<WriteCache>();
     }
     auto owner = std::make_unique<Owner>();
     owner->id = next_id++;
@@ -197,9 +198,11 @@ u64 PageTrackerState::Register(u64 page_begin, u64 page_end, bool armed) {
     if (armed) {
         RunEmitter emitter{sink};
         for (u64 page = page_begin; page != page_end; ++page) {
+            ForgetWrite(page);
             bool tracked;
             emitter.Add(page, ClaimOf(page, tracked));
         }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
     }
     return id;
 }
@@ -208,6 +211,13 @@ void PageTrackerState::ForgetAccess(u64 page) {
     auto& slot = (*access_cache)[page % access_cache->size()];
     if (slot.load(std::memory_order_relaxed) == page + 1) {
         slot.store(0, std::memory_order_release);
+    }
+}
+
+void PageTrackerState::ForgetWrite(u64 page) {
+    auto& slot = (*write_cache)[page % write_cache->size()];
+    if (slot.load(std::memory_order_relaxed) == page + 1) {
+        slot.store(0, std::memory_order_relaxed);
     }
 }
 
@@ -253,6 +263,7 @@ void PageTrackerState::Arm(u64 id, u64 page_begin, u64 page_end) {
         if (was_armed && !was_dirty) {
             continue;
         }
+        ForgetWrite(page);
         SetBit(owner->armed, index);
         if (was_dirty) {
             ClearBit(owner->dirty, index);
@@ -261,6 +272,7 @@ void PageTrackerState::Arm(u64 id, u64 page_begin, u64 page_end) {
         bool tracked;
         emitter.Add(page, ClaimOf(page, tracked));
     }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
 namespace {
@@ -325,9 +337,11 @@ void PageTrackerState::CollectDirty(u64 id, u64 page_begin, u64 page_end,
     RunEmitter emitter{sink};
     ScanDirtyPages(Find(id), page_begin, page_end, runs, DirtyScanMode::CollectAndArm,
                    [&](u64 page) {
+                       ForgetWrite(page);
                        bool tracked;
                        emitter.Add(page, ClaimOf(page, tracked));
                    });
+    std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
 void PageTrackerState::PeekDirty(u64 id, u64 page_begin, u64 page_end,
@@ -509,6 +523,7 @@ bool PageTrackerState::OnWrite(u64 page_begin, u64 page_end) {
                 changed = true;
             }
         });
+        (*write_cache)[page % write_cache->size()].store(page + 1, std::memory_order_release);
         if (!tracked) {
             device_path = true;
             continue;

@@ -66,6 +66,35 @@ Runs Collect(PageTrackerState& state, u64 id, u64 begin = 0, u64 end = ~u64{0} >
 
 }
 
+TEST_CASE("PageTracker: a landed write is skipped only while no owner waits for one",
+          "[core][page_tracker]") {
+    FakeSink sink;
+    PageTrackerState state{sink};
+    const u64 first = state.Register(100, 104, true);
+    CHECK_FALSE(state.CanSkipWrite(101));
+    state.OnWrite(101, 102);
+    CHECK(state.CanSkipWrite(101));
+    CHECK_FALSE(state.CanSkipWrite(102));
+
+    CHECK(Collect(state, first) == Runs{{101, 102}});
+    CHECK_FALSE(state.CanSkipWrite(101));
+    state.OnWrite(101, 102);
+    state.Arm(first, 101, 102);
+    CHECK_FALSE(state.CanSkipWrite(101));
+
+    state.OnWrite(101, 102);
+    Runs runs;
+    state.CollectDirtyAndDisarm(first, 100, 104, runs);
+    CHECK(state.CanSkipWrite(101));
+
+    state.OnWrite(200, 201);
+    CHECK(state.CanSkipWrite(200));
+    const u64 second = state.Register(200, 201, true);
+    CHECK_FALSE(state.CanSkipWrite(200));
+    state.OnWrite(200, 201);
+    CHECK(Collect(state, second) == Runs{{200, 201}});
+}
+
 TEST_CASE("PageTracker: armed pages trap the first write, then run free until collected",
           "[core][page_tracker]") {
     FakeSink sink;
