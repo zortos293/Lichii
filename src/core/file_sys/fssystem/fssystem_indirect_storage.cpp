@@ -113,6 +113,20 @@ void IndirectStorage::ReportMissingOriginal(s64 offset, s64 size) {
               size, offset);
 }
 
+IStorage::ReadPastEnd IndirectStorage::DescribeReadPastEnd(size_t offset, size_t length) const {
+    ReadPastEnd plan;
+    plan.chunkable = false;
+    if (length == 0) {
+        return plan;
+    }
+    const size_t size = GetSize();
+    if (offset > size || length > size - offset) {
+        plan.action = ReadPastEnd::Action::NoWrite;
+        plan.count = 0;
+    }
+    return plan;
+}
+
 namespace {
 // How many bytes of a missing base one read counts as read without reading them. A patch opened
 // without its base reads its base ranges as unwritten bytes, counted in full, as it always did;
