@@ -416,14 +416,6 @@ bool SupportsPrimitiveRestart(VkPrimitiveTopology topology) {
     return std::ranges::find(unsupported_topologies, topology) == unsupported_topologies.end();
 }
 
-bool IsLine(VkPrimitiveTopology topology) {
-    static constexpr std::array line_topologies{
-        VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
-        // VK_PRIMITIVE_TOPOLOGY_LINE_LOOP_EXT,
-    };
-    return std::ranges::find(line_topologies, topology) != line_topologies.end();
-}
-
 VkViewportSwizzleNV UnpackViewportSwizzle(u16 swizzle) {
     union Swizzle {
         u32 raw;
@@ -888,6 +880,39 @@ GraphicsPipeline::GraphicsPipeline(
     }
     on_far_plane = infos[0] && infos[0]->position_on_far_plane && !infos[1] && !infos[2] &&
                    !infos[3] && key.state.extended_dynamic_state_2 != 0;
+    // The line state is known before the build: the rasterizer's dynamic line states follow it.
+    // The mesh shader after a task shader has a tessellation stage's slot.
+    const bool has_tessellation = !IsMeshPipeline() && !mesh_emulation && HasTessellation(infos);
+    input_assembly_topology =
+        MaxwellToVK::PipelineTopology(device, key.state.topology, has_tessellation);
+    const bool is_patches = key.state.topology == Maxwell::PrimitiveTopology::Patches;
+    if (is_patches && !has_tessellation) {
+        LOG_WARNING(Render_Vulkan, "Patch topology used without tessellation, using points");
+    } else if (!is_patches && has_tessellation) {
+        // The Vulkan spec requires patch list IA topology be used with tessellation
+        // shader stages. Forcing it fixes a crash on some drivers
+        LOG_WARNING(Render_Vulkan, "Patch topology not used with tessellation, using patch list");
+    }
+    chains_line_state = LineStateFor(device, input_assembly_topology,
+                                     mesh_emulation ? &*mesh_emulation : nullptr);
+    // Smooth lines rule out sample shading too, but there the setting gives way (below).
+    const bool smooth_allowed = AllowsSmoothLines(
+        SupportsAlphaToCoverage() && key.state.alpha_to_coverage_enabled != 0,
+        SupportsAlphaToOne() && device.SupportsAlphaToOne() && key.state.alpha_to_one_enabled != 0,
+        false);
+    line_rasterization = ChooseLineRasterization(
+        {
+            .rectangular = device.SupportsRectangularLines(),
+            .smooth = device.SupportsSmoothLines(),
+            .stippled_rectangular = device.SupportsStippledRectangularLines(),
+            .stippled_smooth = device.SupportsStippledSmoothLines(),
+            .strict_lines = device.IsStrictLines(),
+        },
+        key.state.smooth_lines != 0 && smooth_allowed,
+        key.state.dynamic_state.line_stipple_enable != 0);
+    sample_shading =
+        SampleShadingPercent(stage_infos.back(), Settings::values.sample_shading.GetValue(),
+                             chains_line_state, line_rasterization);
     // The guest leaves render target components the fragment shader doesn't output untouched,
     // while Vulkan writes undefined values to them (AMD writes garbage), so they are masked out.
     for (size_t rt = 0; rt < Maxwell::NumRenderTargets; ++rt) {
@@ -4174,6 +4199,15 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
     });
 }
 
+bool GraphicsPipeline::LineStateFor(const Device& device,
+                                    VkPrimitiveTopology input_assembly_topology,
+                                    const MeshEmulationSetup* mesh_emulation) {
+    // An emulated mesh is drawn with emulation_input_assembly, whatever the key's topology
+    return device.IsExtLineRasterizationSupported() &&
+           IsLineTopology(mesh_emulation ? EmulatedMeshTopology(mesh_emulation->primitive_vertices)
+                                         : input_assembly_topology);
+}
+
 /// Creates the Vulkan pipeline for `render_pass`. A mesh pipeline without VK_EXT_mesh_shader is
 /// built from the mesh emulation's vertex shader as a point, line or triangle list.
 void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWorker* fragment_workers) {
@@ -4299,17 +4333,6 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
         vertex_input_ci.pNext = &input_divisor_ci;
     }
     const bool is_mesh{IsMeshPipeline()};
-    const bool has_tess_stages = !is_mesh && !mesh_emulation && (spv_modules[1] || spv_modules[2]);
-    const auto input_assembly_topology =
-        MaxwellToVK::PipelineTopology(device, key.state.topology, has_tess_stages);
-    const bool is_patches = key.state.topology == Maxwell::PrimitiveTopology::Patches;
-    if (is_patches && !has_tess_stages) {
-        LOG_WARNING(Render_Vulkan, "Patch topology used without tessellation, using points");
-    } else if (!is_patches && has_tess_stages) {
-        // The Vulkan spec requires patch list IA topology be used with tessellation
-        // shader stages. Forcing it fixes a crash on some drivers
-        LOG_WARNING(Render_Vulkan, "Patch topology not used with tessellation, using patch list");
-    }
     const VkPipelineInputAssemblyStateCreateInfo input_assembly_ci{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
         .pNext = nullptr,
@@ -4384,21 +4407,12 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
         .lineWidth = 1.0f,
         // TODO(alekpop): Transfer from regs
     };
-    // Chained below only with VK_EXT_line_rasterization
-    const LineRasterization line{ChooseLineRasterization(
-        {
-            .rectangular = device.SupportsRectangularLines(),
-            .smooth = device.SupportsSmoothLines(),
-            .stippled_rectangular = device.SupportsStippledRectangularLines(),
-            .stippled_smooth = device.SupportsStippledSmoothLines(),
-            .strict_lines = device.IsStrictLines(),
-        },
-        key.state.smooth_lines != 0, dynamic.line_stipple_enable != 0)};
+    // Chained below only with line state
     VkPipelineRasterizationLineStateCreateInfoEXT line_state{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT,
         .pNext = nullptr,
-        .lineRasterizationMode = line.mode,
-        .stippledLineEnable = line.stipple ? VK_TRUE : VK_FALSE,
+        .lineRasterizationMode = line_rasterization.mode,
+        .stippledLineEnable = line_rasterization.stipple ? VK_TRUE : VK_FALSE,
         .lineStippleFactor =
             FixedPipelineState::UnpackLineStippleFactor(key.state.line_stipple_factor),
         .lineStipplePattern = static_cast<uint16_t>(key.state.line_stipple_pattern),
@@ -4427,7 +4441,8 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
         .provokingVertexMode = provoking_vertex_mode,
     };
 
-    if (IsLine(input_assembly_topology) && device.IsExtLineRasterizationSupported()) {
+    // Exactly when HasLineState says so.
+    if (chains_line_state) {
         line_state.pNext = std::exchange(rasterization_ci.pNext, &line_state);
     }
     if (device.IsExtConservativeRasterizationSupported()) {
@@ -4439,14 +4454,12 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
 
     const bool supports_alpha_output = fragment_has_color0_output;
     const bool alpha_to_one_supported = device.SupportsAlphaToOne();
-    const u32 sample_shading =
-        SampleShadingPercent(stage_infos.back(), Settings::values.sample_shading.GetValue());
     const VkPipelineMultisampleStateCreateInfo multisample_ci{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
         .pNext = nullptr,
         .flags = 0,
         .rasterizationSamples = MaxwellToVK::MsaaMode(key.state.msaa_mode),
-        .sampleShadingEnable = sample_shading > 0 ? VK_TRUE : VK_FALSE,
+        .sampleShadingEnable = UsesSampleShading() ? VK_TRUE : VK_FALSE,
         .minSampleShading = f32(sample_shading) / 100.0f,
         .pSampleMask = nullptr,
         .alphaToCoverageEnable =
@@ -4674,14 +4687,11 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
         .vertexAttributeDescriptionCount = 0,
         .pVertexAttributeDescriptions = nullptr,
     };
-    const u32 emulation_corners{mesh_emulation ? mesh_emulation->primitive_vertices : 3U};
     const VkPipelineInputAssemblyStateCreateInfo emulation_input_assembly{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
         .pNext = nullptr,
         .flags = 0,
-        .topology = emulation_corners == 1   ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
-                    : emulation_corners == 2 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
-                                             : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        .topology = EmulatedMeshTopology(mesh_emulation ? mesh_emulation->primitive_vertices : 3U),
         .primitiveRestartEnable = VK_FALSE,
     };
     VkPipelineCreateFlags flags{};
