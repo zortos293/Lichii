@@ -205,7 +205,7 @@ This software should not be used to play games you have not legally obtained.</s
     <message>
         <location filename="F:/Project/Lichii/src/lichii/nup_dialogs.cpp" line="1265"/>
         <source>About %1 · %2 free on this drive</source>
-        <translation>关于 %1· 此驱动器上有 %2 可用空间</translation>
+        <translation>此驱动器上大约还有 %1 · %2 的剩余空间</translation>
     </message>
 </context>
 <context>
@@ -984,12 +984,12 @@ This software should not be used to play games you have not legally obtained.</s
     <message>
         <location filename="F:/Project/Lichii/src/lichii/bug_report_dialog.cpp" line="247"/>
         <source>This sends a ZIP with %1. It isn’t anonymous. Only Lichii maintainers can open it.</source>
-        <translation>这会发送一个包含 %1 的 ZIP 文件。它不是匿名的,因此请仅发送给 Lichii 维护者。</translation>
+        <translation>这会发送一个包含 %1 的 ZIP 文件。它不是匿名的。只有 Lichii 的维护者可以打开它。</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/bug_report_dialog.cpp" line="250"/>
         <source>This saves a ZIP on this PC with %1. It isn’t anonymous, so send it only to the Lichii maintainers.</source>
-        <translation>这会使用 %1 在此电脑上保存一个 ZIP 文件。它不是匿名的,因此请仅发送给 Lichii 维护者。</translation>
+        <translation>这会在此电脑上保存一个包含 %1 的 ZIP。它不是匿名的,因此请仅发送给 Lichii 维护者。</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/bug_report_dialog.cpp" line="276"/>
@@ -1135,7 +1135,7 @@ This software should not be used to play games you have not legally obtained.</s
     <message>
         <location filename="F:/Project/Lichii/src/lichii/bug_reporter.cpp" line="784"/>
         <source>It didn’t get through for a week.</source>
-        <translation>它一周后任然无法通过。</translation>
+        <translation>它一周后仍然无法通过。</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/bug_reporter.cpp" line="787"/>
@@ -2473,7 +2473,7 @@ BC1/BC3: 中间格式将被重新压缩为 BC1 或 BC3 格式,从而节省显存
         <source>Selects whether the emulator should prefer to conserve memory or make maximum usage of available video memory for performance.
 Aggressive mode may impact performance of other applications such as recording software.</source>
         <translation>选择模拟器是应优先节省内存还是最大限度地使用可用视频内存以提高性能。
-激进模式可能会影响诸如录屏软件等其他应用程序的性能,。</translation>
+激进模式可能会影响诸如录屏软件等其他应用程序的性能。</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/qt_common/config/shared_translation.cpp" line="390"/>
@@ -2802,7 +2802,7 @@ This option can improve shader loading time significantly in cases where the Vul
     <message>
         <location filename="F:/Project/Lichii/src/qt_common/config/shared_translation.cpp" line="507"/>
         <source>Precache shaders before game start:</source>
-        <translation>在游戏启动器预缓存着色器:</translation>
+        <translation>在游戏启动前预缓存着色器:</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/qt_common/config/shared_translation.cpp" line="508"/>
@@ -3062,7 +3062,7 @@ Mainly used for speedrunning.</source>
     <message>
         <location filename="F:/Project/Lichii/src/qt_common/config/shared_translation.cpp" line="614"/>
         <source>The name of the console.</source>
-        <translation>主机的数量。</translation>
+        <translation>主机的名称。</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/qt_common/config/shared_translation.cpp" line="615"/>
@@ -5356,7 +5356,7 @@ Enabling it bypasses such prompts and directly exits the emulation.</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_dialog.cpp" line="847"/>
         <source>Picture</source>
-        <translation>图片</translation>
+        <translation>画面</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_dialog.cpp" line="849"/>
@@ -6235,7 +6235,7 @@ Enabling it bypasses such prompts and directly exits the emulation.</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_dialog.cpp" line="1222"/>
         <source>Overlay applet</source>
-        <translation>替代小程序</translation>
+        <translation>覆盖层小程序</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_dialog.cpp" line="1261"/>
@@ -6270,7 +6270,7 @@ Enabling it bypasses such prompts and directly exits the emulation.</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_dialog.cpp" line="1307"/>
         <source>Rebuilds titles, icons and play data in the list</source>
-        <translation>重建列表中的标题、图标和播放数据</translation>
+        <translation>重建列表中的标题、图标和游玩数据</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_dialog.cpp" line="1308"/>
@@ -6395,7 +6395,7 @@ Enabling it bypasses such prompts and directly exits the emulation.</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_dialog.cpp" line="1634"/>
         <source>Ask before stopping a game</source>
-        <translation>在停止游戏之请先询问</translation>
+        <translation>在停止游戏之前请先询问</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_dialog.cpp" line="1635"/>
@@ -7823,7 +7823,7 @@ Would you like to delete the old save data?</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_graphics_extensions.ui" line="14"/>
         <source>Form</source>
-        <translation>来自</translation>
+        <translation>类型</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_graphics_extensions.ui" line="17"/>
@@ -10203,7 +10203,7 @@ Current values are %1% and %2% respectively.</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_per_game.cpp" line="828"/>
         <source>Use Install update or DLC… in the game&apos;s menu</source>
-        <translation>使用游戏菜单中使用安装更新或 DLC…</translation>
+        <translation>使用游戏菜单中安装更新或 DLC…</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_per_game.cpp" line="843"/>
@@ -10228,7 +10228,7 @@ Current values are %1% and %2% respectively.</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_per_game.cpp" line="922"/>
         <source>Picture</source>
-        <translation>图片</translation>
+        <translation>画面</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_per_game.cpp" line="924"/>
@@ -12396,7 +12396,7 @@ Drag points to change position, or double-click table cells to edit values.</sou
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_vibration.ui" line="375"/>
         <source>Intensity: 1–150%</source>
-        <translation>灵敏度: 1–150%</translation>
+        <translation>强度: 1–150%</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_vibration.ui" line="384"/>
@@ -12695,7 +12695,7 @@ Drag points to change position, or double-click table cells to edit values.</sou
     <message>
         <location filename="F:/Project/Lichii/src/lichii/data_dialog.cpp" line="221"/>
         <source>Export</source>
-        <translation>出口</translation>
+        <translation>导出</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/data_dialog.cpp" line="222"/>
@@ -13312,7 +13312,7 @@ Connect to a network and try again.</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/game/game_list.cpp" line="1353"/>
         <source>Set play time</source>
-        <translation>设置播放时间</translation>
+        <translation>设置游戏时间</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/game/game_list.cpp" line="1354"/>
@@ -14101,7 +14101,7 @@ Debug Message: </source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/iidb_artwork_dialog.cpp" line="257"/>
         <source>No artwork to show yet.</source>
-        <translation>还没用显示封面。</translation>
+        <translation>还没有显示封面。</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/iidb_artwork_dialog.cpp" line="281"/>
@@ -14277,7 +14277,7 @@ Debug Message: </source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/iidb_key_dialog.cpp" line="122"/>
         <source>&lt;a href=&quot;https://iisu.network/wiki/iidb-developers/getting-started&quot; style=&quot;color: #8fb5ff; text-decoration: none&quot;&gt;Get a key&lt;/a&gt;</source>
-        <translation>&lt;a href=&quot;https://iisu.network/wiki/iidb-developers/getting-started&quot; style=&quot;color: #8fb5ff; text-decoration: none&quot;&gt;Get a key&lt;/a&gt;</translation>
+        <translation>&lt;a href=&quot;https://iisu.network/wiki/iidb-developers/getting-started&quot; style=&quot;color: #8fb5ff; text-decoration: none&quot;&gt;获取一个密钥&lt;/a&gt;</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/iidb_key_dialog.cpp" line="146"/>
@@ -14849,7 +14849,7 @@ Debug Message: </source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/lsfg4_panel.cpp" line="494"/>
         <source>LSFG 3.1 4.0 models Lossless.dll Steam import</source>
-        <translation>LSFG 3.14.0 模型 Lossless.dll Steam 导入</translation>
+        <translation>LSFG 3.1 4.0 模型 Lossless.dll Steam 导入</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/lsfg4_panel.cpp" line="526"/>
@@ -16069,7 +16069,7 @@ This setup isn&apos;t supported, so please don&apos;t open issues or ask for hel
     <message>
         <location filename="F:/Project/Lichii/src/lichii/main_window.cpp" line="4764"/>
         <source>Reset play time?</source>
-        <translation>要重置播放时间吗?</translation>
+        <translation>要重置游戏时间吗?</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/main_window.cpp" line="4868"/>
@@ -16119,7 +16119,7 @@ This setup isn&apos;t supported, so please don&apos;t open issues or ask for hel
     <message>
         <location filename="F:/Project/Lichii/src/lichii/main_window.cpp" line="4896"/>
         <source>Dump</source>
-        <translation>倾倒</translation>
+        <translation>转储</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/main_window.cpp" line="4911"/>
@@ -16886,7 +16886,7 @@ NUP 没有被更改。</translation>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/main_window.cpp" line="8459"/>
         <source>Record not found</source>
-        <translation>找不到记录程序</translation>
+        <translation>找不到记录</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/main_window.cpp" line="8460"/>
@@ -17360,7 +17360,7 @@ NUP 没有被更改。</translation>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/main_window.cpp" line="9749"/>
         <source>Exit anyway</source>
-        <translation>任然退出</translation>
+        <translation>仍然退出</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/spotlight/ingame_bar.cpp" line="369"/>
@@ -18720,7 +18720,7 @@ Proceed anyway?</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/system/new_user_dialog.cpp" line="274"/>
         <source>No avatar images were found in the archive.</source>
-        <translation>在档案找找不到头像图像。</translation>
+        <translation>在档案中找不到头像图像。</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/system/new_user_dialog.cpp" line="401"/>
@@ -20764,7 +20764,7 @@ Previous save data was kept at:%1</source>
     <message>
         <location filename="F:/Project/Lichii/src/qt_common/util/fs.cpp" line="131"/>
         <source>No committed account or device save for title %1 is available in Ryujinx.</source>
-        <translation>Ryujinx 中没有可用的提交账户或设备存档，只有标题 %1。</translation>
+        <translation>Ryujinx 中没有标题 %1 的已提交账号存档或设备存档。</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/qt_common/util/fs.cpp" line="144"/>
@@ -20972,7 +20972,7 @@ Previous save data was kept at:%1</source>
     <message>
         <location filename="F:/Project/Lichii/src/qt_common/util/game.cpp" line="434"/>
         <source>This will create a shortcut to the current AppImage. This may not work well if you update. Continue?</source>
-        <translation>这回创建到当前 AppImage 的快捷方式。它可能会在您更新后失效。要继续吗?</translation>
+        <translation>这将创建到当前 AppImage 的快捷方式。它可能会在您更新后失效。要继续吗?</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/qt_common/util/game.cpp" line="440"/>
@@ -21219,7 +21219,7 @@ This may take a while.</source>
         <location filename="F:/Project/Lichii/src/qt_common/qt_string_lookup.h" line="115"/>
         <source>Clearing shader cache is recommended when migrating from another emulator.
 Earlier Lichii builds kept their own cache in Eden&apos;s directory.</source>
-        <translation>迁移到另一个模拟器时，建议清除着色器缓存。
+        <translation>从其它模拟器迁移过来时，建议清除着色器缓存。
 早期的 Lichii 构建将它们自己的缓存保存在 Eden 的目录中。</translation>
     </message>
     <message>
@@ -22882,7 +22882,7 @@ Please try again or contact the developer of the software.</source>
         <location filename="F:/Project/Lichii/src/lichii/saves_page.cpp" line="2455"/>
         <location filename="F:/Project/Lichii/src/lichii/saves_page.cpp" line="2482"/>
         <source>Saves without a profile</source>
-        <translation>未保存配置文件</translation>
+        <translation>没有对应用户的存档</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/saves_page.cpp" line="2457"/>
@@ -23670,7 +23670,7 @@ No space for another user. You can still merge or back up these saves.</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/save_sync_manager.cpp" line="859"/>
         <source>Nothing goes up or down for this game until you choose.</source>
-        <translation>在您做出选择之前，这个游戏中没有任何东西会上升或下降。</translation>
+        <translation>在您做出选择之前，这个游戏中没有任何东西会上传或下载。</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/save_sync_manager.cpp" line="862"/>
@@ -23773,7 +23773,7 @@ No space for another user. You can still merge or back up these saves.</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/save_sync_page.cpp" line="148"/>
         <source>Nothing goes up or down until you choose</source>
-        <translation>在您选择之前，什么都不会上升或下降</translation>
+        <translation>在您选择之前，不会上传/下载东西</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/save_sync_page.cpp" line="151"/>
@@ -23908,12 +23908,12 @@ No space for another user. You can still merge or back up these saves.</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/save_sync_page.cpp" line="261"/>
         <source>After you stop, the new one goes up</source>
-        <translation>当您停止后，新的就会上升</translation>
+        <translation>当您停止后，新的就会上传</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/save_sync_page.cpp" line="262"/>
         <source>Without a connection you just play, and it goes up later</source>
-        <translation>没有连接时您就正常玩，之后会自动上传。</translation>
+        <translation>没有连接时您就正常玩，之后会自动上传</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/save_sync_page.cpp" line="276"/>
@@ -24293,7 +24293,7 @@ No space for another user. You can still merge or back up these saves.</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/save_sync_page.cpp" line="876"/>
         <source>Lichii found no keyring that takes it. It can ask you before the first game each time, or keep the password in a file.</source>
-        <translation>ichii 没有找到可用的钥匙环。它可以在每次第一个游戏前询问您，或者把密码保存在文件中。</translation>
+        <translation>Lichii 没有找到可用的钥匙环。它可以在每次第一个游戏前询问您，或者把密码保存在文件中。</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/save_sync_page.cpp" line="878"/>
@@ -25240,7 +25240,7 @@ No space for another user. You can still merge or back up these saves.</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/sent_reports.cpp" line="1354"/>
         <source>Start the game and use Report a Bug under Tools &amp; help when it goes wrong. That sends a new report with a log.</source>
-        <translation>启动游戏并在发送错误时使用工具与报告下的报告一个错误。那会发送一个带有日志的新报告。</translation>
+        <translation>启动游戏，当出现问题时，使用工具与帮助下的报告问题。这会发送一份带有日志的新报告。</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/sent_reports.cpp" line="1356"/>
@@ -26186,7 +26186,7 @@ Your settings did not change.</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/spotlight/controller_keyboard.cpp" line="270"/>
         <source>Space</source>
-        <translation>空间</translation>
+        <translation>空格</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/spotlight/controller_keyboard.cpp" line="275"/>
