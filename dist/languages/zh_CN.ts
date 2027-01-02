@@ -989,12 +989,12 @@ This software should not be used to play games you have not legally obtained.</s
     <message>
         <location filename="F:/Project/Lichii/src/lichii/bug_report_dialog.cpp" line="250"/>
         <source>This saves a ZIP on this PC with %1. It isn’t anonymous, so send it only to the Lichii maintainers.</source>
-        <translation>这会在此电脑上保存一个包含 %1 的 ZIP 文件。它不是匿名的，所以只会发送给 Lichii 的维护者。</translation>
+        <translation>这会使用 %1 在此电脑上保存一个 ZIP 文件。它不是匿名的,因此仅发送给 Lichii 维护者。</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/bug_report_dialog.cpp" line="276"/>
         <source>Up to %1 MiB</source>
-        <translation>最多 %1MiB</translation>
+        <translation>最多 %1 MiB</translation>
     </message>
 </context>
 <context>
@@ -5361,7 +5361,7 @@ Enabling it bypasses such prompts and directly exits the emulation.</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_dialog.cpp" line="849"/>
         <source>Textures &amp; video</source>
-        <translation>纹理</translation>
+        <translation>纹理与视频</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_dialog.cpp" line="850"/>
@@ -10233,7 +10233,7 @@ Current values are %1% and %2% respectively.</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_per_game.cpp" line="924"/>
         <source>Textures &amp; video</source>
-        <translation>纹理</translation>
+        <translation>纹理与视频</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_per_game.cpp" line="925"/>
@@ -17004,7 +17004,7 @@ NUP 没有被更改。</translation>
         <location filename="F:/Project/Lichii/src/lichii/main_window.cpp" line="8994"/>
         <source> (%1 DOESN&apos;T FIT)</source>
         <comment>The DLSS mode the user chose</comment>
-        <translation>（%1 不适用）</translation>
+        <translation>(%1 不适用)</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/main_window.cpp" line="9022"/>
@@ -24253,7 +24253,7 @@ No space for another user. You can still merge or back up these saves.</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/save_sync_page.cpp" line="799"/>
         <source>Where should your saves go?</source>
-        <translation>您的储蓄应该放在哪里?</translation>
+        <translation>您的存档应该放在哪里?</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/save_sync_page.cpp" line="800"/>
@@ -24321,7 +24321,7 @@ No space for another user. You can still merge or back up these saves.</source>
         <location filename="F:/Project/Lichii/src/lichii/save_sync_page.cpp" line="983"/>
         <source>%1&apos;s saves from %2</source>
         <comment>Mila&apos;s saves from Desktop</comment>
-        <translation>%2 的 %1 次扑救</translation>
+        <translation>%1 的存档来自 %2</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/save_sync_page.cpp" line="990"/>
@@ -24332,7 +24332,7 @@ No space for another user. You can still merge or back up these saves.</source>
         <location filename="F:/Project/Lichii/src/lichii/save_sync_page.cpp" line="991"/>
         <location filename="F:/Project/Lichii/src/lichii/save_sync_page.cpp" line="993"/>
         <source>Whose saves are there?</source>
-        <translation>有哪些人的扑救?</translation>
+        <translation>那里有谁的存档?</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/save_sync_page.cpp" line="998"/>
@@ -27062,7 +27062,7 @@ Your settings did not change.</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/spotlight/launcher.cpp" line="559"/>
         <source>Tools &amp; help</source>
-        <translation>工具</translation>
+        <translation>工具与帮助</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/spotlight/launcher.cpp" line="584"/>
