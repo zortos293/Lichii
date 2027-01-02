@@ -5645,7 +5645,8 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
         runtime.TransitionImageLayout(image);
         return;
     }
-    if (True(image.flags & ImageFlagBits::Converted) && !ConvertedSizeFits(image.info)) {
+    if (True(image.flags & ImageFlagBits::Converted) &&
+        !ConvertedSizeFits(image.info, True(image.flags & ImageFlagBits::AcceleratedUpload))) {
         LOG_ERROR(HW_GPU, "{} image of {}x{}x{} with {} layers is too large to decode",
                   image.info.format, image.info.size.width, image.info.size.height,
                   image.info.size.depth, image.info.resources.layers);
@@ -7091,6 +7092,17 @@ template <class P>
 ImageId TextureCache<P>::InsertImage(const ImageInfo& info, GPUVAddr gpu_addr,
                                      RelaxedOptions options) {
     const StutterTrace::SiteScope site{StutterTrace::Site::ImageCreate};
+    if (!IsImageSizeSupported(info)) {
+        // The image's true footprint exceeds the u32 domain staging, upload copies and the
+        // conversion passes address bytes in. Track nothing rather than process it wrapped.
+        LOG_ERROR(HW_GPU,
+                  "Dropping image at {:#x}: type={} format={} {}x{}x{} levels={} layers={} "
+                  "exceeds the processable size domain",
+                  gpu_addr, static_cast<u32>(info.type), static_cast<u32>(info.format),
+                  info.size.width, info.size.height, info.size.depth, info.resources.levels,
+                  info.resources.layers);
+        return ImageId{};
+    }
     std::optional<DAddr> cpu_addr = ImageCpuAddress(gpu_addr, CalculateGuestSizeInBytes(info));
     if (!cpu_addr) {
         const DAddr fake_addr = ~(1ULL << 40ULL) + virtual_invalid_space;
