@@ -3,6 +3,7 @@
 // SPDX-FileCopyrightText: Copyright 2017 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <atomic>
 #include <list>
 #include <mutex>
@@ -54,6 +55,7 @@ public:
 
     /// Information about the clients connected to the same room as us.
     MemberList member_information;
+    std::map<std::string, std::string> lobby_names;
     mutable std::mutex member_information_mutex; ///< For room_information too
     /// Information about the room we're connected to.
     RoomInformation room_information;
@@ -343,15 +345,7 @@ void RoomMember::RoomMemberImpl::HandleRoomInformationPacket(const ENetEvent* ev
     packet.Read(info.port);
     packet.Read(info.preferred_game.name);
     packet.Read(info.host_username);
-    std::unique_lock members_lock{member_information_mutex};
-    room_information.name = info.name;
-    room_information.description = info.description;
-    room_information.member_slots = info.member_slots;
-    room_information.port = info.port;
-    room_information.preferred_game = info.preferred_game;
-    room_information.host_username = info.host_username;
-
-    u32 num_members;
+    u32 num_members{};
     packet.Read(num_members);
     if (num_members > MaxConcurrentConnections) {
         // A room holds at most MaxConcurrentConnections members. A host claiming more would have
@@ -359,9 +353,8 @@ void RoomMember::RoomMemberImpl::HandleRoomInformationPacket(const ENetEvent* ev
         LOG_ERROR(Network, "Room information packet claims {} members; dropping it", num_members);
         return;
     }
-    member_information.resize(num_members);
-
-    for (auto& member : member_information) {
+    MemberList members(num_members);
+    for (auto& member : members) {
         packet.Read(member.nickname);
         packet.Read(member.fake_ip);
         packet.Read(member.game_info.name);
@@ -370,16 +363,29 @@ void RoomMember::RoomMemberImpl::HandleRoomInformationPacket(const ENetEvent* ev
         packet.Read(member.username);
         packet.Read(member.display_name);
         packet.Read(member.avatar_url);
-
-        {
-            std::lock_guard lock(username_mutex);
-            if (member.nickname == nickname) {
-                username = member.username;
-            }
+    }
+    if (!packet.EndOfPacket()) {
+        packet.Read(info.preferred_game.id);
+        std::set<u64> ids;
+        for (auto& member : members) {
+            packet.Read(member.lobby_id);
+            if (!member.lobby_id || !ids.insert(member.lobby_id).second)
+                return;
         }
     }
-    members_lock.unlock();
-    Invoke(room_information);
+    if (!packet || !packet.EndOfPacket())
+        return;
+
+    {
+        std::scoped_lock lock{member_information_mutex, username_mutex};
+        for (const auto& member : members) {
+            if (member.nickname == nickname)
+                username = member.username;
+        }
+        room_information = info;
+        member_information = std::move(members);
+    }
+    Invoke(info);
 }
 
 void RoomMember::RoomMemberImpl::HandleJoinPacket(const ENetEvent* event, u64 generation,
@@ -515,6 +521,7 @@ void RoomMember::RoomMemberImpl::Disconnect() {
     {
         std::lock_guard lock{member_information_mutex};
         member_information.clear();
+        lobby_names.clear();
         room_information.member_slots = 0;
         room_information.name.clear();
     }
@@ -621,13 +628,50 @@ RoomMember::State RoomMember::GetState() const {
     return room_member_impl->state;
 }
 
-const RoomMember::MemberList& RoomMember::GetMemberInformation() const {
-    return room_member_impl->member_information;
+RoomMember::MemberList RoomMember::GetMemberInformation() const {
+    return GetMemberInformationSnapshot();
 }
 
 RoomMember::MemberList RoomMember::GetMemberInformationSnapshot() const {
     std::lock_guard lock{room_member_impl->member_information_mutex};
     return room_member_impl->member_information;
+}
+
+void RoomMember::SetLobbyNames(std::map<std::string, std::string> names) {
+    auto& p = *room_member_impl;
+    std::scoped_lock lock{p.enet_identity_mutex, p.member_information_mutex};
+    if (p.enet_ready)
+        p.lobby_names = std::move(names);
+}
+
+std::optional<LobbyRoster> RoomMember::GetLobbyRoster(u64 program_id) const {
+    const auto& p = *room_member_impl;
+    std::scoped_lock lock{p.enet_identity_mutex, p.member_information_mutex};
+    if (!p.enet_ready)
+        return std::nullopt;
+
+    LobbyRoster roster;
+    const auto& members = p.member_information;
+    const auto own = std::ranges::find(members, p.fake_ip, &MemberInformation::fake_ip);
+    if (own == members.end() || !own->lobby_id)
+        return roster;
+
+    const auto player = [&](const MemberInformation& member) {
+        const auto name = p.lobby_names.find(member.nickname);
+        return LobbyPlayer{member.lobby_id,
+                           name == p.lobby_names.end() ? member.nickname : name->second,
+                           member.fake_ip};
+    };
+    roster.self = player(*own);
+    if (!program_id || program_id != p.room_information.preferred_game.id ||
+        own->game_info.id != program_id)
+        return roster;
+
+    for (const auto& member : members) {
+        if (member.fake_ip != p.fake_ip && member.game_info.id == program_id)
+            roster.peers.push_back(player(member));
+    }
+    return roster;
 }
 
 std::optional<RoomMember::ENetIdentity> RoomMember::GetENetIdentity() const {
@@ -653,7 +697,7 @@ const IPv4Address& RoomMember::GetFakeIpAddress() const {
 }
 
 RoomInformation RoomMember::GetRoomInformation() const {
-    return room_member_impl->room_information;
+    return GetRoomInformationSnapshot();
 }
 
 RoomInformation RoomMember::GetRoomInformationSnapshot() const {
@@ -737,7 +781,7 @@ bool RoomMember::SendProxyPacket(const ProxyPacket& proxy_packet) {
     return true;
 }
 
-void RoomMember::SendLdnPacket(const LDNPacket& ldn_packet) {
+void RoomMember::SendLdnPacket(const LDNPacket& ldn_packet, u64 generation) {
     Packet packet;
     packet.Write(static_cast<u8>(IdLdnPacket));
 
@@ -749,7 +793,7 @@ void RoomMember::SendLdnPacket(const LDNPacket& ldn_packet) {
 
     packet.Write(ldn_packet.data);
 
-    room_member_impl->Send(std::move(packet));
+    room_member_impl->Send(std::move(packet), generation);
 }
 
 void RoomMember::SendChatMessage(const std::string& message) {
