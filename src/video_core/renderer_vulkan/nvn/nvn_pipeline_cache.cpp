@@ -616,6 +616,7 @@ PipelineCache::Impl::Impl(const Device& device_, PipelineCacheOptions options_)
         switches.raw_coverage = true;
     }
     switches.tensor_lowering = static_cast<u8>(tensor_lowering);
+    switches.raw_global_fast = host_info.raw_global_last_hit;
     disk_header.translation_key = Disk::MakeTranslationKey({
         .epoch = epoch,
         .switches_hash = HashTranslationSwitches(switches),
@@ -1075,7 +1076,8 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
         }
     } guard{ThreadPools()};
     VtxShader::HostTranslateInfo current_host_info = host_info;
-    current_host_info.raw_global_last_hit = VideoCommon::RawGlobalFastEnabled();
+    current_host_info.raw_global_last_hit =
+        VideoCommon::RawGlobalFastEnabled(device.IsMoltenVK());
     current_host_info.raw_global_store_alias =
         Common::DiagRequest::TrySwitchEnabled("TRY_RO_MIRROR_EXACT") ||
         Common::DiagRequest::TrySwitchEnabled("TRY_STORAGE_RAW_WRITE_THROUGH");

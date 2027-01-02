@@ -311,7 +311,6 @@ struct MeshEmulationPipelines {
     u32 payload_words{};
     u32 block_words{};
     u32 group_vertices{};
-    bool writes_memory{};
 };
 
 struct GraphicsPipeline : PipelineBase {

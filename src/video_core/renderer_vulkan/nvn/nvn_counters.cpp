@@ -78,6 +78,7 @@ struct ResolveConstants {
     u32 count;
     u32 out;
     std::array<u32, PROGRAM_WORDS> program;
+    u32 query_words;
 };
 static_assert(sizeof(ResolveConstants) <= 128, "push constants beyond the guaranteed minimum");
 
@@ -92,6 +93,9 @@ CounterEngine::CounterEngine(
       slot_seq(SLOT_COUNT, 0) {
     gpu_conditions = allow_conditional_rendering && device.IsExtConditionalRendering();
     gate_draws = !gpu_conditions && allow_conditional_rendering && device.IsMoltenVK();
+    // MoltenVK copies tightly packed results in a blit pass, and any others in the compute pass that
+    // the resolve needs anyway.
+    query_stride = static_cast<u32>(device.IsMoltenVK() ? 2 * sizeof(u64) : sizeof(u64));
     gpu_conditions |= gate_draws;
     slot_draws.resize(gate_draws ? SLOT_COUNT : 0);
     const u32 scratch_size = SCRATCH_SIZE + (gate_draws ? GATED_SIZE : 0);
@@ -494,6 +498,12 @@ void CounterEngine::EndOcclusion(vk::CommandBuffer cmd, CounterFlight& flight, Q
     cmd.EndQuery(*flight.blocks[query.block].occlusion, query.slot);
 }
 
+void CounterEngine::CopyOcclusion(vk::CommandBuffer cmd, VkQueryPool pool, u32 first, u32 count,
+                                  VkDeviceSize offset) const {
+    cmd.CopyQueryPoolResults(pool, first, count, *scratch, offset, query_stride,
+                             VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+}
+
 void CounterEngine::FoldOcclusion(vk::CommandBuffer cmd, CounterFlight& flight, QueryRef query,
                                   u32 queue, u64 seq) {
     const VkQueryPool pool = *flight.blocks[query.block].occlusion;
@@ -501,8 +511,7 @@ void CounterEngine::FoldOcclusion(vk::CommandBuffer cmd, CounterFlight& flight, 
     const u32 slot_offset = AllocateSlot(seq);
     Barrier(cmd, ALL_STAGES, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
             VK_ACCESS_TRANSFER_WRITE_BIT);
-    cmd.CopyQueryPoolResults(pool, query.slot, 1, *scratch, slot_offset + SLOT_QUERY_RESULT,
-                             sizeof(u64), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+    CopyOcclusion(cmd, pool, query.slot, 1, slot_offset + SLOT_QUERY_RESULT);
     Barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -539,7 +548,7 @@ void CounterEngine::ResolveBatch(vk::CommandBuffer cmd, CounterFlight& flight, C
     }
     ASSERT_MSG(batch.events.size() <= CounterBatch::MAX_EVENTS, "counter batch of {} events",
                batch.events.size());
-    const u32 query_bytes = static_cast<u32>(batch.queries.size() * sizeof(u64));
+    const u32 query_bytes = static_cast<u32>(batch.queries.size()) * query_stride;
     const u32 report_bytes = static_cast<u32>(batch.reports.size() * sizeof(u64));
     const u32 area = AllocateArea(seq, query_bytes + report_bytes);
     const u32 reports_area = area + query_bytes;
@@ -554,9 +563,8 @@ void CounterEngine::ResolveBatch(vk::CommandBuffer cmd, CounterFlight& flight, C
                    batch.queries[i + run].slot == first.slot + run) {
                 ++run;
             }
-            cmd.CopyQueryPoolResults(*flight.blocks[first.block].occlusion, first.slot, run,
-                                     *scratch, area + i * sizeof(u64), sizeof(u64),
-                                     VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            CopyOcclusion(cmd, *flight.blocks[first.block].occlusion, first.slot, run,
+                          area + i * query_stride);
             i += run;
         }
         Barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -570,6 +578,7 @@ void CounterEngine::ResolveBatch(vk::CommandBuffer cmd, CounterFlight& flight, C
     }
     ResolveConstants constants{};
     constants.mode = MODE_RESOLVE;
+    constants.query_words = query_stride / 4;
     constants.accumulator = (queue % MAX_QUEUES) * ACCUMULATOR_STRIDE / 4;
     cmd.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
     cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline_layout, 0, descriptor_sets[0],
@@ -579,7 +588,7 @@ void CounterEngine::ResolveBatch(vk::CommandBuffer cmd, CounterFlight& flight, C
     for (size_t first = 0; first < batch.events.size(); first += RESOLVE_CHUNK_EVENTS) {
         const size_t count =
             (std::min)(batch.events.size() - first, static_cast<size_t>(RESOLVE_CHUNK_EVENTS));
-        constants.base = (area + queries_before * static_cast<u32>(sizeof(u64))) / 4;
+        constants.base = (area + queries_before * query_stride) / 4;
         constants.out = (reports_area + reports_before * static_cast<u32>(sizeof(u64))) / 4;
         constants.count = static_cast<u32>(count);
         constants.program.fill(0);

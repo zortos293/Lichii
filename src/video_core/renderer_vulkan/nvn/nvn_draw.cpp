@@ -84,6 +84,7 @@ DrawContext::DrawContext(Context::Impl& impl_, u32 queue_)
     fixed.polygon = VC::PolygonState::Defaults();
     absent_shapes_enabled = !impl.mario_kart_world;
     hold_scene_start = !impl.mario_kart_world;
+    carries_inline_updates = impl.device.IsMoltenVK();
     fixed.depth_stencil = VC::DepthStencilState::Defaults();
     fixed.patch_vertices = 3;
     fixed.sample_mask = 0xFFFFFFFFu;
@@ -120,6 +121,7 @@ void DrawContext::BeginSubmission(DrawHost& host_, const VC::Submission& submiss
     bound_pipeline = VK_NULL_HANDLE;
     vertex_input_set = false;
     inline_updates.clear();
+    inline_carried = 0;
     ClearInlineUniformCopies();
     pending_clears.Reset();
     shadows.clear();
@@ -189,6 +191,7 @@ void DrawContext::EndSubmission() {
     usnap.Reset(nullptr);
     pass_open = false;
     inline_updates.clear();
+    inline_carried = 0;
     ClearInlineUniformCopies();
     pending_clears.Reset();
     shadows.clear();
@@ -209,6 +212,8 @@ void DrawContext::OnSegmentBegin(bool keep_shadows) {
     pass_open = false;
     pass_shader_writes = false;
     pass_buffer_writes = false;
+    pass_writes_anywhere = false;
+    pass_write_ranges.clear();
     pass_reads.Clear();
     binding_repeats.EndPass();
     pass_has_color = false;
@@ -1496,6 +1501,7 @@ bool DrawContext::BeginPass(bool read_only_depth) {
         return false;
     }
     pass_open = true;
+    inline_carried = carries_inline_updates ? inline_updates.size() : 0;
     pass_render_pass = render_pass;
     pass_color_attachments = render_pass_color_attachments;
     pass_samples = static_cast<VkSampleCountFlagBits>(key.samples == 0 ? 1 : key.samples);
@@ -1608,6 +1614,8 @@ void DrawContext::EndPass(BreakCause cause) {
         pass_color_attachments = 0;
         pass_samples = VK_SAMPLE_COUNT_1_BIT;
         pass_buffer_writes = false;
+        pass_writes_anywhere = false;
+        pass_write_ranges.clear();
         draw_plan.images_resolved = false;
         pass_shader_writes = false;
         pass_has_color = false;
@@ -1637,10 +1645,46 @@ void DrawContext::EndPass(BreakCause cause) {
         !capture_buffers.empty()) [[unlikely]] {
         CaptureOnPassEnd(cause);
     }
-    FlushInlineUpdates();
+    if (!KeepsInlineUpdates(cause)) {
+        FlushInlineUpdates();
+    }
+}
+
+bool DrawContext::KeepsInlineUpdates(BreakCause cause) const noexcept {
+    constexpr size_t MAX_CARRIED = 128;
+    if (!carries_inline_updates || inline_updates.size() > MAX_CARRIED) {
+        return false;
+    }
+    switch (cause) {
+    case BreakCause::SetRenderTargets:
+    case BreakCause::FeedbackCopy:
+    case BreakCause::ContentsUpload:
+    case BreakCause::LayoutChange:
+    case BreakCause::MaskedClear:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool DrawContext::ReadsCarriedInlineUpdates(const DrawPlan& plan) const noexcept {
+    const size_t count = !carries_inline_updates ? 0
+                         : pass_open             ? inline_carried
+                                                 : inline_updates.size();
+    if (count == 0) {
+        return false;
+    }
+    const std::span carried{inline_updates.data(), count};
+    return std::ranges::any_of(plan.ranges, [&](const DrawPlan::RangeUse& use) {
+        const u64 address = use.pool->address + use.offset;
+        return std::ranges::any_of(carried, [&](const InlineUpdate& update) {
+            return update.address < address + use.size && address < update.address + update.size;
+        });
+    });
 }
 
 void DrawContext::FlushInlineUpdates() {
+    inline_carried = 0;
     ClearInlineUniformCopies();
     if (inline_updates.empty()) {
         return;
@@ -3845,7 +3889,7 @@ bool DrawContext::PrepareDraw(u32 mode, u32 element_count, const IndexRange* ind
             EndPass(BreakCause::LayoutChange);
         }
         if (const auto& emulation = active->mesh_emulation) {
-            if (pass_open && (!pass_split || emulation->writes_memory)) {
+            if (pass_open && !pass_split) {
                 EndPass(BreakCause::MeshIndirectConvert);
             }
             split_next_pass = true;

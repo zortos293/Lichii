@@ -181,7 +181,8 @@ public:
     [[nodiscard]] virtual std::optional<std::pair<VkBuffer, u64>> HostConditionPredicate() const {
         return std::nullopt;
     }
-    /// Starts a new command buffer, so that HostRecordEarlier can add work before what follows.
+    /// Starts a new command buffer and keeps the last one open, so that HostRecordEarlier can add
+    /// work before what follows until HostCloseEarlier.
     virtual bool HostSplitCommands() {
         return false;
     }
@@ -189,6 +190,7 @@ public:
     virtual void HostRecordEarlier(const std::function<void(vk::CommandBuffer)>& record) {
         static_cast<void>(record);
     }
+    virtual void HostCloseEarlier() {}
     virtual bool HostSuspendCondition() {
         return false;
     }
@@ -611,6 +613,10 @@ private:
     void RecordFeedbackCopies(DrawPlan& plan);
     void PruneFreshFeedback(DrawPlan& plan);
     void FlushInlineUpdates();
+    /// On MoltenVK a flush between two render passes needs a compute pass of its own, so updates
+    /// wait across the passes that only read them through private copies.
+    [[nodiscard]] bool KeepsInlineUpdates(BreakCause cause) const noexcept;
+    [[nodiscard]] bool ReadsCarriedInlineUpdates(const DrawPlan& plan) const noexcept;
 
     [[nodiscard]] std::optional<VkDescriptorBufferInfo> SnapshotUniform(size_t index, u64 address,
                                                                         u64 size);
@@ -859,6 +865,8 @@ private:
     f32 line_width{1.0f};
     std::array<std::array<u8, VC::PushConstantBankSize>, 2> push_constants{};
     std::vector<InlineUpdate> inline_updates;
+    size_t inline_carried{}; ///< of inline_updates, those recorded before the open pass
+    bool carries_inline_updates{};
     u64 inline_begin{};
     u64 inline_end{};
     std::vector<InlineUniformCopy> inline_uniform_copies;
@@ -944,6 +952,9 @@ private:
     FeedbackEpoch render_target_epoch;
     bool pass_shader_writes{false};
     bool pass_buffer_writes{false};
+    bool pass_writes_anywhere{false}; ///< a write of the open pass is not in pass_write_ranges
+    std::vector<std::pair<u64, u64>> pass_write_ranges; ///< guest addresses, begin and end
+    [[nodiscard]] bool PassMayHaveWritten(const BufferRef& ref, u64 size) const;
     PassReadTracker pass_reads;
     [[nodiscard]] bool WritesOrderedPassReads(const DrawPlan& plan) const;
     void NotePassReads(const DrawPlan& plan);

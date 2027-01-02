@@ -83,6 +83,17 @@ bool ResolveArguments(DrawContext& context, DrawHost& host, const IndirectCall& 
 
 }
 
+bool DrawContext::PassMayHaveWritten(const BufferRef& ref, u64 size) const {
+    if (!pass_buffer_writes || !impl.device.IsMoltenVK() || pass_writes_anywhere ||
+        ref.pool == nullptr) {
+        return pass_buffer_writes;
+    }
+    const u64 begin = ref.pool->address + ref.pool_offset;
+    return std::ranges::any_of(pass_write_ranges, [&](const std::pair<u64, u64>& range) {
+        return range.first < begin + size && begin < range.second;
+    });
+}
+
 void DrawContext::OrderIndirectArguments(const BufferRef& args, u64 args_size,
                                          const BufferRef& count, bool has_count,
                                          BufferRef* index) {
@@ -101,7 +112,9 @@ void DrawContext::OrderIndirectArguments(const BufferRef& args, u64 args_size,
     if (index != nullptr) {
         refresh(*index, index->range);
     }
-    if (pass_open && pass_buffer_writes) {
+    if (pass_open && (PassMayHaveWritten(args, args_size) ||
+                      (has_count && PassMayHaveWritten(count, COUNT_SIZE)) ||
+                      (index != nullptr && PassMayHaveWritten(*index, index->range)))) {
         EndPass(BreakCause::PassBufferWrites);
         host->HostMarkWritten();
     }

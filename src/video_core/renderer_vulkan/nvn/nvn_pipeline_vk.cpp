@@ -527,11 +527,6 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::AssembleGraphics(
                 MeshEmulationPipelines& emulation = *pipeline->mesh_emulation;
                 (record.stage == STAGE_TASK ? emulation.task : emulation.mesh) =
                     EmulatedMeshStage(record, *layout->layout);
-                emulation.writes_memory |=
-                    record.layout.stores_raw_global_memory ||
-                    std::ranges::any_of(
-                        record.layout.bindings,
-                        [](const VC::DescriptorBinding& binding) { return binding.is_written; });
                 if (record.stage == STAGE_TASK) {
                     continue;
                 }

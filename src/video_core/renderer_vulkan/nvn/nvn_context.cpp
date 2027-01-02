@@ -3407,6 +3407,12 @@ void Context::Impl::ErasePendingPoolWritesForSeq(u64 seq) {
     pending_small.EraseSeq(seq);
 }
 
+bool Context::Impl::AppliesInlineBytes(const PendingPoolWrite& write, u64 current_seq) const {
+    // On MoltenVK reading a uniform back on the GPU splits the render pass, so the bytes that
+    // earlier submissions write count as well.
+    return write.seq == current_seq || (device.IsMoltenVK() && write.seq < current_seq);
+}
+
 bool Context::Impl::NeedsGpuFlushForUniform(u64 begin, u64 end, u64 current_seq) {
     if (pending_small.Overlaps(begin, end, gpu_completed_seq.load(std::memory_order_acquire))) {
         return true;
@@ -3418,7 +3424,7 @@ bool Context::Impl::NeedsGpuFlushForUniform(u64 begin, u64 end, u64 current_seq)
     return VisitPendingPoolWrites(begin, end, [&](u32 index) {
         const PendingPoolWrite& write = pending_pool_writes[index];
         return write.begin < end && begin < write.end &&
-               (write.inline_bytes.empty() || write.seq != current_seq);
+               (write.inline_bytes.empty() || !AppliesInlineBytes(write, current_seq));
     });
 }
 
@@ -3433,7 +3439,8 @@ void Context::Impl::ApplyPendingInlineWrites(u64 base_address, u8* dst, u64 size
     overlapping.clear();
     VisitPendingPoolWrites(base_address, end, [&](u32 index) {
         const PendingPoolWrite& write = pending_pool_writes[index];
-        if (write.seq == current_seq && !write.inline_bytes.empty() && write.begin < end &&
+        if (AppliesInlineBytes(write, current_seq) && !write.inline_bytes.empty() &&
+            write.begin < end &&
             base_address < write.end) {
             overlapping.push_back(index);
         }

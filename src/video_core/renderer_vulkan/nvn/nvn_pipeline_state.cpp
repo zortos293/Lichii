@@ -1173,7 +1173,8 @@ VtxShader::HostTranslateInfo MakeHostInfo(const Device& device, const VtxShader:
         .nvn_raw_global_memory = profile.support_raw_global_memory,
         .raw_coverage = profile.support_raw_global_memory && VideoCommon::RawCoverageEnabled(),
         .raw_global_last_hit =
-            profile.support_raw_global_memory && VideoCommon::RawGlobalFastEnabled(),
+            profile.support_raw_global_memory &&
+            VideoCommon::RawGlobalFastEnabled(device.IsMoltenVK()),
         .raw_global_store_alias =
             profile.support_raw_global_memory &&
             (Common::DiagRequest::TrySwitchEnabled("TRY_RO_MIRROR_EXACT") ||
@@ -1600,7 +1601,6 @@ TranslationSwitches CurrentTranslationSwitches() {
         switches.strong_global_fence = value[0] == '1';
     }
     switches.raw_coverage = VideoCommon::RawCoverageEnabled();
-    switches.raw_global_fast = VideoCommon::RawGlobalFastEnabled();
     switches.direct_unused_atomics =
         Common::DiagRequest::TrySwitchEnabled("TRY_DIRECT_UNUSED_ATOMICS");
     switches.native_f32_atomics = Common::DiagRequest::TrySwitchEnabled("TRY_NATIVE_F32_ATOMICS");

@@ -130,8 +130,9 @@ inline u64 TranslateRawGlobalAddressLastHit(std::span<const RawGlobalRange> rang
     return relative < range.size ? range.device + relative : 0;
 }
 
-[[nodiscard]] inline bool RawGlobalFastEnabled() {
-    return Common::DiagRequest::TrySwitchEnabled("TRY_RAWGLOBAL_FAST");
+/// Shaders remember the last range a raw global address was found in.
+[[nodiscard]] inline bool RawGlobalFastEnabled(bool by_default) {
+    return Common::DiagRequest::TrySwitchEnabled("TRY_RAWGLOBAL_FAST", by_default);
 }
 
 inline void AddRawGlobalFallbackRanges(std::vector<RawGlobalRange>& ranges,

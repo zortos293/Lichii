@@ -359,6 +359,8 @@ public:
 
     [[nodiscard]] QueryRef BeginOcclusion(vk::CommandBuffer cmd, CounterFlight& flight);
     void EndOcclusion(vk::CommandBuffer cmd, CounterFlight& flight, QueryRef query);
+    void CopyOcclusion(vk::CommandBuffer cmd, VkQueryPool pool, u32 first, u32 count,
+                       VkDeviceSize offset) const;
     void FoldOcclusion(vk::CommandBuffer cmd, CounterFlight& flight, QueryRef query, u32 queue,
                        u64 seq);
     void ResetAccumulator(vk::CommandBuffer cmd, u32 queue);
@@ -401,6 +403,7 @@ private:
     std::function<bool(u64)> wait_completed;
     bool gpu_conditions{};
     bool gate_draws{};
+    u32 query_stride{}; ///< of visibility counts copied for a resolve
     bool precise_occlusion{};
     bool host_reset{};
     bool in_pass_queries{};

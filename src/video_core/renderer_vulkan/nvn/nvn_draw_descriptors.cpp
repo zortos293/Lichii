@@ -1243,7 +1243,7 @@ bool DrawContext::BuildDescriptors(PipelineBase& pipe, DrawPlan& plan, bool grap
         bool flush_inline_to_pool = false;
         if (overlaps && !misaligned && resolved && !write &&
             snapshot_range == UniformSnapshotView::npos) {
-            if (!pass_open || check_needs_gpu_source()) {
+            if ((!pass_open && !carries_inline_updates) || check_needs_gpu_source()) {
                 flush_inline_to_pool = true;
                 plan.flush_inline = true;
             }
@@ -2751,6 +2751,7 @@ bool DrawContext::PrepareOutsidePass(DrawPlan& plan) {
             }
         }
     }
+    plan.flush_inline = plan.flush_inline || ReadsCarriedInlineUpdates(plan);
     if ((plan.flush_inline && !inline_updates.empty()) || !plan.uniform_copies.empty()) {
         if (!need) {
             cause = BreakCause::InlineUpdate;
@@ -2889,6 +2890,11 @@ bool DrawContext::PrepareOutsidePass(DrawPlan& plan) {
             InvalidateInlineUniformCopies(*use.pool, use.offset, use.size);
             pass_buffer_writes = true;
             pass_shader_writes = true;
+            const u64 begin = use.pool->address + use.offset;
+            if (pass_write_ranges.empty() ||
+                pass_write_ranges.back() != std::pair{begin, begin + use.size}) {
+                pass_write_ranges.emplace_back(begin, begin + use.size);
+            }
             if (use.redirected) {
                 host->HostNoteShadowedWrite(*use.pool, use.offset, use.size);
             } else if (use.direct_imported) {
@@ -2922,6 +2928,7 @@ bool DrawContext::PrepareOutsidePass(DrawPlan& plan) {
     }
     if (plan.raw_global_writes) {
         pass_buffer_writes = true;
+        pass_writes_anywhere = true;
         pass_shader_writes = true;
         ClearInlineUniformCopies();
         host->HostNoteRawGlobalWrite(plan.raw_stores_written_through);

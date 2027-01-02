@@ -1177,6 +1177,7 @@ struct Context::Impl {
     void InvalidatePendingInlineBytes(u64 seq);
     void InvalidatePendingInlineBytesOverlapping(u64 address, u64 size);
     void ErasePendingPoolWritesForSeq(u64 seq);
+    [[nodiscard]] bool AppliesInlineBytes(const PendingPoolWrite& write, u64 current_seq) const;
     [[nodiscard]] bool NeedsGpuFlushForUniform(u64 begin, u64 end, u64 current_seq);
     void ApplyPendingInlineWrites(u64 base_address, u8* dst, u64 size, u64 current_seq,
                                   std::vector<std::pair<u64, u64>>* written = nullptr) const;

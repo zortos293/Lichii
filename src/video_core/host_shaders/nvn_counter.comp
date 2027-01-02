@@ -17,6 +17,7 @@ layout(push_constant) uniform PushConstants {
     uint count;
     uint out_base;
     uint program[16];
+    uint query_words;
 };
 
 void Add(inout uint low, inout uint high, uint add_low, uint add_high) {
@@ -56,7 +57,8 @@ void main() {
         for (uint i = 0u; i < count; ++i) {
             const uint kind = (program[i >> 4u] >> ((i & 15u) * 2u)) & 3u;
             if (kind == 0u) {
-                Add(low, high, data[base + query * 2u], data[base + query * 2u + 1u]);
+                Add(low, high, data[base + query * query_words],
+                    data[base + query * query_words + 1u]);
                 ++query;
             } else if (kind == 1u) {
                 low = 0u;

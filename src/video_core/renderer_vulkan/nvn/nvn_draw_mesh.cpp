@@ -137,14 +137,16 @@ void DrawContext::EmulateMeshTasks(
 }
 
 void DrawContext::RecordEmulatedMeshes() {
-    pass_split = false;
-    if (emulated_draws.empty()) {
+    if (!std::exchange(pass_split, false)) {
         return;
     }
-    host->HostRecordEarlier([this](vk::CommandBuffer cmd) {
-        impl.mesh_emulation->Record(cmd, emulated_draws, impl.mesh_indirect.get());
-    });
-    emulated_draws.clear();
+    if (!emulated_draws.empty()) {
+        host->HostRecordEarlier([this](vk::CommandBuffer cmd) {
+            impl.mesh_emulation->Record(cmd, emulated_draws, impl.mesh_indirect.get());
+        });
+        emulated_draws.clear();
+    }
+    host->HostCloseEarlier();
 }
 
 }

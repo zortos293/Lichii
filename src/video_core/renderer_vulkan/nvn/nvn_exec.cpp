@@ -518,18 +518,22 @@ public:
         if (occlusion) {
             return false;
         }
+        HostCloseEarlier();
         Segment& segment = segments.back();
-        EndCommands(Cmd(), segment.raw);
+        segment.earlier_cmd = Cmd();
         segment.earlier.push_back(segment.raw);
         segment.cmd = BeginCommands(segment.raw);
         return true;
     }
     void HostRecordEarlier(const std::function<void(vk::CommandBuffer)>& record) override {
-        VkCommandBuffer raw{};
-        const vk::CommandBuffer cmd = BeginCommands(raw);
-        record(cmd);
-        EndCommands(cmd, raw);
-        segments.back().earlier.push_back(raw);
+        record(*segments.back().earlier_cmd);
+    }
+    void HostCloseEarlier() override {
+        Segment& segment = segments.back();
+        if (segment.earlier_cmd) {
+            EndCommands(*segment.earlier_cmd, segment.earlier.back());
+            segment.earlier_cmd.reset();
+        }
     }
     bool HostGatesDraws() const override {
         return condition_open && impl.counters_engine->GatesDraws();
@@ -801,7 +805,8 @@ public:
 
 private:
     struct Segment {
-        std::vector<VkCommandBuffer> earlier; ///< ended, submitted before raw
+        std::vector<VkCommandBuffer> earlier; ///< submitted before raw
+        std::optional<vk::CommandBuffer> earlier_cmd; ///< the last of them, while it is open
         VkCommandBuffer raw{};
         vk::CommandBuffer cmd;
         bool ended{};
@@ -965,6 +970,8 @@ private:
     void WaitSync(const VC::WaitSyncPayload& p);
     void SignalEvent(const VC::SignalEventPayload& p);
     [[nodiscard]] bool WaitEvent(const VC::WaitEventPayload& p, bool& release);
+    /// An event this queue already signalled orders nothing: its work is in submission order.
+    [[nodiscard]] bool EventWaitKeepsPass(VC::Op op, const void* payload, size_t payload_size);
     void ReportValue(const VC::ReportValuePayload& p);
     void ReportCounter(const VC::ReportCounterPayload& p);
     void ResetCounter(const VC::ResetCounterPayload& p);
@@ -1181,6 +1188,7 @@ void Recorder::EndSegment(bool flush_shadows) {
     if (segment.has_gpu_span) {
         impl.counters_engine->EndGpuSpan(segment.cmd, *flight.gpu_spans);
     }
+    HostCloseEarlier();
     EndCommands(segment.cmd, segment.raw);
     segment.ended = true;
     in_segment_end = false;
@@ -1211,6 +1219,10 @@ void Recorder::Abort() {
     for (Segment& segment : segments) {
         if (!segment.ended) {
             CommandStream::Drain();
+            if (segment.earlier_cmd) {
+                void(impl.dld.vkEndCommandBuffer(segment.earlier.back()));
+                segment.earlier_cmd.reset();
+            }
             void(impl.dld.vkEndCommandBuffer(segment.raw));
             segment.ended = true;
         }
@@ -7021,6 +7033,19 @@ bool Recorder::WaitEvent(const VC::WaitEventPayload& p, bool& release) {
     return true;
 }
 
+bool Recorder::EventWaitKeepsPass(VC::Op op, const void* payload, size_t payload_size) {
+    if (op != VC::Op::WaitEvent || payload_size < sizeof(VC::WaitEventPayload) ||
+        !impl.device.IsMoltenVK()) {
+        return false;
+    }
+    const auto& wait = *static_cast<const VC::WaitEventPayload*>(payload);
+    event_deps.clear();
+    return impl.events.Wait(wait.event_address, wait.mode, wait.value, event_deps).satisfied &&
+           std::ranges::all_of(event_deps, [this](const VC::SignalPoint& dep) {
+               return dep.queue == queue_index;
+           });
+}
+
 void Recorder::Suspend() {
     if (records_replayed == records_at_piece) {
         return;
@@ -7235,7 +7260,8 @@ void Recorder::ReportCounter(const VC::ReportCounterPayload& p) {
         break;
     case CounterType::Timestamp:
     case CounterType::TimestampTop:
-        if (draw.PassOpen()) {
+        // On MoltenVK a fill between two render passes needs a compute pass of its own.
+        if (draw.PassOpen() || impl.device.IsMoltenVK()) {
             deferred_zero.emplace_back(destination, offset);
         } else {
             ResolveCounterBatchIfOverlapping(*pool, offset, sizeof(u64));
@@ -7848,7 +7874,8 @@ bool Recorder::RecordList(std::span<const u64> list, size_t start, size_t& stop,
         if (log_ops && !(resuming && index == start)) {
             LogOp(op, payload, payload_size);
         }
-        if (!DrawContext::OpKeepsPass(op) && !CounterOpKeepsPass(op, payload, payload_size)) {
+        if (!DrawContext::OpKeepsPass(op) && !CounterOpKeepsPass(op, payload, payload_size) &&
+            !EventWaitKeepsPass(op, payload, payload_size)) {
             switch (op) {
             case VC::Op::Dispatch:
                 EndDrawPass(BreakCause::Dispatch);
