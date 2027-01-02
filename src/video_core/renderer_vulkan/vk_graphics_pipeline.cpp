@@ -2337,7 +2337,7 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
         buffer_cache.runtime.ExtendRenderUniformsTick(resolve_tick);
         buffer_cache.runtime.Arena().BindDrawBuffersAgain(half.commands, half.ensure_vertex_mask);
     }
-    if (IsBuilt() && (!pipeline || build->Failed())) {
+    if (IsBuilt() && (!IsBound() || build->Failed())) {
         return false;
     }
     Profile::Scope scope{Profile::Zone::ConfigureDraw};
@@ -3220,7 +3220,7 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
             scheduler.RequestOutsideRenderPassOperationContext();
         }
     }
-    if (IsBuilt() && (!pipeline || build->Failed())) {
+    if (IsBuilt() && (!IsBound() || build->Failed())) {
         return false;
     }
     if (scheduler.CurrentTick() != geometry_tick) {
@@ -3477,7 +3477,7 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
             scheduler.RequestOutsideRenderPassOperationContext();
         }
     }
-    if (IsBuilt() && (!pipeline || build->Failed())) {
+    if (IsBuilt() && (!IsBound() || build->Failed())) {
         return false;
     }
     if (scheduler.CurrentTick() != geometry_tick) {

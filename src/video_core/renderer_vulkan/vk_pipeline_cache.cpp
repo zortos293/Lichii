@@ -1806,6 +1806,10 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     pipeline_updates = std::make_shared<PipelineUpdates>(
         *shader_jobs, base_dir / CacheV2::FinishedFileName, MakeDeviceIdentity(device),
         EmissionSettings(), use_vulkan_pipeline_cache);
+    if (!use_vulkan_pipeline_cache && !device.DriverCachesPipelines() &&
+        (!pipeline_binaries || pipeline_binaries->Counts().loaded == 0)) {
+        pipeline_updates->Shaders().DriverLostResults();
+    }
     // Without the lock: another emulator's appends are complete records or a cut-off tail.
     // The payload hashes are checked on the shader job workers.
     auto log_v2 = std::make_shared<CacheV2::LogFile>(CacheV2::ReadLogFile(

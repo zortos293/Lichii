@@ -6,6 +6,7 @@
 #include "common/logging.h"
 #include "video_core/renderer_vulkan/pipeline_updates.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/shader_jobs.h"
 
 namespace Vulkan {
 namespace {

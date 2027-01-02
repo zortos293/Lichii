@@ -514,6 +514,12 @@ public:
         return build->Failed();
     }
 
+    /// Whether draws have a pipeline to bind. Once built, `pipeline` itself belongs to the
+    /// background that replaces it (UpdateShaders).
+    [[nodiscard]] bool IsBound() const noexcept {
+        return bound_pipeline.load(std::memory_order_acquire) != VK_NULL_HANDLE;
+    }
+
     /// Whether the background still compiles this build's shaders for it, which started with an
     /// earlier build's (PipelineUpdates). It can't go before that ended.
     [[nodiscard]] bool IsUpdating() const noexcept {
