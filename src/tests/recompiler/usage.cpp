@@ -63,3 +63,20 @@ TEST_CASE("A function that changes the stack goes on with the other one's regist
         {0});
     CHECK(usage.functions.at(8).returns[9]);
 }
+
+TEST_CASE("A jump to a place the function put in a register stays inside it", "[recompiler]") {
+    const std::vector<u32> code{
+        0x10000067, // adr x7, 12
+        0xD61F00E0, // br x7
+        0xD4200000, // brk #0
+        0xD65F03C0, // ret
+    };
+    Module module{};
+    module.image = {reinterpret_cast<const u8*>(code.data()), code.size() * 4};
+    module.text_end = static_cast<u32>(code.size() * 4);
+    module.functions = module.entries = {0};
+    const Program program = FindFunctions(module);
+    REQUIRE(program.functions.size() == 1);
+    CHECK(program.functions[0].open_jumps == 0);
+    CHECK(program.functions[0].jump_tables.at(4) == std::vector<u32>{12});
+}

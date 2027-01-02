@@ -235,6 +235,9 @@ private:
             jumps.pop_back();
             auto targets = JumpTargets(entry, jump, seen);
             if (targets.empty()) {
+                targets = NamedTargets(entry, jump, seen);
+            }
+            if (targets.empty()) {
                 ++function.open_jumps;
                 continue;
             }
@@ -313,6 +316,26 @@ private:
             return Constant(at, (word >> 16) & 31, seen, depth + 1);
         }
         return std::nullopt;
+    }
+
+    /// Hand-written code jumps to a place it put in the register itself: every place in the function that
+    /// some ADR puts there.
+    std::vector<u32> NamedTargets(u32 entry, u32 jump, const std::set<u32>& seen) const {
+        const u32 reg = (module.Word(jump) >> 5) & 31;
+        std::vector<u32> targets;
+        for (const u32 at : seen) {
+            const u32 word = module.Word(at);
+            if (!IsAdr(word) || (word & 31) != reg) {
+                continue;
+            }
+            if (const s64 target = AdrTarget(word, at); target >= entry && target < Limit(entry)) {
+                targets.push_back(static_cast<u32>(target));
+            }
+        }
+        std::ranges::sort(targets);
+        const auto repeated = std::ranges::unique(targets);
+        targets.erase(repeated.begin(), repeated.end());
+        return targets;
     }
 
     /// The place the last write of `reg` before `pc` is at, in the straight line before it.

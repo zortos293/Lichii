@@ -11,6 +11,7 @@
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/IntrinsicsX86.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/IntrinsicsX86.h>
 #include <llvm/IR/LLVMContext.h>
@@ -1010,7 +1011,7 @@ CompileResult Compile(const Module& module, const Program& program, const Progra
         return result;
     }
     const std::unique_ptr<llvm::TargetMachine> machine{
-        target->createTargetMachine(triple, "x86-64-v3", "+cx16", {}, llvm::Reloc::PIC_)};
+        target->createTargetMachine(triple, "x86-64-v3", "+cx16,+pclmul", {}, llvm::Reloc::PIC_)};
     out.setDataLayout(machine->createDataLayout());
 
     Lifter lifter{out, module, program, usage, result};

@@ -258,6 +258,28 @@ Value* Lifter::LiftOperation(const IR::Inst& inst) {
         auto* value = Arg(inst, 0);
         return b.CreateAShr(b.CreateShl(value, size - 1 - Number(inst, 1)), size - 1);
     }
+    CASE4(CRC32Castagnoli): {
+        static constexpr std::array ids{In::x86_sse42_crc32_32_8, In::x86_sse42_crc32_32_16,
+                                        In::x86_sse42_crc32_32_32, In::x86_sse42_crc32_64_64};
+        auto* to = size == 64 ? static_cast<llvm::Type*>(i64) : i32;
+        auto* value = b.CreateZExtOrTrunc(Arg(inst, 1), IntType(size));
+        auto* next = b.CreateIntrinsic(ids[std::countr_zero(size) - 3], {}, {b.CreateZExt(Arg(inst, 0), to), value});
+        return b.CreateTrunc(next, i32);
+    }
+    CASE4(CRC32ISO): { // Two carry-less products, as Dynarmic does it
+        auto* i128 = IntType(128);
+        auto* value = b.CreateZExt(b.CreateZExtOrTrunc(Arg(inst, 1), IntType(size)), i128);
+        value = b.CreateShl(b.CreateXor(value, b.CreateZExt(Arg(inst, 0), i128)), 64 - size);
+        auto* by = llvm::ConstantDataVector::get(context, llvm::ArrayRef<u64>{0xB4E5B025F7011641, 0x00000001DB710641});
+        auto* first = b.CreateIntrinsic(In::x86_pclmulqdq, {}, {b.CreateBitCast(value, quad), by, b.getInt8(0x00)});
+        auto* second = b.CreateIntrinsic(In::x86_pclmulqdq, {}, {first, by, b.getInt8(0x10)});
+        auto* all = b.CreateXor(b.CreateBitCast(second, i128), value);
+        return b.CreateTrunc(b.CreateLShr(all, 64), i32);
+    }
+    case Opcode::SignedSaturatedAdd32:
+        return b.CreateBinaryIntrinsic(In::sadd_sat, Arg(inst, 0), Arg(inst, 1));
+    case Opcode::SignedSaturatedSub32:
+        return b.CreateBinaryIntrinsic(In::ssub_sat, Arg(inst, 0), Arg(inst, 1));
     CASE2(MaxSigned):
         return b.CreateBinaryIntrinsic(In::smax, Arg(inst, 0), Arg(inst, 1));
     CASE2(MaxUnsigned):
@@ -322,6 +344,34 @@ Value* Lifter::LiftVector(const IR::Inst& inst) {
         return Quad(b.CreateSub(Lanes(inst, 0, size), Lanes(inst, 1, size)));
     CASE4(VectorMultiply):
         return Quad(b.CreateMul(Lanes(inst, 0, size), Lanes(inst, 1, size)));
+    CASE3(VectorPairedAddSignedWiden):
+    CASE3(VectorPairedAddUnsignedWiden): {
+        const auto half = IR::GetNameOf(op).starts_with("VectorPairedAddSigned") ? Ins::AShr : Ins::LShr;
+        auto* value = Lanes(inst, 0, size * 2);
+        return Quad(b.CreateAdd(b.CreateBinOp(half, b.CreateShl(value, size), llvm::ConstantInt::get(value->getType(), size)),
+                                b.CreateBinOp(half, value, llvm::ConstantInt::get(value->getType(), size))));
+    }
+    CASE3(VectorHalvingSubS):
+    CASE3(VectorHalvingSubU): {
+        const bool is_signed = IR::GetNameOf(op).starts_with("VectorHalvingSubS");
+        auto* wide = IntVector(size * 2, 256);
+        const auto extend = [&](size_t index) { return b.CreateIntCast(Lanes(inst, index, size), wide, is_signed); };
+        return Quad(b.CreateTrunc(b.CreateLShr(b.CreateSub(extend(0), extend(1)), 1), IntVector(size)));
+    }
+    case Opcode::VectorSignedSaturatedDoublingMultiplyHigh16:
+    case Opcode::VectorSignedSaturatedDoublingMultiplyHigh32:
+    case Opcode::VectorSignedSaturatedDoublingMultiplyHighRounding16:
+    case Opcode::VectorSignedSaturatedDoublingMultiplyHighRounding32: {
+        auto* wide = IntVector(size * 2, 256);
+        Value* value = b.CreateMul(b.CreateSExt(Lanes(inst, 0, size), wide), b.CreateSExt(Lanes(inst, 1, size), wide));
+        if (op == Opcode::VectorSignedSaturatedDoublingMultiplyHighRounding16 ||
+            op == Opcode::VectorSignedSaturatedDoublingMultiplyHighRounding32) {
+            value = b.CreateAdd(value, llvm::ConstantInt::get(wide, u64{1} << (size - 2)));
+        }
+        value = b.CreateBinaryIntrinsic(In::smin, b.CreateAShr(value, size - 1),
+                                        llvm::ConstantInt::get(wide, (u64{1} << (size - 1)) - 1)); // Only the lowest number squared
+        return Quad(b.CreateTrunc(value, IntVector(size)));
+    }
     CASE4(VectorAbs):
         return Quad(b.CreateBinaryIntrinsic(In::abs, Lanes(inst, 0, size), b.getFalse()));
     CASE4(VectorMaxS):
@@ -455,14 +505,6 @@ Value* Lifter::LiftVector(const IR::Inst& inst) {
         }
         return Quad(b.CreateTrunc(b.CreateLShr(sum, 1), IntVector(size)));
     }
-    case Opcode::VectorSignedSaturatedDoublingMultiplyHigh16:
-    case Opcode::VectorSignedSaturatedDoublingMultiplyHigh32: {
-        auto* product = b.CreateMul(Extend(Lanes(inst, 0, size), size * 2, true),
-                                    Extend(Lanes(inst, 1, size), size * 2, true));
-        auto* high = b.CreateAShr(product, size - 1);
-        auto* most = llvm::ConstantInt::get(high->getType(), llvm::APInt::getSignedMaxValue(size).sext(size * 2));
-        return Quad(b.CreateTrunc(b.CreateBinaryIntrinsic(In::smin, high, most), IntVector(size)));
-    }
     CASE4(VectorPairedAdd): {
         auto* l = Lanes(inst, 0, size);
         auto* r = Lanes(inst, 1, size);
@@ -583,6 +625,9 @@ Value* Lifter::LiftFloat(const IR::Inst& inst) {
         return Bits(b.CreateFMul(MulAdd(llvm::ConstantFP::get(l->getType(), 3.0), b.CreateFNeg(l), Float(inst, 1)),
                                  llvm::ConstantFP::get(l->getType(), 0.5)));
     }
+    case Opcode::FPVectorRoundInt32:
+    case Opcode::FPVectorRoundInt64:
+        return Quad(Round(FloatLanes(inst, 0, size), static_cast<RoundingMode>(Number(inst, 1))));
     CASE2(FPRoundInt):
         return Bits(Round(Float(inst, 0), static_cast<RoundingMode>(Number(inst, 1))));
     case Opcode::FPHalfToSingle:
