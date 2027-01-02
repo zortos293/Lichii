@@ -135,6 +135,7 @@ add_executable(tests
     audio_core/mix_buffer_index.cpp
     audio_core/suspended_renderer.cpp
     audio_core/sysmix_sink.cpp
+    audio_core/splitter_update_bounds.cpp
     audio_core/renderer_stalled_stream.cpp
     audio_core/sysmix_test_context.h
     video_core/ampere_starfox_test10.cpp
