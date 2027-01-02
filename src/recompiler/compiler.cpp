@@ -382,6 +382,8 @@ private:
         Stop(Address(target));
         b.SetInsertPoint(go);
         if (it != blocks.end()) {
+            // A loop may wait for another thread or the GPU: each turn reads memory again
+            b.CreateFence(llvm::AtomicOrdering::AcquireRelease, llvm::SyncScope::SingleThread);
             b.CreateBr(it->second);
         } else if (module.InText(target) && program.Find(static_cast<u32>(target))) {
             TailCall(Declare(static_cast<u32>(target)), Address(target),

@@ -597,7 +597,7 @@ add_executable(tests
 )
 
 if (ENABLE_RECOMPILER)
-    target_sources(tests PRIVATE recompiler/usage.cpp)
+    target_sources(tests PRIVATE recompiler/code.cpp recompiler/usage.cpp)
     target_link_libraries(tests PRIVATE recompiler)
 endif()
 

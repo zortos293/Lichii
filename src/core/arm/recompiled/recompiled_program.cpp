@@ -38,7 +38,7 @@ namespace Core {
 namespace {
 
 /// Changes with anything that changes what is built.
-constexpr u32 BuildVersion = 5;
+constexpr u32 BuildVersion = 6;
 /// Functions built together: more of them make better code, fewer use the cores better.
 constexpr size_t UnitSize = 400;
 
